@@ -1,0 +1,16 @@
+修复前后二进制 / 预置库哈希记录
+
+修复前 server 二进制（用于丢写复现）:
+  sha256 a66132fa0c28bf8f82da69320b3945edcede7397ca61b52cf2aa117dea9c8bcf
+  大小   228310216 bytes
+  来源   构建步骤的命令输出（会话记录，未单独留存文件）；该 target 已按硬约束删除
+  预置库 db sha256 = 9f2b279fdcc19fdc37f17c1cc598e9b2e69be31ca580325f5a47f8fb61dc9430
+
+修复后 server 二进制（同一构建方式，含优雅停机修复）:
+  sha256 db18161e2b906a3aed4519937e11d02c1fc806e7d02418f917619568a51acf62
+  大小   228326856 bytes
+  来源   prepare-run-dir.sh stdout（见 11-after-repro/console.log 同批运行）
+  预置库 db sha256 = 09a8d6c51786beedf872d9d1877b9a5b3b9cc48bb84803797b7553cfb10d68ea
+
+说明：预置库由 seedlegacy 每次现场生成，migrated_at_ms / server_id / 记录 id 随时间变化，
+因此两次预置库哈希不同属预期，不影响「同一脚本、同一流程」的对照性质。

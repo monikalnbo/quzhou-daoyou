@@ -1,0 +1,17 @@
+== source inventory BEFORE copy ==
+381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime/run/sanguai_db/db
+916d2ae94a3f9440b0db932b60a323e5980da640ec4fb2d07d5cbd74df0497f2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime/run/sanguai_db/conf
+== copy (cp -a, read-only source) ==
+cp rc=0
+== copy inventory ==
+381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-work/evidence-realdb/copy/db
+916d2ae94a3f9440b0db932b60a323e5980da640ec4fb2d07d5cbd74df0497f2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-work/evidence-realdb/copy/conf
+== source inventory AFTER copy ==
+381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime/run/sanguai_db/db
+916d2ae94a3f9440b0db932b60a323e5980da640ec4fb2d07d5cbd74df0497f2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime/run/sanguai_db/conf
+== readmeta on the COPY only ==
+{"scenario":"readmeta","db_dir":"/root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-work/evidence-realdb/copy","schema_version":null,"migrated_at_ms":null,"server_id":null,"app_token":"sanguai-demo","seeded":true,"chatlog_days":["2026-12-02"],"p2_logs":0,"p2_count_keys":0,"p2_sessions":0,"p2_devices":0,"legacy_chatlog_keys":1,"legacy_count_keys":6}
+readmeta rc=0
+== source inventory AFTER readmeta-on-copy ==
+381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime/run/sanguai_db/db
+916d2ae94a3f9440b0db932b60a323e5980da640ec4fb2d07d5cbd74df0497f2  /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime/run/sanguai_db/conf

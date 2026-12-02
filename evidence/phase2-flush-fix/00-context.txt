@@ -1,0 +1,16 @@
+repo: https://github.com/monikalnbo/quzhou-daoyou.git
+base commit: 5ca1ec8f62ee3df1af3fa9ec580be20929dfe378  (5ca1ec8 合并：并入 phase2/gui-polish（8c215ba）的界面侧复核证据)
+branch: phase2/flush-fix
+date: 2026-12-03T05:08:57+08:00
+== df at evidence collection ==
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   31G  9.9G  76% /
+== no release dirs ==
+0
+== changed files ==
+ Cargo.lock                        |  1 +
+ infrastructure/Cargo.toml         |  2 +-
+ infrastructure/src/http_server.rs | 50 ++++++++++++++++++++++++++++++++++++++-
+ infrastructure/src/sled_store.rs  | 19 +++++++++++++++
+ server/src/main.rs                | 18 ++++++++++----
+ 5 files changed, 84 insertions(+), 6 deletions(-)
