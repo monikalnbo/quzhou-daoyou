@@ -39,9 +39,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let headless = std::env::args().any(|a| a == "--headless")
         || std::env::var("SANGUAI_HEADLESS").map(|v| v == "1").unwrap_or(false);
+    // 停机收尾钩子：SIGTERM / SIGINT 触发优雅停机后，由 store 显式 flush 数据库。
+    let shutdown_hook: Arc<dyn sanguai_infrastructure::http_server::ShutdownHook> = store.clone();
     if headless {
         let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(sanguai_infrastructure::http_server::serve(services, SERVER_ADDR))?;
+        rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook(
+            services,
+            SERVER_ADDR,
+            shutdown_hook,
+        ))?;
         return Ok(());
     }
 
@@ -50,9 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let services = services.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
-            if let Err(e) =
-                rt.block_on(sanguai_infrastructure::http_server::serve(services, SERVER_ADDR))
-            {
+            if let Err(e) = rt.block_on(
+                sanguai_infrastructure::http_server::serve_with_shutdown_hook(
+                    services,
+                    SERVER_ADDR,
+                    shutdown_hook,
+                ),
+            ) {
                 eprintln!("API 服务退出：{e}");
             }
         });

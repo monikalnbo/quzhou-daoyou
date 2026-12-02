@@ -19,6 +19,6 @@ sled = "0.34"
 ureq = { version = "2", features = ["json", "tls"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 axum = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"], optional = true }
 sanguai-domain = { path = "../domain" }
 sanguai-application = { path = "../application" }

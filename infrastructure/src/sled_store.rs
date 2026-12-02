@@ -819,6 +819,15 @@ impl PlatformMetaRepository for SledPlatformStore {
 }
 
 impl SledPlatformStore {
+    /// 把 sled 尚未落盘的写入立即刷入磁盘并等待完成。
+    /// 停机收尾时调用：sled 平时约 500ms 异步 flush，进程直接退出会丢掉最后一小段写入。
+    pub fn flush(&self) -> Result<(), StoreError> {
+        self.db
+            .flush()
+            .map(|_| ())
+            .map_err(|e| StoreError::io(format!("数据库落盘失败：{e}")))
+    }
+
     /// `PlatformMetaRepository::server_id` 的底层实现（避免与 trait 方法同名递归）。
     fn rust_server_id(&self) -> String {
         if let Some(id) = tree_get::<String>(&self.t_meta, K::KEY_SERVER_ID) {
@@ -829,6 +838,16 @@ impl SledPlatformStore {
         let id = new_id("srv");
         let _ = tree_put(&self.t_meta, K::KEY_SERVER_ID, &id);
         id
+    }
+}
+
+#[cfg(feature = "http-server")]
+impl crate::http_server::ShutdownHook for SledPlatformStore {
+    fn on_shutdown(&self) {
+        match self.flush() {
+            Ok(()) => println!("后台数据库已显式 flush 完成"),
+            Err(e) => eprintln!("后台数据库 flush 失败：{}", e.message),
+        }
     }
 }
 
