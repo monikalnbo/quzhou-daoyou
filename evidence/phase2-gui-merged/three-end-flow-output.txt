@@ -1,0 +1,82 @@
+
+=== T0 无口令 GET /api/ping（应 401 + invalid X-App-Token） ===
+HTTP/1.1 401 Unauthorized
+content-type: text/plain; charset=utf-8
+content-length: 19
+date: Wed, 02 Dec 2026 18:13:07 GMT
+
+invalid X-App-Token
+
+=== T0b 无口令 GET /api/stats/today（应 401，所有 /api 均校验） ===
+HTTP/1.1 401 Unauthorized
+content-type: text/plain; charset=utf-8
+content-length: 19
+date: Wed, 02 Dec 2026 18:13:07 GMT
+
+invalid X-App-Token
+
+=== T1 带 X-App-Token: sanguai-demo → 200 ===
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 38
+date: Wed, 02 Dec 2026 18:13:07 GMT
+
+{"ok":true,"service":"sanguai-server"}
+
+=== T2 初始今日统计（游客维度，未指定店铺） ===
+{"total":0,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"shop_total":null}
+
+=== T2b 初始周报聚合（7 天） ===
+{"from_ms":1795630387422,"to_ms":1796235187421,"total":0,"sessions":0,"devices":0,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"by_source":[],"shops":[],"topics":[{"topic":"family","label":"亲子与宠物","keywords":["宠物","带狗","小孩","亲子","儿童","推车","老人"],"asked":0,"heat":0.0},{"topic":"food","label":"美食推荐","keywords":["好吃","吃什么","美食","小吃","鸭头","烤饼","夜宵","饭店"],"asked":0,"heat":0.0},{"topic":"hours","label":"开放时间","keywords":["几点","开放","营业","关门","时间","开到","周一"],"asked":0,"heat":0.0},{"topic":"invoice","label":"发票与支付","keywords":["发票","开票","付款","支付","微信","支付宝","现金"],"asked":0,"heat":0.0},{"topic":"legend","label":"传说与打卡","keywords":["传说","故事","打卡","三小妖","钟楼","白布","鸭小妖","独角"],"asked":0,"heat":0.0},{"topic":"other","label":"其他","keywords":[],"asked":0,"heat":0.0},{"topic":"route","label":"交通与路线","keywords":["怎么走","路线","停车","公交","打车","导航","多远","地址"],"asked":0,"heat":0.0},{"topic":"shopping","label":"特产与购物","keywords":["特产","胡柚","伴手礼","哪里买","带走","购物","礼盒"],"asked":0,"heat":0.0},{"topic":"stay","label":"住宿与民宿","keywords":["民宿","住宿","酒店","房间","加床","入住","退房","早餐"],"asked":0,"heat":0.0},{"topic":"ticket","label":"门票与优惠","keywords":["门票","票价","优惠","免费","学生票","半价","预约"],"asked":0,"heat":0.0},{"topic":"weather","label":"天气与应急","keywords":["下雨","天气","雨天","医疗","急救","投诉","厕所","丢失"],"asked":0,"heat":0.0}],"daily":[]}
+
+=== T2c 商户端可见店铺列表 GET /api/shops ===
+[{"id":"techang","name":"南孔有礼特产铺","monster":"baibu","type":"特产店（演示样板，非真实商家）"},{"id":"minsu","name":"烂柯山下小院","monster":"yaguai","type":"民宿（演示样板，非真实商家）"}]
+
+=== T3 游客端提问（带 device_id/device_name，会话自动开始） ===
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 382
+date: Wed, 02 Dec 2026 18:13:07 GMT
+
+{"answer":"本小妖答你：最有名的是“三头一掌”：鸭头、兔头、鱼头和鸭掌，卤味香辣，是衢州人夜宵的灵魂。另外别错过不老神鸡、邵永丰麻饼、冻米糖和夏天的冷饮水晶糕。衢州口味偏辣，吃不了辣点单时记得提前说。","source":"local","suggestions":[],"session_id":"sess-1a237f5d50a-0001","topic":"other"}
+
+=== T4 提问后今日统计（应 +1） ===
+{"total":1,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"shop_total":null}
+
+=== T5 商户端提问（店铺 techang，走 ask_shop 非会话路径，与商户端 App 一致） ===
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 329
+date: Wed, 02 Dec 2026 18:13:07 GMT
+
+{"answer":"这个问题我这匹布暂时裹不住，怕答错了误导您。您看看下面这几个问题，是我最拿手的；实在急的话，也可以转人工处理。","source":"local","suggestions":["胡柚多少钱一箱？","胡柚买回去能放多久？","胡柚怎么挑？"],"session_id":null,"topic":"shopping"}
+
+=== T6 今日统计（全局） ===
+{"total":2,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"shop_total":null}
+
+=== T7 今日统计（店铺 techang 维度，商户端统计卡用） ===
+{"total":2,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"shop_total":1}
+
+=== T8 商户端周报聚合（店铺 techang，近 7 天，商户端“刷新周报聚合”用的就是这个接口） ===
+{"from_ms":1795630387594,"to_ms":1796235187593,"total":1,"sessions":0,"devices":0,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":1}],"shops":[{"shop_id":"techang","total":1,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":1}]}],"topics":[{"topic":"shopping","label":"特产与购物","keywords":["特产","胡柚","伴手礼","哪里买","带走","购物","礼盒"],"asked":1,"heat":1.0},{"topic":"family","label":"亲子与宠物","keywords":["宠物","带狗","小孩","亲子","儿童","推车","老人"],"asked":0,"heat":0.0},{"topic":"food","label":"美食推荐","keywords":["好吃","吃什么","美食","小吃","鸭头","烤饼","夜宵","饭店"],"asked":0,"heat":0.0},{"topic":"hours","label":"开放时间","keywords":["几点","开放","营业","关门","时间","开到","周一"],"asked":0,"heat":0.0},{"topic":"invoice","label":"发票与支付","keywords":["发票","开票","付款","支付","微信","支付宝","现金"],"asked":0,"heat":0.0},{"topic":"legend","label":"传说与打卡","keywords":["传说","故事","打卡","三小妖","钟楼","白布","鸭小妖","独角"],"asked":0,"heat":0.0},{"topic":"other","label":"其他","keywords":[],"asked":0,"heat":0.0},{"topic":"route","label":"交通与路线","keywords":["怎么走","路线","停车","公交","打车","导航","多远","地址"],"asked":0,"heat":0.0},{"topic":"stay","label":"住宿与民宿","keywords":["民宿","住宿","酒店","房间","加床","入住","退房","早餐"],"asked":0,"heat":0.0},{"topic":"ticket","label":"门票与优惠","keywords":["门票","票价","优惠","免费","学生票","半价","预约"],"asked":0,"heat":0.0},{"topic":"weather","label":"天气与应急","keywords":["下雨","天气","雨天","医疗","急救","投诉","厕所","丢失"],"asked":0,"heat":0.0}],"daily":[{"day":"2026-12-03","total":1}]}
+
+=== T9 周报聚合（全部店铺，含未绑定店铺 null 维度，界面 chips 用） ===
+{"from_ms":1795630387619,"to_ms":1796235187618,"total":2,"sessions":1,"devices":1,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":2}],"shops":[{"shop_id":null,"total":1,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":1}]},{"shop_id":"techang","total":1,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":1}]}],"topics":[{"topic":"other","label":"其他","keywords":[],"asked":1,"heat":1.0},{"topic":"shopping","label":"特产与购物","keywords":["特产","胡柚","伴手礼","哪里买","带走","购物","礼盒"],"asked":1,"heat":1.0},{"topic":"family","label":"亲子与宠物","keywords":["宠物","带狗","小孩","亲子","儿童","推车","老人"],"asked":0,"heat":0.0},{"topic":"food","label":"美食推荐","keywords":["好吃","吃什么","美食","小吃","鸭头","烤饼","夜宵","饭店"],"asked":0,"heat":0.0},{"topic":"hours","label":"开放时间","keywords":["几点","开放","营业","关门","时间","开到","周一"],"asked":0,"heat":0.0},{"topic":"invoice","label":"发票与支付","keywords":["发票","开票","付款","支付","微信","支付宝","现金"],"asked":0,"heat":0.0},{"topic":"legend","label":"传说与打卡","keywords":["传说","故事","打卡","三小妖","钟楼","白布","鸭小妖","独角"],"asked":0,"heat":0.0},{"topic":"route","label":"交通与路线","keywords":["怎么走","路线","停车","公交","打车","导航","多远","地址"],"asked":0,"heat":0.0},{"topic":"stay","label":"住宿与民宿","keywords":["民宿","住宿","酒店","房间","加床","入住","退房","早餐"],"asked":0,"heat":0.0},{"topic":"ticket","label":"门票与优惠","keywords":["门票","票价","优惠","免费","学生票","半价","预约"],"asked":0,"heat":0.0},{"topic":"weather","label":"天气与应急","keywords":["下雨","天气","雨天","医疗","急救","投诉","厕所","丢失"],"asked":0,"heat":0.0}],"daily":[{"day":"2026-12-03","total":2}]}
+
+=== T10 存储状态 ===
+{"version":2,"server_id":"srv-1a237f597c3-0000","migrated_at_ms":1796235171779,"logs":2,"sessions":1,"devices":1,"shop_identities":2}
+
+=== T11 会话列表 ===
+[{"id":"sess-1a237f5d50a-0001","channel":"visitor","device_id":"dev-joint-verify-0001","shop_id":null,"monster":"dujiao","started_at_ms":1796235187466,"last_active_ms":1796235187466,"turn_count":1,"closed":false,"day":"2026-12-03"}]
+
+=== T12 店铺发现（契约 /api/shops，商户端“取列表”调它） ===
+[{"id":"techang","name":"南孔有礼特产铺","monster":"baibu","type":"特产店（演示样板，非真实商家）"},{"id":"minsu","name":"烂柯山下小院","monster":"yaguai","type":"民宿（演示样板，非真实商家）"}]
+
+=== T13 错误映射：400（未知渠道） ===
+400
+
+=== T13b 错误映射：404（未知会话） ===
+404
+
+=== T14 日志检索 limit 默认/上限（契约 §8.1：默认 200，上限 5000） ===
+logs returned: 2
