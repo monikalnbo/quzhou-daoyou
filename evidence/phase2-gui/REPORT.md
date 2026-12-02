@@ -20,21 +20,22 @@
   - `0b6826f` 阶段 2-5 周报聚合接入按店铺拆分（契约 §8.1 ShopStat）
   - `eff1acc` 收口：四态截图、联合实测数据、Actions 产物清单留档
   - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run；
-    `ba22dea` 报告与 run 汇总更新到最新 run（当前 HEAD）
+    `ba22dea` 报告与 run 汇总更新到最新 run；`638bf84` 收口补正（截图换正确帧 + 最终 run 物资留档，当前 HEAD）
 
 ## GitHub Actions 真实 run
 
-- **最新 run：`46931730882`**（HEAD `ba22dea`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46931730882
-  - job `build-windows`（windows-latest）成功，17:07:42 → 17:10:56 UTC（约 3m14s）
-  - artifact：`SanXiaoYao-Windows`，98,413,008 字节；**已在本机实际下载解压核对**，
-    清单见 `evidence/joint-actions/artifact-listing-ba22dea.txt`
+- **最终 run：`46932696245`**（HEAD `638bf84`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46932696245
+  - job `build-windows`（windows-latest）成功，17:17:25 → 17:19:40 UTC（约 2m15s）
+  - artifact：`SanXiaoYao-Windows`，98,413,010 字节；**已在本机实际下载解压核对**，
+    清单见 `evidence/joint-actions/artifact-listing-638bf84.txt`，与 `ba22dea` 那次的产物 `diff` 无差异
+- 前一次 run：`46931730882`（head `ba22dea`，3m14s，98,413,008 B，已解压核对）
 - 已完成并核对过的 run：`46931238402`（head `52f25c9`，2m32s）、`46929656942`（head `e2de785`，1m51s）、
   `46928349739`（head `eff1acc`，2m09s）——artifact 均已实际下载解压，文件与字节数逐一相同；
   `46931168655`（3b64f07）、`46923321262`（head `0b6826f`，2m20s）同样成功、结构相同。
   完整列表见 `evidence/joint-actions/RUNS.md`。
 - 这几次 head 之间只差 evidence 文档，代码与资源未变，所以产物等价；真实解压清单见
-  `evidence/joint-actions/artifact-listing-final.txt`（46929656942）与 `artifact-listing-ba22dea.txt`（46931730882），
-  两份 `diff` 无差异。最新包内三只 mp4 的 sha256 与仓库源文件逐一相同。
+  `evidence/joint-actions/artifact-listing-final.txt`（46929656942）、`artifact-listing-ba22dea.txt`（46931730882）
+  与 `artifact-listing-638bf84.txt`（46932696245），三份 `diff` 均无差异。最终包内三只 mp4 的 sha256 与仓库源文件逐一相同。
 
 产物解压后同一个目录，**三个 exe + dll 齐备**：
 
