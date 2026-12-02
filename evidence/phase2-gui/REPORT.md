@@ -19,18 +19,22 @@
   - `ee7398f` 合并 `origin/phase2/db-layer-evidence`（仅文档：契约 §8 变更清单）
   - `0b6826f` 阶段 2-5 周报聚合接入按店铺拆分（契约 §8.1 ShopStat）
   - `eff1acc` 收口：四态截图、联合实测数据、Actions 产物清单留档
-  - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run
+  - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run；
+    `ba22dea` 报告与 run 汇总更新到最新 run（当前 HEAD）
 
 ## GitHub Actions 真实 run
 
-- **最新 run：`46931238402`**（HEAD `52f25c9`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46931238402
-  - job `build-windows`（windows-latest）成功，17:04:16 → 17:06:48 UTC
-  - artifact：`SanXiaoYao-Windows`，98,413,007 字节
-- 已完成并核对过的 run：`46929656942`（head `e2de785`，1m51s）、`46928349739`（head `eff1acc`，
-  2m09s）——两次 artifact 均已实际下载解压，文件与字节数逐一相同；`46931168655`、`46923321262`
-  （head `0b6826f`，2m20s）同样成功、结构相同。完整列表见 `evidence/joint-actions/RUNS.md`。
+- **最新 run：`46931730882`**（HEAD `ba22dea`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46931730882
+  - job `build-windows`（windows-latest）成功，17:07:42 → 17:10:56 UTC（约 3m14s）
+  - artifact：`SanXiaoYao-Windows`，98,413,008 字节；**已在本机实际下载解压核对**，
+    清单见 `evidence/joint-actions/artifact-listing-ba22dea.txt`
+- 已完成并核对过的 run：`46931238402`（head `52f25c9`，2m32s）、`46929656942`（head `e2de785`，1m51s）、
+  `46928349739`（head `eff1acc`，2m09s）——artifact 均已实际下载解压，文件与字节数逐一相同；
+  `46931168655`（3b64f07）、`46923321262`（head `0b6826f`，2m20s）同样成功、结构相同。
+  完整列表见 `evidence/joint-actions/RUNS.md`。
 - 这几次 head 之间只差 evidence 文档，代码与资源未变，所以产物等价；真实解压清单见
-  `evidence/joint-actions/artifact-listing-final.txt`。
+  `evidence/joint-actions/artifact-listing-final.txt`（46929656942）与 `artifact-listing-ba22dea.txt`（46931730882），
+  两份 `diff` 无差异。最新包内三只 mp4 的 sha256 与仓库源文件逐一相同。
 
 产物解压后同一个目录，**三个 exe + dll 齐备**：
 
@@ -67,6 +71,10 @@
 - 回复中：右上角「动画 20 帧 · 播放中」（金色），字幕「上场中…」，回复气泡带「本地知识库」来源标签。
 - 切换后：点击白布小妖卡片后立即可见，名字/角色/会话尾号一起换，「贴心答疑 · 在线」。
 - 降级：`SANXIAOYAO_HIDE_ASSETS=1` 时头像框显示名字首字圆盘，角标「静态立绘」，不崩、不空白。
+
+说明：01/02 已按同一轮真实 debug 运行的原始帧重新挑选留档（`01b-reply-done`、`01-replying`），
+保证「空闲」图角标确为「动画 20 帧 · 待机」、「回复中」图角标为「播放中」且同时可见思考点与来源标签；
+03/04 为切换后与降级态。四张均为 1280×860 实拍，无手工修图。
 
 ## 数据层实测（本机 debug 后端真实跑通）
 
