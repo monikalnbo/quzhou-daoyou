@@ -114,13 +114,18 @@ impl SanGuaiServices {
 
     /// 用例：游客提问（带会话）：先开始/恢复会话，再回答并记录。
     /// 会话与设备在同一仓储事务边界内登记；失败返回数据层错误码。
+    ///
+    /// 店铺归属：请求带的 `shop_id`（游客端配置 / 自动发现时选定的店铺）原样落到
+    /// 会话与咨询记录，这样游客在该店提问会计入该店的周报；只有确实没带店铺
+    /// （或只给了空白串）时才记 null（纯导览）。店铺归属不是必填项。
     pub fn ask_visitor_session(
         &self,
         start: &SessionStart,
         message: &str,
     ) -> Result<ChatResponse, StoreError> {
         let entries = self.kb.visitor_entries();
-        self.ask_session(&entries, start, None, message)
+        let shop_id = start.shop_id.clone().filter(|s| !s.trim().is_empty());
+        self.ask_session(&entries, start, shop_id.as_deref(), message)
     }
 
     /// 用例：讲故事（按小妖轮换故事卡）
