@@ -1,7 +1,7 @@
 //! 《三小妖上岗》应用层（crate: sanguai-application）。
 //!
 //! DDD 分层：本层只做用例编排——游客提问、商家提问、讲故事、生成打卡线、
-//! 雇小妖注册、商家维护问答、周报、今日统计。
+//! 雇小妖注册、商家维护问答、周报、今日统计、会话与设备登记。
 //! 只调用领域层与仓储 trait，不碰 sled / HTTP / 框架细节。
 //!
 //! 三个限界上下文：
@@ -14,12 +14,13 @@ use sanguai_domain::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-// 跨上下文 DTO 契约（ChatRequest / ChatResponse / RegisterShopRequest /
-// WeeklyItem / StatsToday）定义在领域层 crate（共享内核的契约类型），
+// 跨上下文 DTO 契约定义在领域层 crate（共享内核的契约类型），
 // 本层只做转出，保持 `sanguai_application::ChatRequest` 等路径可用。
 // 这样应用层对外部的依赖只剩领域层一个动态库，不引任何 rlib 依赖——
 // 否则链式 dylib 会因 std/serde 重复出现被 rustc 拒绝（only shows up once）。
-pub use sanguai_domain::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday, WeeklyItem};
+pub use sanguai_domain::{
+    ChatRequest, ChatResponse, RegisterShopRequest, StatsToday, WeeklyAggregate, WeeklyItem,
+};
 
 // ================= 出站端口 =================
 
@@ -37,6 +38,14 @@ impl AiGateway for UnavailableAiGateway {
     }
 }
 
+/// 当前时刻（Unix 毫秒）。时钟只在应用层读取，仓储与领域聚合只收时间参数。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 // ================= 用例门面 =================
 
 /// 三端共用的应用服务门面。后端进程里由基础设施仓储实现驱动；
@@ -47,16 +56,27 @@ pub struct SanGuaiServices {
     consult: Arc<dyn ConsultationRepository>,
     config: Arc<dyn ConfigRepository>,
     ai: Arc<dyn AiGateway>,
+    sessions: Arc<dyn SessionRepository>,
+    devices: Arc<dyn DeviceRepository>,
+    identities: Arc<dyn ShopIdentityRepository>,
+    meta: Arc<dyn PlatformMetaRepository>,
     counters: Mutex<HashMap<String, usize>>,
 }
 
 impl SanGuaiServices {
+    /// 组装门面。前五个参数是阶段 1 的既有仓储；后四个是阶段 2 新增的
+    /// 会话 / 设备 / 店铺标识 / 迁移元信息仓储（离线实现可共用同一个 OfflineStore）。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         kb: Arc<dyn KnowledgeRepository>,
         shops: Arc<dyn ShopRepository>,
         consult: Arc<dyn ConsultationRepository>,
         config: Arc<dyn ConfigRepository>,
         ai: Arc<dyn AiGateway>,
+        sessions: Arc<dyn SessionRepository>,
+        devices: Arc<dyn DeviceRepository>,
+        identities: Arc<dyn ShopIdentityRepository>,
+        meta: Arc<dyn PlatformMetaRepository>,
     ) -> Self {
         Self {
             kb,
@@ -64,6 +84,10 @@ impl SanGuaiServices {
             consult,
             config,
             ai,
+            sessions,
+            devices,
+            identities,
+            meta,
             counters: Mutex::new(HashMap::new()),
         }
     }
@@ -86,6 +110,17 @@ impl SanGuaiServices {
     pub fn ask_visitor(&self, monster_id: &str, message: &str) -> ChatResponse {
         let entries = self.kb.visitor_entries();
         self.ask(&entries, monster_id, "visitor", None, message)
+    }
+
+    /// 用例：游客提问（带会话）：先开始/恢复会话，再回答并记录。
+    /// 会话与设备在同一仓储事务边界内登记；失败返回数据层错误码。
+    pub fn ask_visitor_session(
+        &self,
+        start: &SessionStart,
+        message: &str,
+    ) -> Result<ChatResponse, StoreError> {
+        let entries = self.kb.visitor_entries();
+        self.ask_session(&entries, start, None, message)
     }
 
     /// 用例：讲故事（按小妖轮换故事卡）
@@ -121,13 +156,26 @@ impl SanGuaiServices {
             .shops
             .get_shop(shop_id)
             .ok_or_else(|| format!("店铺不存在：{shop_id}"))?;
-        Ok(self.ask(
-            &shop.qa,
-            &shop.monster.clone(),
-            "shop",
-            Some(shop_id),
-            message,
-        ))
+        Ok(self.ask(&shop.qa, &shop.monster.clone(), "shop", Some(shop_id), message))
+    }
+
+    /// 用例：顾客在本店提问（带会话）。小妖与店铺以服务端聚合为准，
+    /// 客户端传的 monster 只作为无店铺时的兜底。
+    pub fn ask_shop_session(
+        &self,
+        start: &SessionStart,
+        message: &str,
+    ) -> Result<ChatResponse, StoreError> {
+        let shop_id = start
+            .shop_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| StoreError::invalid("shop 上下文需要 shop_id"))?;
+        let shop = self
+            .shops
+            .get_shop(&shop_id)
+            .ok_or_else(|| StoreError::not_found(format!("店铺不存在：{shop_id}")))?;
+        self.ask_session(&shop.qa, start, Some(&shop_id), message)
     }
 
     /// 用例：雇小妖注册（生成店铺聚合，老板的问题转占位问答）
@@ -149,6 +197,14 @@ impl SanGuaiServices {
             qa: placeholder_qa(&req.questions, &req.phone),
         };
         self.shops.save_shop(shop.clone());
+        // 阶段 2：同步店铺标识，自动发现才能列出这家新店
+        let _ = self.identities.upsert(ShopIdentity {
+            shop_id: shop.id.clone(),
+            name: shop.name.clone(),
+            monster: shop.monster.clone(),
+            typ: shop.typ.clone(),
+            updated_at_ms: now_ms(),
+        });
         Ok(shop)
     }
 
@@ -198,26 +254,65 @@ impl SanGuaiServices {
         self.must_shop(shop_id)
     }
 
-    /// 用例：生成周报（样例热度数据）
+    /// 用例：店铺标识列表（自动发现 / 后台运维用）
+    pub fn shop_identities(&self) -> Vec<ShopIdentity> {
+        self.identities.list()
+    }
+
+    /// 用例：生成周报（真实数据优先）。
+    ///
+    /// 取最近 7 天（含今天）全部咨询，按提问主题聚合；窗口内没有任何咨询时
+    /// 回退到样例数据（`asked = 0`），保证首次部署时界面不空白。
     pub fn weekly_report(&self) -> Vec<WeeklyItem> {
-        [
-            ("胡柚怎么保存", 0.96),
-            ("民宿能不能带宠物", 0.92),
-            ("江郎山门票多少钱", 0.89),
-            ("鸭头哪家好吃", 0.85),
-            ("三小妖打卡线怎么走", 0.82),
-            ("胡柚怎么挑", 0.76),
-            ("能不能开发票", 0.71),
-            ("雨天玩什么", 0.66),
-            ("加床多少钱", 0.58),
-            ("免费游活动还有吗", 0.52),
-        ]
-        .iter()
-        .map(|(q, heat)| WeeklyItem {
-            q: q.to_string(),
-            heat: *heat,
-        })
-        .collect()
+        let q = AggregateQuery::last_days(7, now_ms());
+        let agg = self.consult.weekly_aggregate(&q);
+        if agg.total == 0 {
+            return sample_weekly_items();
+        }
+        Self::weekly_items_from(&agg)
+    }
+
+    /// 用例：按查询条件生成周报条目（店铺 / 时间窗 / 小妖）。
+    /// 带过滤条件时不做样例回退，空就是空，避免把样例数据误当成某店的真实数据。
+    pub fn weekly_items(&self, q: &AggregateQuery) -> Vec<WeeklyItem> {
+        let agg = self.consult.weekly_aggregate(q);
+        if agg.total == 0 && q.shop_id.is_none() && q.monster.is_none() {
+            return sample_weekly_items();
+        }
+        Self::weekly_items_from(&agg)
+    }
+
+    fn weekly_items_from(agg: &WeeklyAggregate) -> Vec<WeeklyItem> {
+        agg.topics
+            .iter()
+            .filter(|t| t.asked > 0)
+            .map(|t| WeeklyItem {
+                q: t.label.clone(),
+                heat: t.heat,
+                asked: t.asked,
+                topic: Some(t.topic.clone()),
+            })
+            .collect()
+    }
+
+    /// 用例：存储迁移状态（后台运维视图）。
+    pub fn schema_info(&self) -> Result<SchemaInfo, StoreError> {
+        self.meta.schema_info()
+    }
+
+    /// 用例：本后台实例稳定 id（自动发现响应里带出）。
+    pub fn server_id(&self) -> String {
+        self.meta.server_id()
+    }
+
+    /// 用例：周报完整聚合（按店铺 / 时间窗 / 主题 / 趋势）
+    pub fn weekly_aggregate(&self, q: &AggregateQuery) -> WeeklyAggregate {
+        self.consult.weekly_aggregate(q)
+    }
+
+    /// 用例：咨询检索（新键空间；旧 chatlog 兼容并入）
+    pub fn query_consultations(&self, q: &ConsultationQuery) -> Vec<ConsultationRecord> {
+        self.consult.query(q)
     }
 
     /// 用例：今日统计（可按店过滤）
@@ -235,6 +330,45 @@ impl SanGuaiServices {
         self.consult.today_logs()
     }
 
+    // ---------- 会话与设备 ----------
+
+    /// 用例：开始/恢复会话（不提问，仅登记设备与会话）。
+    pub fn start_session(&self, start: &SessionStart) -> Result<ChatSession, StoreError> {
+        let reg = self.register_device_for(start)?;
+        let mut start = start.clone();
+        start.device_id = reg.device_id;
+        self.sessions.start_or_resume(&start)
+    }
+
+    pub fn get_session(&self, id: &str) -> Option<ChatSession> {
+        self.sessions.get(id)
+    }
+
+    pub fn list_sessions(&self, q: &SessionQuery) -> Result<Vec<ChatSession>, StoreError> {
+        self.sessions.list(q)
+    }
+
+    pub fn close_session(&self, id: &str) -> Result<ChatSession, StoreError> {
+        self.sessions.close(id)
+    }
+
+    pub fn register_device(&self, reg: &DeviceRegistration) -> Result<DeviceProfile, StoreError> {
+        self.devices.upsert(reg)
+    }
+
+    pub fn list_devices(&self) -> Vec<DeviceProfile> {
+        self.devices.list()
+    }
+
+    fn register_device_for(&self, start: &SessionStart) -> Result<DeviceProfile, StoreError> {
+        self.devices.upsert(&DeviceRegistration {
+            device_id: start.device_id.trim().to_string(),
+            name: start.device_name.trim().to_string(),
+            channel: start.channel.clone(),
+            shop_id: start.shop_id.clone(),
+        })
+    }
+
     // ---------- 内部：统一问答编排 ----------
 
     fn ask(
@@ -244,6 +378,42 @@ impl SanGuaiServices {
         context: &str,
         shop_id: Option<&str>,
         message: &str,
+    ) -> ChatResponse {
+        self.ask_inner(entries, monster_id, context, shop_id, message, None, None)
+    }
+
+    fn ask_session(
+        &self,
+        entries: &[QaEntry],
+        start: &SessionStart,
+        shop_id: Option<&str>,
+        message: &str,
+    ) -> Result<ChatResponse, StoreError> {
+        let device = self.register_device_for(start)?;
+        let mut start = start.clone();
+        start.device_id = device.device_id.clone();
+        let session = self.sessions.start_or_resume(&start)?;
+        Ok(self.ask_inner(
+            entries,
+            &session.monster,
+            &start.channel,
+            shop_id,
+            message,
+            Some(&device.device_id),
+            Some(&session.id),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_inner(
+        &self,
+        entries: &[QaEntry],
+        monster_id: &str,
+        context: &str,
+        shop_id: Option<&str>,
+        message: &str,
+        device_id: Option<&str>,
+        session_id: Option<&str>,
     ) -> ChatResponse {
         let scope = format!("{}:{}:{}", context, shop_id.unwrap_or(""), monster_id);
         let counter = self.next_counter(&scope);
@@ -275,6 +445,7 @@ impl SanGuaiServices {
                     }
                 }
             };
+        let topic = TopicService::classify(message);
         self.consult.record(ConsultationRecord {
             ts: String::new(), // 时间戳由仓储实现打（领域/应用层不依赖时钟来源）
             context: context.to_string(),
@@ -283,13 +454,47 @@ impl SanGuaiServices {
             user: message.to_string(),
             answer: answer.clone(),
             source: source.clone(),
+            id: None, // 仓储生成
+            session_id: session_id.map(str::to_string),
+            device_id: device_id.map(str::to_string),
+            channel: Some(context.to_string()),
+            at_ms: Some(now_ms()),
+            topic: Some(topic.to_string()),
+            day: None, // 仓储按 at_ms 补
         });
-        ChatResponse {
+        let resp = ChatResponse {
             answer,
             source,
             suggestions,
-        }
+            session_id: session_id.map(str::to_string),
+            topic: Some(topic.to_string()),
+        };
+        resp
     }
+}
+
+/// 周报样例数据（窗口内没有真实咨询时的占位，明确标注 asked = 0）。
+fn sample_weekly_items() -> Vec<WeeklyItem> {
+    [
+        ("胡柚怎么保存", 0.96),
+        ("民宿能不能带宠物", 0.92),
+        ("江郎山门票多少钱", 0.89),
+        ("鸭头哪家好吃", 0.85),
+        ("三小妖打卡线怎么走", 0.82),
+        ("胡柚怎么挑", 0.76),
+        ("能不能开发票", 0.71),
+        ("雨天玩什么", 0.66),
+        ("加床多少钱", 0.58),
+        ("免费游活动还有吗", 0.52),
+    ]
+    .iter()
+    .map(|(q, heat)| WeeklyItem {
+        q: q.to_string(),
+        heat: *heat,
+        asked: 0,
+        topic: None,
+    })
+    .collect()
 }
 
 /// 雇小妖注册时：把老板的问题转成占位问答（答案待商家补充，先给转人工话术）

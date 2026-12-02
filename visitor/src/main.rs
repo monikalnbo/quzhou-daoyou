@@ -23,8 +23,12 @@ fn offline_services() -> Arc<SanGuaiServices> {
         store.clone(),
         store.clone(),
         store.clone(),
-        store,
+        store.clone(),
         Arc::new(UnavailableAiGateway),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store,
     ))
 }
 
@@ -42,6 +46,9 @@ fn selftest(offline: bool) -> ! {
             shop_id: None,
             monster: "dujiao".to_string(),
             message: "衢州有什么好玩的".to_string(),
+            device_id: None,
+            device_name: None,
+            session_id: None,
         }) {
             Ok(resp) => resp.answer,
             Err(e) => format!("ERROR: {e}"),
@@ -93,6 +100,8 @@ struct Pending {
 struct VisitorApp {
     assets: kit::Assets,
     store: LocalStore,
+    /// 本机稳定设备标识（首次运行生成并持久化，自动发现 / 会话都靠它）
+    device_id: String,
     services: Arc<SanGuaiServices>,
     seed_visitor: Vec<QaEntry>,
     view: View,
@@ -131,10 +140,20 @@ impl VisitorApp {
             }
             chats.insert(m.id.to_string(), st);
         }
+        // 设备标识：首次运行生成，之后一直复用（清库才会变）。
+        let device_id: String = match store.get::<String>("device_id") {
+            Some(id) if !id.trim().is_empty() => id,
+            _ => {
+                let id = new_id("dev");
+                store.put("device_id", &id);
+                id
+            }
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             assets: kit::Assets::load(ctx),
             store,
+            device_id,
             services: offline_services(),
             seed_visitor: seed.visitor,
             view: View::Chat,
@@ -193,6 +212,14 @@ impl VisitorApp {
         let conn = self.conn();
         let services = self.services.clone();
         let tx = self.tx.clone();
+        // 设备标识 + 会话 id 随请求上报：后台据此复用同一段会话并累计轮数。
+        let device_id = self.device_id.clone();
+        let session_id: Option<String> = self.store.get(&format!("session:visitor:{mid}"));
+        let tail: String = device_id
+            .chars()
+            .skip(device_id.chars().count().saturating_sub(4))
+            .collect();
+        let device_name = format!("游客设备 {tail}");
         std::thread::spawn(move || {
             let client = HttpBackendClient::new(&conn);
             let req = ChatRequest {
@@ -200,6 +227,9 @@ impl VisitorApp {
                 shop_id: None,
                 monster: mid.clone(),
                 message: text.clone(),
+                device_id: Some(device_id),
+                device_name: Some(device_name),
+                session_id,
             };
             let pending = match client.chat(&req) {
                 Ok(resp) => Pending { resp, offline: false },
@@ -217,6 +247,11 @@ impl VisitorApp {
             self.thinking = false;
             self.offline_now = p.offline;
             let mid = self.cur.clone();
+            // 记住服务端分配的会话 id，下一轮提问带上它延续同一段会话。
+            if let Some(sid) = p.resp.session_id.as_deref().filter(|s| !s.is_empty()) {
+                self.store
+                    .put(&format!("session:visitor:{mid}"), &sid.to_string());
+            }
             let tag = if p.offline {
                 "离线模式"
             } else if p.resp.source == "ai" {

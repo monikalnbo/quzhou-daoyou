@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod data_layer;
+pub use data_layer::*;
+
 // ================= 实体 =================
 
 /// 小妖（实体）：传说出身即岗位，人设即领域规则。
@@ -125,6 +128,9 @@ pub tag: Option<String>,
 }
 
 /// 咨询记录（实体）：一次被回答的咨询，用于统计与周报。
+///
+/// 阶段 2 扩展字段全部可选，旧 JSON（旧 `chatlog:<day>` 键、旧客户端）可直接反序列化；
+/// 新记录由仓储补齐 `id` / `at_ms` / `day` / `topic`，旧记录在迁移时补算。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ConsultationRecord {
 pub ts: String,
@@ -137,6 +143,27 @@ pub user: String,
 pub answer: String,
 /// "local" | "ai"
 pub source: String,
+/// 记录唯一 id（新键空间主键的一部分；旧记录迁移时为 `legacy-*`）
+#[serde(default)]
+pub id: Option<String>,
+/// 所属会话（三只小妖会话键空间的 session_id）
+#[serde(default)]
+pub session_id: Option<String>,
+/// 设备标识（游客端自动发现后上报）
+#[serde(default)]
+pub device_id: Option<String>,
+/// `visitor` | `shop`；旧记录缺省时按 context 推断
+#[serde(default)]
+pub channel: Option<String>,
+/// 发生时刻（Unix 毫秒）；时间窗查询与周报聚合的依据
+#[serde(default)]
+pub at_ms: Option<i64>,
+/// 提问主题 id（见 `topics()`）
+#[serde(default)]
+pub topic: Option<String>,
+/// 归属日（本地时区 `%Y-%m-%d`）
+#[serde(default)]
+pub day: Option<String>,
 }
 
 // ================= 值对象 =================
@@ -197,6 +224,21 @@ fn record(&self, rec: ConsultationRecord);
 fn today_stats(&self, shop_id: Option<&str>) -> DailyStats;
 fn today_shop_total(&self, shop_id: &str) -> u64;
 fn today_logs(&self) -> Vec<ConsultationRecord>;
+/// 阶段 2：按店铺 / 时间窗 / 主题 / 会话 / 设备检索（新键空间，旧键兼容）
+fn query(&self, q: &ConsultationQuery) -> Vec<ConsultationRecord>;
+/// 阶段 2：周报聚合（按店铺、时间窗、提问主题）。
+/// 默认实现走 `query` + 领域聚合规则，仓储可覆盖为数据库侧聚合。
+fn weekly_aggregate(&self, q: &AggregateQuery) -> WeeklyAggregate {
+let cq = ConsultationQuery {
+shop_id: q.shop_id.clone(),
+monster: q.monster.clone(),
+from_ms: q.from_ms,
+to_ms: q.to_ms,
+limit: Some(5000),
+..Default::default()
+};
+aggregate_records(&self.query(&cq), q)
+}
 }
 
 /// 平台配置仓储：AI 配置、应用 token、对外地址备忘。
@@ -380,6 +422,15 @@ pub struct ChatRequest {
     pub shop_id: Option<String>,
     pub monster: String,
     pub message: String,
+    /// 阶段 2：客户端持久化的设备标识（游客端自动发现后上报，可空）
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// 阶段 2：设备名（首次注册时展示用，可空）
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// 阶段 2：会话 id；为空时后台按设备 + 渠道 + 店铺 + 当天自动开始/恢复
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -389,6 +440,12 @@ pub struct ChatResponse {
     pub source: String,
     #[serde(default)]
     pub suggestions: Vec<String>,
+    /// 阶段 2：本次咨询归属的会话 id（客户端可回传以延续会话）
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// 阶段 2：本次提问的主题 id
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -408,6 +465,12 @@ pub struct RegisterShopRequest {
 pub struct WeeklyItem {
     pub q: String,
     pub heat: f32,
+    /// 真实咨询次数（无数据时的样例条目为 0）
+    #[serde(default)]
+    pub asked: u64,
+    /// 主题 id（样例条目为空）
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
