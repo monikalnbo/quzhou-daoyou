@@ -19,14 +19,18 @@
   - `ee7398f` 合并 `origin/phase2/db-layer-evidence`（仅文档：契约 §8 变更清单）
   - `0b6826f` 阶段 2-5 周报聚合接入按店铺拆分（契约 §8.1 ShopStat）
   - `eff1acc` 收口：四态截图、联合实测数据、Actions 产物清单留档
+  - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run
 
 ## GitHub Actions 真实 run
 
-- **最新 run：`46929656942`**  https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46929656942
-  - head `e2de785`，job `build-windows` 成功，**1m51s**（16:53:56 → 16:55:44 UTC）
-  - artifact：`SanXiaoYao-Windows`，98,413,007 字节，已实际下载解压核对
-- 前两次同样成功的 run：`46928349739`（head `eff1acc`，2m09s）、`46923321262`（head `0b6826f`，2m20s），
-  artifact 同名同结构，前两次均已下载核对。
+- **最新 run：`46931238402`**（HEAD `52f25c9`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46931238402
+  - job `build-windows`（windows-latest）成功，17:04:16 → 17:06:48 UTC
+  - artifact：`SanXiaoYao-Windows`，98,413,007 字节
+- 已完成并核对过的 run：`46929656942`（head `e2de785`，1m51s）、`46928349739`（head `eff1acc`，
+  2m09s）——两次 artifact 均已实际下载解压，文件与字节数逐一相同；`46931168655`、`46923321262`
+  （head `0b6826f`，2m20s）同样成功、结构相同。完整列表见 `evidence/joint-actions/RUNS.md`。
+- 这几次 head 之间只差 evidence 文档，代码与资源未变，所以产物等价；真实解压清单见
+  `evidence/joint-actions/artifact-listing-final.txt`。
 
 产物解压后同一个目录，**三个 exe + dll 齐备**：
 
@@ -48,7 +52,7 @@
 - yaguai.mp4 4,593,700
 
 另有 `assets/frames-{dujiao,baibu,yaguai}/f01..f20.png`（各 20 帧）与 `scripts/`。完整清单见
-`evidence/joint-actions/artifact-listing-eff1acc.txt`。
+`evidence/joint-actions/artifact-listing-final.txt`。
 
 ## 头像台 + 四态截图（本机最小 debug 运行）
 
