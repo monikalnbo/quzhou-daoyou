@@ -1,0 +1,44 @@
+===== 只读副本与 sha256 =====
+SRC_SHA_BEFORE=381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
+SRC_STAT_BEFORE=138630 2026-12-02 22:02:48.018198124 +0800
+COPY_SHA=381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
+SRC_SHA_AFTER_COPY=381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
+COPY_DIR=total 144 drwxr-xr-x 3 root root     41 Dec  2 20:43 . drwxr-xr-x 4 root root   4096 Dec  3 04:38 .. drwxr-xr-x 2 root root      6 Dec  2 20:43 blobs -rw-r--r-- 1 root root     62 Dec  2 20:43 conf -rw-r--r-- 1 root root 138630 Dec  2 22:02 db 
+ping={"ok":true,"service":"sanguai-server"} pid=955386
+NETNS=lo UNKNOWN 127.0.0.1/8 ::1/128  
+
+===== 迁移后（真实库副本，首次启动）=====
+{"version":2,"server_id":"srv-1a2387ac965-0000","migrated_at_ms":1796243900773,"logs":13,"sessions":0,"devices":0,"shop_identities":2}
+{"total":0,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"shop_total":null}
+logs_today=0
+agg7d total=13 sessions=0 devices=0 by_monster=[('dujiao', 11), ('baibu', 1), ('yaguai', 1)] shops=[(None, 12), ('techang', 1)]
+agg legacy-day(2026-12-02): total=13 daily=[{'day': '2026-12-02', 'total': 13}]
+agg techang total= 1 [('dujiao', 0), ('baibu', 1), ('yaguai', 0)]
+agg minsu total= 0 [('dujiao', 0), ('baibu', 0), ('yaguai', 0)]
+migrated_at_ms=1796243900773 logs=13 sessions=0 devices=0 shop_identities=2
+OK   真实库迁移 logs 条数(旧 chatlog 13 条) = 13
+OK   真实库 by_monster 总数 = 13
+OK   真实库 by_monster 分布 = [('dujiao', 11), ('baibu', 1), ('yaguai', 1)]
+OK   真实库 shops 拆分 = [(None, 12), ('techang', 1)]
+OK   真实库 shop_identities(种子 2 店) = 2
+
+===== 重启幂等 =====
+{"version":2,"server_id":"srv-1a2387ac965-0000","migrated_at_ms":1796243900773,"logs":13,"sessions":0,"devices":0,"shop_identities":2}
+{"total":0,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"shop_total":null}
+logs_restart=0
+OK   重启后 migrated_at_ms 不变 = 1796243900773
+OK   重启后 logs 不变 = 13
+OK   重启后 sessions 不变 = 0
+OK   重启后 devices 不变 = 0
+OK   重启后 stats.total 不变 = 0
+OK   真实库 2026-12-02 窗口 total = 13
+OK   真实库今日(2026-12-03) stats 为 0(旧数据不是今天) = 0
+OK   重启后 logs_today 条数不变 = 0
+port freed
+
+===== 原库 sha256 前后 =====
+SRC_SHA_AFTER_ALL=381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
+SRC_STAT_AFTER_ALL=138630 2026-12-02 22:02:48.018198124 +0800
+COPY_SHA_AFTER_RUN=7f6b5eea8fe2b26a71cc8dc386c9aadf9e5a3db665c5d4452669b3bab15204cf
+FAIL_COUNT=0
+OVERALL_FAIL=False
