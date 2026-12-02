@@ -11,7 +11,10 @@ pub mod frames;
 
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
-use sanguai_domain::{ChatMessage, Monster, QaEntry, Role};
+use sanguai_domain::{
+    ChatMessage, Monster, MonsterCount, QaEntry, Role, StatsToday, StoreError, StoreErrorCode,
+    WeeklyAggregate,
+};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -171,6 +174,11 @@ pub struct Assets {
 
 impl Assets {
     pub fn load(ctx: &egui::Context) -> Self {
+        // 取证钩子：模拟“动画帧/立绘文件缺失”，界面必须降级为占位而不是崩溃。
+        if std::env::var("SANXIAOYAO_HIDE_ASSETS").as_deref() == Ok("1") {
+            eprintln!("[assets] 模拟资源缺失（SANXIAOYAO_HIDE_ASSETS=1）：全部走占位降级");
+            return Self::default();
+        }
         let mut tex = HashMap::new();
         for (id, bytes, label) in [
             ("dujiao", IMG_DUJIAO, "独角小妖"),
@@ -310,6 +318,224 @@ pub fn card_frame() -> egui::Frame {
             spread: 0.0,
             color: Color32::from_black_alpha(10),
         })
+}
+
+// ---------------- 阶段 2 · 数据层契约对齐组件 ----------------
+//
+// 以下类型的字段/错误约定全部照 `docs/phase2-db-contract.md`：
+//   - 错误：`StoreError` 序列化为 `{"code":"invalid_input","message":"..."}`，
+//     映射到 http 状态码 400/404/409/500（契约 §3）。下方 `StoreFailure` 只负责
+//     “把这个错误翻成人话”，不改数据层任何类型。
+//   - 主题：`topics()` 返回 11 项 `TopicDef { id, label, keywords }`，
+//     顺序即展示顺序（契约 §4.3）。
+//   - 统计：`StatsToday { total, by_monster, shop_total }`，
+//     `by_monster` 为 `MonsterCount { monster, count }`；
+//     带 shop_id 时 `shop_total` 为该店今日量（契约 §4.5 + domain）。
+//   - 周报：`WeeklyAggregate`（total / sessions / devices / by_monster / by_source /
+//     shops / topics / daily），其中 `TopicStat { topic, label, keywords, asked, heat }`、
+//     `DailyCount { day, total }`、`SourceCount`、`ShopStat`（契约 §4.3）。
+
+/// 数据层错误的界面化包装：只读 `StoreError` 的公开字段（`code` / `message`），
+/// 按契约 §3 给出中文文案与是否可重试的建议。缺失/未知错误按 `Io` 兜底。
+pub struct StoreFailure<'a> {
+    pub code: StoreErrorCode,
+    pub message: &'a str,
+}
+
+impl<'a> StoreFailure<'a> {
+    pub fn new(err: &'a StoreError) -> Self {
+        Self {
+            code: err.code.clone(),
+            message: &err.message,
+        }
+    }
+
+    /// 契约 §3 的 HTTP 状态码，界面可据此区分“输入错/找不到/冲突/服务端坏”。
+    pub fn http_status(&self) -> u16 {
+        match self.code {
+            StoreErrorCode::InvalidInput => 400,
+            StoreErrorCode::NotFound => 404,
+            StoreErrorCode::Conflict => 409,
+            StoreErrorCode::Io | StoreErrorCode::Schema => 500,
+        }
+    }
+
+    /// 给人看的一句话；`message` 原样保留，便于对照后台日志。
+    pub fn human(&self) -> String {
+        let hint = match self.code {
+            StoreErrorCode::InvalidInput => "请求参数不合法",
+            StoreErrorCode::NotFound => "没找到对应记录",
+            StoreErrorCode::Conflict => "状态冲突（可能已关闭或重复操作）",
+            StoreErrorCode::Io => "本地存储读写失败",
+            StoreErrorCode::Schema => "数据结构版本不匹配",
+        };
+        format!("{hint}：{}", self.message)
+    }
+
+    /// 展示一行错误条（红字 + 灰字状态码），返回本身的文字便于日志复用。
+    pub fn show(&self, ui: &mut egui::Ui) -> String {
+        let text = self.human();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("⚠").size(FS_SUB).color(C_RED));
+            ui.label(RichText::new(&text).size(FS_SUB).color(C_RED));
+            ui.label(
+                RichText::new(format!("(HTTP {})", self.http_status()))
+                    .size(FS_TINY)
+                    .color(C_GREY),
+            );
+        });
+        text
+    }
+}
+
+/// 主题清单（照契约 §4.3 的顺序）：返回 `(id, 中文名, 关键词)`。
+/// 供聊天气泡的“话题”标签与后台主题分布使用，避免各处另抄一份表。
+pub fn topic_catalog() -> Vec<(String, String, Vec<String>)> {
+    sanguai_domain::topics()
+        .into_iter()
+        .map(|t| {
+            (
+                t.id.to_string(),
+                t.label.to_string(),
+                t.keywords.iter().map(|k| k.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// 主题 id → 中文名；未知 id 原样返回（契约允许 `other` 及未来新增主题）。
+pub fn topic_label(id: &str) -> String {
+    sanguai_domain::topics()
+        .into_iter()
+        .find(|t| t.id == id)
+        .map(|t| t.label.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// 一条事实标签行（如“本次话题：美食推荐”），用于聊天气泡下方补充信息。
+pub fn fact_line(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(FS_TINY).color(C_GREY));
+        ui.label(RichText::new(value).size(FS_TINY).color(C_TEAL));
+    });
+}
+
+/// 小妖回复下方的“元信息”行：契约里 `ChatResponse.topic` 是主题 id，
+/// 界面上要翻成中文；`session_id` 只显示尾部 8 位，方便排查又不占版面。
+/// 两者都为空时整行不画（旧服务端/离线回复的兼容路径）。
+pub fn reply_meta_line(ui: &mut egui::Ui, topic: Option<&str>, session_id: Option<&str>) {
+    let topic_txt = topic.filter(|s| !s.is_empty()).map(topic_label);
+    let sid_txt = session_id
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("会话 …{}", &s[s.len().saturating_sub(8)..]));
+    if topic_txt.is_none() && sid_txt.is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(t) = &topic_txt {
+            ui.label(
+                RichText::new(format!("话题：{t}"))
+                    .size(FS_TINY)
+                    .color(C_TEAL),
+            );
+        }
+        if let Some(s) = &sid_txt {
+            ui.label(RichText::new(s).size(FS_TINY).color(C_GREY));
+        }
+    });
+}
+
+/// 本店今日统计卡（契约 `StatsToday`）：`shop_total` 可空，缺失时显示总条数，
+/// 并在备注里注明“店铺维度未启用”，不把 None 当成 0 去误导读者。
+pub fn stats_today_card(ui: &mut egui::Ui, stats: &StatsToday, status: &str) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("本店今日咨询").size(FS_SECTION).strong().color(C_TEAL));
+        ui.add_space(8.0);
+        if let Some(n) = stats.shop_total {
+            ui.label(RichText::new(format!("本店今日咨询：{n} 次")).size(16.0));
+        } else {
+            ui.label(RichText::new(format!("今日咨询：{} 次（全部）", stats.total)).size(16.0));
+            ui.label(
+                RichText::new("注：后台未返回本店维度计数，以上为总量。")
+                    .size(FS_TINY)
+                    .color(C_GREY),
+            );
+        }
+        let by = monster_counts_line(&stats.by_monster);
+        ui.label(RichText::new(by).size(FS_SUB).color(C_INK));
+        if !status.is_empty() {
+            ui.label(RichText::new(status).size(FS_TINY).color(C_RED));
+        }
+    });
+}
+
+/// 小妖 id → 中文名（`MonsterCount.monster` 是 id，界面上要显示人话）。
+pub fn monster_label(id: &str) -> String {
+    sanguai_domain::monsters()
+        .into_iter()
+        .find(|m| m.id == id)
+        .map(|m| m.name.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// 按小妖的接待次数列表（`MonsterCount` 原样对齐），供统计卡/周报复用。
+pub fn monster_counts_line(by: &[MonsterCount]) -> String {
+    if by.is_empty() {
+        return "（暂无分小妖数据）".to_string();
+    }
+    by.iter()
+        .map(|mc| format!("{} {} 次", monster_label(&mc.monster), mc.count))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// 周报聚合卡（契约 `WeeklyAggregate`）：总量 / 会话数 / 设备数 + 主题分布。
+/// 空数据时明确写“本段时间没有真实咨询”，而不是留白。
+pub fn weekly_report_card(ui: &mut egui::Ui, agg: &WeeklyAggregate) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("经营周报").size(FS_SECTION).strong().color(C_TEAL));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (k, v) in [
+                ("咨询", agg.total),
+                ("会话", agg.sessions),
+                ("设备", agg.devices),
+            ] {
+                chip(ui, &format!("{k} {v}"));
+            }
+        });
+        ui.add_space(8.0);
+        if agg.topics.is_empty() {
+            ui.label(
+                RichText::new("本段时间没有真实咨询（聚合为空，非故障）。")
+                    .size(FS_SUB)
+                    .color(C_GREY),
+            );
+            return;
+        }
+        let top = agg.topics.iter().filter(|t| t.asked > 0).take(5);
+        for t in top {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&t.label).size(FS_SUB).color(C_INK));
+                ui.label(
+                    RichText::new(format!("{} 次", t.asked))
+                        .size(FS_TINY)
+                        .color(C_GREY),
+                );
+                // heat ∈ [0,1]；用像素条画热度，避免依赖额外控件。
+                let (r, _) = ui.allocate_exact_size(egui::vec2(120.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 4.0, C_LINE);
+                let w = (r.width() * t.heat.clamp(0.0, 1.0)).max(2.0);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())),
+                    4.0,
+                    C_TEAL,
+                );
+            });
+        }
+    });
 }
 
 pub fn form_label(ui: &mut egui::Ui, text: &str) {
@@ -735,6 +961,9 @@ pub struct ChatState {
     pub msgs: Vec<ChatMessage>,
     pub input: String,
     pub suggestions: Vec<String>,
+    /// 最近一条回复的元信息（契约 `ChatResponse.topic` / `session_id`）。
+    /// 只用于界面展示，不写进持久化的消息里。
+    pub last_meta: Option<(Option<String>, Option<String>)>,
 }
 
 pub enum ChatAction {
@@ -870,6 +1099,11 @@ pub fn chat_panel(
             }
         });
 
+    if let Some((topic, sid)) = &state.last_meta {
+        let (t, s) = (topic.clone(), sid.clone());
+        reply_meta_line(ui, t.as_deref(), s.as_deref());
+        ui.add_space(4.0);
+    }
     ui.add_space(8.0);
     if !state.suggestions.is_empty() {
         let suggestions = state.suggestions.clone();

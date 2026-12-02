@@ -226,6 +226,7 @@ impl MerchantApp {
             self.thinking = false;
             let tag = if resp.source == "ai" { "AI增强" } else { "本地知识库" };
             self.chat.suggestions = resp.suggestions.clone();
+            self.chat.last_meta = Some((resp.topic.clone(), resp.session_id.clone()));
             self.chat.msgs.push(ChatMessage {
                 role: Role::Bot,
                 text: resp.answer,
@@ -558,36 +559,43 @@ impl MerchantApp {
             self.bind_hint(ui);
             return;
         }
-        kit::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("本店今日咨询").size(19.0).strong().color(kit::C_TEAL));
-            ui.add_space(8.0);
-            if kit::primary_button(ui, "刷新统计", kit::C_TEAL).clicked() {
-                match self.client().stats(self.bound.as_deref()) {
-                    Ok(s) => {
-                        self.stats = Some(s);
-                        self.stats_status.clear();
-                    }
-                    Err(e) => self.stats_status = format!("取统计失败：{e}"),
-                }
-            }
-            ui.add_space(8.0);
-            if let Some(s) = &self.stats {
-                ui.label(RichText::new(format!("本店今日咨询：{} 次", s.shop_total.unwrap_or(0))).size(16.0));
-                for mc in &s.by_monster {
-                    ui.label(format!("· {} 接待：{} 次", monster_name(&mc.monster), mc.count));
-                }
+        if let Some(s) = &self.stats {
+            kit::stats_today_card(ui, s, &self.stats_status);
+        } else {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("注：这里只统计本店（按 shop_id 隔离），看不到别家数据。")
-                        .size(12.5)
-                        .color(kit::C_GREY),
+                    RichText::new("本店今日咨询")
+                        .size(19.0)
+                        .strong()
+                        .color(kit::C_TEAL),
                 );
-            } else if !self.stats_status.is_empty() {
-                ui.label(RichText::new(&self.stats_status).size(13.0).color(kit::C_RED));
-            } else {
-                ui.label(RichText::new("点「刷新统计」从后台取本店数据。").size(13.0).color(kit::C_GREY));
-            }
-        });
+                ui.add_space(8.0);
+                if kit::primary_button(ui, "刷新统计", kit::C_TEAL).clicked() {
+                    match self.client().stats(self.bound.as_deref()) {
+                        Ok(s) => {
+                            self.stats = Some(s);
+                            self.stats_status.clear();
+                        }
+                        Err(e) => self.stats_status = format!("取统计失败：{e}"),
+                    }
+                }
+                ui.add_space(8.0);
+                if self.stats_status.is_empty() {
+                    ui.label(
+                        RichText::new("点「刷新统计」从后台取本店数据。")
+                            .size(13.0)
+                            .color(kit::C_GREY),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(&self.stats_status)
+                            .size(13.0)
+                            .color(kit::C_RED),
+                    );
+                }
+            });
+        }
     }
 
     fn view_settings(&mut self, ui: &mut egui::Ui) {

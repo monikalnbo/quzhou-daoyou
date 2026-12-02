@@ -277,6 +277,8 @@ impl VisitorApp {
             };
             if let Some(st) = self.chats.get_mut(&mid) {
                 st.suggestions = p.resp.suggestions.clone();
+                // 契约 ChatResponse.topic / session_id：展示话题中文名与会话尾号。
+                st.last_meta = Some((p.resp.topic.clone(), p.resp.session_id.clone()));
             }
             self.push_bot(&mid, p.resp.answer.clone(), Some(tag.to_string()));
         }
