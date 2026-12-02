@@ -20,22 +20,25 @@
   - `0b6826f` 阶段 2-5 周报聚合接入按店铺拆分（契约 §8.1 ShopStat）
   - `eff1acc` 收口：四态截图、联合实测数据、Actions 产物清单留档
   - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run；
-    `ba22dea` 报告与 run 汇总更新到最新 run；`638bf84` 收口补正（截图换正确帧 + 最终 run 物资留档，当前 HEAD）
+    `ba22dea` 报告与 run 汇总更新到最新 run；`638bf84` 收口补正（截图换正确帧 + 产物留档）；
+    `ffac7c5` 最终 run 清单与报告定稿（当前 HEAD）
 
 ## GitHub Actions 真实 run
 
-- **最终 run：`46932696245`**（HEAD `638bf84`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46932696245
-  - job `build-windows`（windows-latest）成功，17:17:25 → 17:19:40 UTC（约 2m15s）
-  - artifact：`SanXiaoYao-Windows`，98,413,010 字节；**已在本机实际下载解压核对**，
-    清单见 `evidence/joint-actions/artifact-listing-638bf84.txt`，与 `ba22dea` 那次的产物 `diff` 无差异
-- 前一次 run：`46931730882`（head `ba22dea`，3m14s，98,413,008 B，已解压核对）
+- **最终 run：`46933039576`**（HEAD `ffac7c5`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46933039576
+  - job `build-windows`（windows-latest）成功，17:22:32 → 17:24:35 UTC（约 2m8s）
+  - artifact：`SanXiaoYao-Windows`，98,413,012 字节；**已在本机实际下载解压核对**，
+    清单见 `evidence/joint-actions/artifact-listing-ffac7c5.txt`，与前几次产物文件/字节数一致
+- 前几次 run：`46932696245`（638bf84，2m15s，98,413,010 B）、`46931730882`（ba22dea，3m14s，98,413,008 B）
 - 已完成并核对过的 run：`46931238402`（head `52f25c9`，2m32s）、`46929656942`（head `e2de785`，1m51s）、
   `46928349739`（head `eff1acc`，2m09s）——artifact 均已实际下载解压，文件与字节数逐一相同；
   `46931168655`（3b64f07）、`46923321262`（head `0b6826f`，2m20s）同样成功、结构相同。
   完整列表见 `evidence/joint-actions/RUNS.md`。
 - 这几次 head 之间只差 evidence 文档，代码与资源未变，所以产物等价；真实解压清单见
-  `evidence/joint-actions/artifact-listing-final.txt`（46929656942）、`artifact-listing-ba22dea.txt`（46931730882）
-  与 `artifact-listing-638bf84.txt`（46932696245），三份 `diff` 均无差异。最终包内三只 mp4 的 sha256 与仓库源文件逐一相同。
+  `evidence/joint-actions/artifact-listing-final.txt`（46929656942）、`artifact-listing-ba22dea.txt`（46931730882）、
+  `artifact-listing-638bf84.txt`（46932696245）与 `artifact-listing-ffac7c5.txt`（46933039576），
+  四份清单 `diff` 均无差异。最终包内三只 mp4 的 sha256 与仓库源文件逐一相同。
+  （exe/dll 每次重编因 PE 构建时间戳不同而哈希不同，因此按文件清单与字节数比对，不按 exe 哈希比对。）
 
 产物解压后同一个目录，**三个 exe + dll 齐备**：
 
@@ -57,7 +60,7 @@
 - yaguai.mp4 4,593,700
 
 另有 `assets/frames-{dujiao,baibu,yaguai}/f01..f20.png`（各 20 帧）与 `scripts/`。完整清单见
-`evidence/joint-actions/artifact-listing-final.txt`。
+`evidence/joint-actions/artifact-listing-ffac7c5.txt`（最终 run 实际下载）。
 
 ## 头像台 + 四态截图（本机最小 debug 运行）
 
@@ -107,6 +110,9 @@
 ```bash
 git checkout phase2/gui-polish
 git reset --hard ee7398f     # 回到合并数据层文档之后、UI 改动之前
-# 或只回退最后两个提交：
+# 或只回退最后两个功能提交（保留报告/截图留档）：
 git revert --no-edit eff1acc 0b6826f
 ```
+
+本分支最终 HEAD 为 `ffac7c5`，相对 `main`（`afd9456`）共 19 个提交；数据层合并点
+`ee7398f`（= `origin/phase2/db-layer-evidence` 的 `ab0727f`）及其之后均为 GUI/报告提交。

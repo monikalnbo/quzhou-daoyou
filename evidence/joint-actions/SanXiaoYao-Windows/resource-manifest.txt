@@ -1,0 +1,76 @@
+# 《三小妖上岗》Windows 分发包资源清单
+# 生成时间：2026-12-02T16:14:28Z
+# 列：路径  字节  sha256  说明
+# 说明中 [embedded] = 编译期 include_bytes! 编进 exe（运行不依赖外部文件）
+#        [bundled]  = 随包附带，供复现抽取/核对源视频
+
+assets/videos/dujiao.mp4                                    4868564  581b809ac13e75f6cf6cdfb32644286b671ad5ab91dfb03e328ae620394314e9  [bundled] 源视频 10s/24fps/960x960 h264
+assets/videos/baibu.mp4                                     6139020  69a3926434f80c01203f6b6a32c9d9838526069e12ff56cfd3969cedaba2b873  [bundled] 源视频 10s/24fps/960x960 h264
+assets/videos/yaguai.mp4                                    4593700  24972e34556f1699c130add6f2e7005fe3533562286c189265285630c112c7c1  [bundled] 源视频 10s/24fps/960x960 h264
+assets/frames-dujiao/f01.png                                  61723  823a0b2ae9029f9f5388cffee6c2286986e513187c0ab838c4f57fd95b0973da  [embedded] 动画帧 dujiao #01
+assets/frames-dujiao/f02.png                                  61826  c499413af8b0eb2d436f5e6ce8094ed117defdeabbb86f3729ede8bdf29ff48c  [embedded] 动画帧 dujiao #02
+assets/frames-dujiao/f03.png                                  69902  a279afb9b921c704c652ea80d807da45739e708d3ed80a52640f2cb397a6cb6e  [embedded] 动画帧 dujiao #03
+assets/frames-dujiao/f04.png                                  73964  1beb27098c58cadec41353dd9033ad3caa4659b7fcf384cb54d0cb0dc6452223  [embedded] 动画帧 dujiao #04
+assets/frames-dujiao/f05.png                                  73454  9e40e11e4d1eb2938a9c59ba04dbdb85798f81a106df4226ac5e7a474df8dd08  [embedded] 动画帧 dujiao #05
+assets/frames-dujiao/f06.png                                  75769  fd492f9eaea7f806cb5e99be6fb6d451252971d74f1b92451ac350a4bd805b63  [embedded] 动画帧 dujiao #06
+assets/frames-dujiao/f07.png                                  61217  ebd100d772399b3bc3a9306eb79696b3cf08a8ce2fd9e9e4a5dcb16c62f12222  [embedded] 动画帧 dujiao #07
+assets/frames-dujiao/f08.png                                  74162  55f7085e7c496131340ec37798a8a1e36b9358237c63a886060d7122fbe7187b  [embedded] 动画帧 dujiao #08
+assets/frames-dujiao/f09.png                                  65508  4f8570818754250cfa65c931894df341151048f54c7d7f63fcb63843bf948d8d  [embedded] 动画帧 dujiao #09
+assets/frames-dujiao/f10.png                                  66785  0903e96b06e681d0e00c75eb0a0ef1916bc4d916b3202e8870931fa894b1b9e1  [embedded] 动画帧 dujiao #10
+assets/frames-dujiao/f11.png                                  60895  00d41fa268e42ab091081dd0322a43ce60059edcb6d7a91f6df3956910a81270  [embedded] 动画帧 dujiao #11
+assets/frames-dujiao/f12.png                                  58072  58596caf9516a2be3154a8b4c36132c72a3000f079ed30dee5d2b9748750e0ea  [embedded] 动画帧 dujiao #12
+assets/frames-dujiao/f13.png                                  58709  b969df1be33a3187ba14d2f3ef3aa52385e40b7f7d7072e0d0e03b712e1f508c  [embedded] 动画帧 dujiao #13
+assets/frames-dujiao/f14.png                                  57655  bf0f2119b0ef8c8f4572568ac65584dc56e96b7ff429ca46df5020bbc3673a16  [embedded] 动画帧 dujiao #14
+assets/frames-dujiao/f15.png                                  62664  cb577bbee2dc822c2bdd0ad268f247b61de4936c02af392d2b1802d824b3d6e0  [embedded] 动画帧 dujiao #15
+assets/frames-dujiao/f16.png                                  61941  468084629b5d6c35261ff6745dd73f9a6a58a4a60096e4f8883bc9139b9736d6  [embedded] 动画帧 dujiao #16
+assets/frames-dujiao/f17.png                                  59289  1a60f5fd2dab82e9f220d46e32b22e390d5783a7f21358f3ca43bb2ec11f0df1  [embedded] 动画帧 dujiao #17
+assets/frames-dujiao/f18.png                                  60064  2fdbf0ef0bd21451056a5554ad9e45fb7b6dd491e4110d1b647b4e64e6b7c596  [embedded] 动画帧 dujiao #18
+assets/frames-dujiao/f19.png                                  59659  bbf751df225041ec1c12ef5afe4e28afe72165c3e63b78a251de14e7f9e4fec5  [embedded] 动画帧 dujiao #19
+assets/frames-dujiao/f20.png                                  60918  1bc71a33ce7350be881bf8e88f00124ce9036520896e5cea5d9859a58128ddb6  [embedded] 动画帧 dujiao #20
+assets/frames-baibu/f01.png                                   69691  9cf510f98a8aba46a8783841a4409f5c8b583dddc64ffce61dc9dc915bfd8317  [embedded] 动画帧 baibu #01
+assets/frames-baibu/f02.png                                   69359  ba9a7ee1207320b22dfadad321d491444ae115ceabb63ad72e7340336cbfe475  [embedded] 动画帧 baibu #02
+assets/frames-baibu/f03.png                                   68522  ba9fec30c2697d570008621fe1cdbe60543e20cbb7565bdf4845504a076c7d19  [embedded] 动画帧 baibu #03
+assets/frames-baibu/f04.png                                   71746  adc681e6823ca08fa425891faccbae7cec5277051208209157375c11534d0eda  [embedded] 动画帧 baibu #04
+assets/frames-baibu/f05.png                                   72948  e074ce97d2406bd3c210ceabf741a8df5a8417bba9000f8955dfd06e0fe7884b  [embedded] 动画帧 baibu #05
+assets/frames-baibu/f06.png                                   74888  b52fa3a26cea62586eff957e7c36be0caa582be5cd0424631562e7e8a34a458e  [embedded] 动画帧 baibu #06
+assets/frames-baibu/f07.png                                   77206  70af24ebb43eaa7c83bb295967a6d2c3730e81be494251efc9d9c52d5cd84ad3  [embedded] 动画帧 baibu #07
+assets/frames-baibu/f08.png                                   78547  7af1ceb5de8373cef7abd3651227b9aaacc556e4d2eec72b48b14273e00d2e9a  [embedded] 动画帧 baibu #08
+assets/frames-baibu/f09.png                                   82385  de6fdecc64c6d9926238d17b2bbc2241d1d540be4674502e9e526e7b995953cb  [embedded] 动画帧 baibu #09
+assets/frames-baibu/f10.png                                   84888  59977d0b7da5f95d7f54b7faa0a30ddcc81371e74c9b6f5a2b628bd3fb2f4dba  [embedded] 动画帧 baibu #10
+assets/frames-baibu/f11.png                                   88717  b7eac01a99c2f0edaaa5ed64cd7455f1a42d0fddd750d7be2bd5e67cf17f2d6b  [embedded] 动画帧 baibu #11
+assets/frames-baibu/f12.png                                   89210  dce70b4d97a7214485e91d101aa68ead68734b7dfd8be6804202b1bf303c9dcf  [embedded] 动画帧 baibu #12
+assets/frames-baibu/f13.png                                   95432  5236f76007d8e91bef1fd8f6d8813204f6a3bc9dc6e8d667933bddc96e6909d2  [embedded] 动画帧 baibu #13
+assets/frames-baibu/f14.png                                   91440  4291ab99634e482351af66e0f64bc51d044ca325918a6e02fd3d0d407cc1302f  [embedded] 动画帧 baibu #14
+assets/frames-baibu/f15.png                                   99817  7a5cc5b82c64c7022775cc771486e694335c2b8a039ab6393da3da41bf9fb72e  [embedded] 动画帧 baibu #15
+assets/frames-baibu/f16.png                                   98798  f66550fdd13e8a708d8aaaf16f5dff514f591bf5fe3001683884c012879077b0  [embedded] 动画帧 baibu #16
+assets/frames-baibu/f17.png                                  101054  ececdeab88c238a09681c17815fed136b236764e3b84de5a7486d6f296f27f5e  [embedded] 动画帧 baibu #17
+assets/frames-baibu/f18.png                                  100727  d71b65c38010bbcf9fb890f8591f1fc53c50800ae0ca79873ae9207f351db247  [embedded] 动画帧 baibu #18
+assets/frames-baibu/f19.png                                  101636  47a4e7114827cbb81d6a22564f519e9dca708a6a44016d62fedac60dd2f30432  [embedded] 动画帧 baibu #19
+assets/frames-baibu/f20.png                                  105351  3ba4895087215628281d38f5f90a3912f7e202e18e8051e9486dd4e779a2baca  [embedded] 动画帧 baibu #20
+assets/frames-yaguai/f01.png                                  72646  9395193c59a9bb912da02e27d2254c6b90459f5339619251818b7b87f1f8d5a4  [embedded] 动画帧 yaguai #01
+assets/frames-yaguai/f02.png                                  71787  cb473f5d4095a672ab4439a26a75fd188325b6edabd84cb78c10ce27308a158f  [embedded] 动画帧 yaguai #02
+assets/frames-yaguai/f03.png                                  74233  84c2620e91010870a3f3c70b7c027e4c03bb1e77c189dc9ac51ab1cef67a3232  [embedded] 动画帧 yaguai #03
+assets/frames-yaguai/f04.png                                  74084  4583aceb0b0431555defad0040ef0c42d2dd96ad9f7b76380194afb2049eee1e  [embedded] 动画帧 yaguai #04
+assets/frames-yaguai/f05.png                                  71814  90b13fea29739c91ad95a4341b71b446556ad9c7672acb4d8c9906fd01de5bf8  [embedded] 动画帧 yaguai #05
+assets/frames-yaguai/f06.png                                  69266  68f82bb12a3463f24aa82c042e65afdb60b8d9568b40495a7381c427281f43c6  [embedded] 动画帧 yaguai #06
+assets/frames-yaguai/f07.png                                  72172  deb2f9e691b33bf190bc254402aeabcb3a24960447ac3e4577ee26a9182068e2  [embedded] 动画帧 yaguai #07
+assets/frames-yaguai/f08.png                                  71160  f50e2ae90120f60d666fb9f1da9d1b1387be70c5f9ab375b39179aa752982393  [embedded] 动画帧 yaguai #08
+assets/frames-yaguai/f09.png                                  67504  86288aa6d2a71389e0171ed6bb33eb4a00d27dee628de4bc185b0e2409f4d3ef  [embedded] 动画帧 yaguai #09
+assets/frames-yaguai/f10.png                                  71780  6f7ce55f500054321f83274d96e342e1ca2939bee1ddb94625f09f53d206339a  [embedded] 动画帧 yaguai #10
+assets/frames-yaguai/f11.png                                  61728  af3446154f4fe89673560a24625e482a14f133f69ddbdc5233be0e619ef82d29  [embedded] 动画帧 yaguai #11
+assets/frames-yaguai/f12.png                                  67183  121cc56b115ef2c9d358a53fc50799cf4e237c417bb6c5811aba886a9248acf7  [embedded] 动画帧 yaguai #12
+assets/frames-yaguai/f13.png                                  69456  c134229e8f96d04677075eaed21439446d8d961253cfa9621ae04f9d650431bf  [embedded] 动画帧 yaguai #13
+assets/frames-yaguai/f14.png                                  65294  715aaf489e54c8d1c5f698526f3e96c58efc2709007991c199fab14e9d7754b3  [embedded] 动画帧 yaguai #14
+assets/frames-yaguai/f15.png                                  66397  797aa7253f0e2f8428d2830e9f7b4f2485f02657254a1bc1cfda0fb9bc8489e3  [embedded] 动画帧 yaguai #15
+assets/frames-yaguai/f16.png                                  65750  eab96670b28d1e706aabe469df98b3f6c7af68e4eed4404068b0e6ec10532624  [embedded] 动画帧 yaguai #16
+assets/frames-yaguai/f17.png                                  67956  6d35b3cd47dd6bbffa8ca227d307ba71dbf61389e4ed05eae9f2ffd3c92e8748  [embedded] 动画帧 yaguai #17
+assets/frames-yaguai/f18.png                                  68991  999adcda96f128cc0f814e55e1af1d9712bc32ca0a8826fe5ae5a3dad749050c  [embedded] 动画帧 yaguai #18
+assets/frames-yaguai/f19.png                                  68701  0845116cc615deef1ddce938e584d7c5c74d85f4bcb1ca4465ed94cac8b56cc3  [embedded] 动画帧 yaguai #19
+assets/frames-yaguai/f20.png                                  59852  edcadaf287d69dfe4bf2a7fd7fc44fa9b1a0e76afdee031461e4d58b71f81cbf  [embedded] 动画帧 yaguai #20
+scripts/extract_frames.sh                                      2665  9c1b3204059e54dc9055cd42ffafc0d1a36d6d7d8828f28edecef12b838bf9ca  [bundled] 帧抽取脚本
+README.md                                                     11626  37c38d4d194e8b55809bd142de1ef14e1e0dde2e39629ee193ad43a7266ac000  [bundled] 说明文档
+
+## 资源与程序的对应关系
+动画帧 assets/frames-*/f01..f20.png 由 ui/src/frames.rs 的 include_bytes! 在编译时
+打进 sanguai-visitor.exe / sanguai-merchant.exe / sanguai-server.exe，因此 exe 单独拷走
+也能正常播放动画；assets/videos/*.mp4 仅用于重新抽帧，随包附带便于复现。
