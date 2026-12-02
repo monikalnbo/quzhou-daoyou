@@ -6,6 +6,8 @@
 > 独立克隆：`merged-verify-clone/`（本轮自建，未使用共享工作树，未改动他人检出）。
 > 工具链：`cargo 1.100.1` / `rustc 1.100.1`（rustup stable）。
 > 原始证据：本仓库 `evidence/phase2-merged-verify/`（下称 `evidence/`）。
+> 追补（2026-12-03 02:51，+0800）：按复核结论修正契约文档 4 处，**仅改文档、代码零改动**，
+> 见 §6.3；修正提交 `116b6e2`。
 
 ## 0. 结论
 
@@ -16,7 +18,7 @@
 | 迁移幂等 | 通过：重启后记录数、`migrated_at_ms`、`server_id`、旧键均不变 |
 | `get_shop` 契约 | **完全一致**（`Result<Shop, String>`；不存在 → HTTP 404，文案一致） |
 | `ConsultationQuery.limit` 契约 | **完全一致**（默认 200 / 上限 5000，实测符合） |
-| 契约文档问题 | 4 处：§8.1 两处字段错误、1 处类型遗漏、1 处作用域未写明 |
+| 契约文档问题 | 复核发现 4 处（§8.1 两处字段错误、1 处类型遗漏、1 处作用域未写明），**已修复**：commit `116b6e2`（仅文档，代码零改动；详见 §6.3） |
 | 真实库 | 只读副本复核；原库 sha256 前后一致，未做任何改动 |
 | release 全量编译 | **未执行**；全程仅 debug，详见 §7 |
 
@@ -40,6 +42,8 @@ commit ee12733 数据层落地：会话/咨询/设备/店铺标识与周报聚�
   合并后 HEAD 在数据层四个 crate 上与已验证的 `ee12733` 代码完全一致。
 - HEAD 上 `docs/phase2-db-contract.md` 的 blob 为 `b6add5dae9e37b118a7eb2d62ed01a0322073e0a`，
   sha256 `ccc8e135…b0a612`，与 `db-phase2-delivery/docs/phase2-db-contract.md` 逐字节一致。
+  该 blob 是复核对象（`33abecd`）上的文档；修正提交 `116b6e2` 后，本复核分支上改为
+  `7562b81`（看 `116b6e2^..116b6e2` 的差异即可）。**复核对象 `33abecd` 未变**。
 
 原始记录：`evidence/03-ancestry-and-diff.txt`。
 
@@ -341,17 +345,100 @@ cp -a runtime/run/sanguai_db /tmp/realcopy.XXXX/server/sanguai_db
 - 实测（§3.7）：默认、`limit=2`、`offset+limit`、`limit=9999` 的行为与上述一致。
 - 顺带核对 `SessionQuery.limit` 默认 100 / 上限 1000（`sled_store.rs:598`）与 §8.1 一致。
 
-### 6.3 发现的契约文档问题（逐条）
+### 6.3 发现的契约文档问题（4 处，**已修复**：commit `116b6e2`）
 
-| # | 位置 | 文档写法 | 合并后代码/实测 | 性质 |
-| --- | --- | --- | --- | --- |
-| 1 | §8.1 表格 `MigrationReport` 行（第 576 行） | `from_version, to_version, migrated_logs, already_current` | `migrated, legacy_records, shop_identities, from_version, to_version`（`domain/src/data_layer.rs:711-720`；§4.4 第 360-366 行也正确） | **文档错误**（同一文档 §4.4 自相矛盾） |
-| 2 | §8.1 表格 `StoreError` 行（第 562 行） | `code: ErrorCode` | `code: StoreErrorCode`（`domain/src/data_layer.rs:38-40`；§3 第 85 行正确） | **文档笔误** |
-| 3 | §8.1 类型清单 | 未列 `DailyStats` / `StatsToday` | 二者是对外类型：`/api/stats/today` 出参 `StatsToday{total,by_monster,shop_total?}`（`domain/src/lib.rs:477-484`、§4.6 第 436 行引用）；`DailyStats` 为仓储返回（`domain/src/lib.rs:200`） | **文档遗漏** |
-| 4 | §4.6 `/api/stats/today` 行（第 436 行） | 只写 `?shop_id` → `StatsToday{total,by_monster,shop_total?}`，未说明作用域 | 实测带 `shop_id` 时 `total` 仍是**全站**今日总数，`by_monster` 与 `shop_total` 才是**该店**口径（`application/src/lib.rs:319-326`、`sled_store.rs:337-384`；证据 `31-stats-shop.json`：techang `total:6` / `by_monster baibu:2` / `shop_total:2`） | **文档缺口**（易误读，非代码违约） |
+> 修复提交：`116b6e20f0c23739edc0f71a614ca6f9a013e157`（2026-12-03 02:51，+0800），
+> 只改 `docs/phase2-db-contract.md` 一个文件（`git show --numstat 116b6e2` → `14 3`），
+> **被测代码一行未动**，因此未重跑单测 / E2E（没有触发重跑的条件）。
+> 上述行号修正前后相同（436 / 562 / 576，均为一对一替换）；#3 的 11 行插在旧第 578 行之后，
+> 新文档中占 579-589 行（`DailyStats` 在 583、`StatsToday` 在 584）。
+
+| # | 位置（修正后行号） | 修正前文档写法 | 合并后代码 / 实测依据 | 修复内容 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | §8.1 表格 `MigrationReport` 行（第 576 行） | `from_version, to_version, migrated_logs, already_current` | `domain/src/data_layer.rs:711-720`：`migrated, legacy_records, shop_identities, from_version, to_version`（§4.4 第 360-366 行本来就正确，同一文档自相矛盾） | 字段改为与代码一致的 5 个，并注明「字段与 §4.4 一致」 | **已修复** |
+| 2 | §8.1 表格 `StoreError` 行（第 562 行） | `code: ErrorCode` | `domain/src/data_layer.rs:38-40`：`pub code: StoreErrorCode`（枚举定义在同文件 23-34；§3 第 85 行本来就正确） | 改为 `code: StoreErrorCode` | **已修复** |
+| 3 | §8.1 类型清单（第 578 行后新增） | 未列 `DailyStats` / `StatsToday` | `domain/src/lib.rs:200`：`DailyStats{total, by_monster}`（仓储 `today_stats` 返回）；`domain/src/lib.rs:477-484`：`StatsToday{total, by_monster, shop_total?}`（`shop_total` 带 `#[serde(default)]`，门面 / HTTP 出参） | 新增 11 行「阶段 1 已存在、阶段 2 仍对外可见的统计类型」小表，附复核修正注 | **已修复** |
+| 4 | §4.6 `/api/stats/today` 行（第 436 行） | 只写 `?shop_id` → `StatsToday{total,by_monster,shop_total?}`，未说明作用域 | `application/src/lib.rs:319-326`：`total`/`by_monster` 来自全站的 `today_stats()`，`shop_total` 仅在带 `shop_id` 时填 `today_shop_total(id)`；实测见 §6.3.1-A/B（techang `total:6` / `baibu:2` / `shop_total:2`） | 补「作用域」说明：`total` 恒为全站，`by_monster`/`shop_total` 才是该店口径；不带 `shop_id` 时 `shop_total: null` | **已修复** |
 
 另外：`get_shop` 门面签名、`ConsultationQuery.limit` 200/5000、`SessionQuery.limit` 100/1000
-三处**完全一致**，无出入。
+三处**完全一致**，无出入，无需修改。
+
+#### 6.3.1 字段名依据（复用复核存档的实跑输出）
+
+> 单测与 E2E **未重跑**（`116b6e2` 只含 1 个 `.md` 文件，无代码变更）。下列响应体全部摘自
+> 复核轮「合并后代码实跑」的存档（`evidence/`）；`curl` 命令行是按 MVT 客户端实际发出的
+> `GET <path>` + `X-App-Token` 头写成的**等价复现命令**，本次没有重新执行（复核用的
+> `merged-verify-run/` 与 MVT 二进制在复核结束清理磁盘时已删除）。响应体保留存档原文，
+> 仅把多行 JSON 折行排版；MVT 工具用 `serde_json::Value` 二次序列化，键序为字母序，字段值未改。
+
+**A. `/api/stats/today?shop_id` 的作用域（问题 3、4 的出参字段 + 问题 4 的实测）**
+
+```bash
+curl -s -H 'X-App-Token: sanguai-demo' \
+  'http://127.0.0.1:8642/api/stats/today?shop_id=techang'
+# {"by_monster":[{"count":0,"monster":"dujiao"},{"count":2,"monster":"baibu"},
+#  {"count":0,"monster":"yaguai"}],"shop_total":2,"total":6}
+curl -s -H 'X-App-Token: sanguai-demo' \
+  'http://127.0.0.1:8642/api/stats/today?shop_id=minsu'
+# {"by_monster":[{"count":0,"monster":"dujiao"},{"count":0,"monster":"baibu"},
+#  {"count":0,"monster":"yaguai"}],"shop_total":0,"total":6}
+```
+
+`total` 两次都是 6（全站今日总数）；techang 的 2 只落在 `by_monster.baibu` 与 `shop_total`；
+minsu 从未绑定过咨询，`by_monster` 全 0、`shop_total:0`，但 `total` 仍是 6。
+来源：`evidence/31-stats-shop.json` 的 `detail.techang` / `detail.minsu`（同库 6 条构造数据，§3.7）。
+
+**B. 不带 `shop_id` 时 `shop_total: null`（问题 3 的 `Option` 与问题 4 补充句）**
+
+```bash
+curl -s -H 'X-App-Token: sanguai-demo' 'http://127.0.0.1:8642/api/stats/today'
+# {"by_monster":[{"count":0,"monster":"dujiao"},{"count":0,"monster":"baibu"},
+#  {"count":0,"monster":"yaguai"}],"shop_total":null,"total":0}
+```
+
+来源：`evidence/18f-real-baseline-after-restart.json` 的 `stats` 字段（真实库只读副本迁移后
+重启，§5；当天是 12-03 而数据都在 12-02，故 `total:0`，与字段形状无关）。
+
+**C. `/api/logs/query` 与 `/api/report/aggregate`（全时间窗、真实库只读副本）**
+
+```bash
+curl -s -H 'X-App-Token: sanguai-demo' \
+  'http://127.0.0.1:8642/api/logs/query?limit=5000&from_ms=0&to_ms=9999999999999' \
+  | jq -c '{n:length, first:.[0]}'
+# {"n":13,"first":{"ts":"22:02:47","context":"visitor","shop_id":null,
+#  "monster":"dujiao","user":"衢州有什么好玩的","answer":"…","source":"local",
+#  "id":"legacy-2026-12-02-0012","session_id":null,"device_id":null,
+#  "channel":"visitor","at_ms":1796220167000,"topic":"other","day":"2026-12-02"}}
+curl -s -H 'X-App-Token: sanguai-demo' \
+  'http://127.0.0.1:8642/api/report/aggregate?from_ms=0&to_ms=9999999999999' \
+  | jq -c '{total,daily,by_monster}'
+# {"total":13,"daily":[{"day":"2026-12-02","total":13}],
+#  "by_monster":[{"monster":"dujiao","count":11},{"monster":"baibu","count":1},
+#  {"monster":"yaguai","count":1}]}
+```
+
+来源：`evidence/18i-real-logs-all.json`、`18j-real-agg-all.json`；上面两行 `{...}` 与
+`evidence/18m-real-dates-console.log` 中 `inspect-real-copy-dates.sh` 用 `jq` 打印的
+「first record」「aggregate all window」两行逐字一致（§5）。第一条记录里的 `answer` 在
+本次引用中缩为 `…`，存档全文未删。
+
+**D. 为什么问题 1、2 只能用源码佐证，不能贴 curl**
+
+```bash
+curl -s -H 'X-App-Token: sanguai-demo' 'http://127.0.0.1:8642/api/shops/no-such-shop-xyz'
+# 店铺不存在：no-such-shop-xyz          （HTTP 404；来源 evidence/31b-shop-contract.json）
+```
+
+- `StoreError` 经 `infrastructure/src/http_server.rs:46-49` 的 `store_status` 只输出纯文本
+  `message`（`(code, err.message)`），`code` 字段不进 HTTP 响应——所以「`code: StoreErrorCode`」
+  只能以 `domain/src/data_layer.rs:23-40` 与 §3（契约第 85 行，本来就对）为依据。
+- **没有任何 HTTP 路由返回 `MigrationReport`**：`/api/storage/info` 返回的是 `SchemaInfo`
+  （`http_server.rs:362-363`）；`migrate()` 只在 `SledPlatformStore::open()` 内部调用一次
+  （`sled_store.rs:62`；server 入口 `server/src/main.rs:20`）——所以「`MigrationReport` 五个
+  字段」只能以 `domain/src/data_layer.rs:711-720` 与 §4.4（契约第 360-366 行，本来就对）为依据。
+- 旁证：单测 `fresh_store_migrates_and_seeds_shops`（`infrastructure/src/sled_store.rs:903-914`）
+  直接断言 `report.migrated` 与 `report.to_version`，14/14 通过（§2）说明代码里就是这两个
+  字段名，旧文档写法与代码不符。
 
 ## 7. 磁盘、构建边界与清理
 
@@ -367,6 +454,8 @@ cp -a runtime/run/sanguai_db /tmp/realcopy.XXXX/server/sanguai_db
   克隆内 `target/` 已删除（单测后立即 `rm -rf target`）；工具 crate 仅有 `target/debug`（155M，
   复核结束后清理）。
 - 独立克隆内 `git status` 只有新增的 `evidence/phase2-merged-verify/` + 本文档。
+- 追补（契约文档修正 + 本报告更新）：`/dev/vda1 40G 25G 16G 61% /`；**零 cargo 调用**，
+  未生成/残留任何 `target/`（`find` 复核为空），只改了 `docs/` 下两个 `.md`。
 
 ## 8. 复现步骤与恢复命令
 
@@ -436,5 +525,7 @@ cd run && ./sanguai-server --headless &
    真实库数据只做了「只读副本迁移 + 幂等」实跑（§5）。原因是真实库记录都在 2026-12-02，
    无法构造「今天 / 空窗 / 新提问增长」这类断言。此点在 §3.0 已标注，勿把构造数字当真实业务量。
 2. **未跑 release 全量编译**，这是铁律要求，不是遗漏；未跑 `--workspace` / `--all-targets`。
-3. **未修改被测代码**：本轮只复核。发现的 flush 可靠性与契约文档 4 处问题均只记录，未修。
+3. **未修改被测代码**：本轮只复核。flush 可靠性问题**仍未修**（只记录 + 复现，§4）；
+   契约文档 4 处问题已按复核结论修正（commit `116b6e2`，仅 `docs/phase2-db-contract.md`，
+   代码零改动，§6.3）。修正时未重跑单测 / E2E——提交里只有 1 个 `.md`，没有可被影响的代码。
 4. 真实库未做恢复操作（无需恢复：原库 sha 前后一致，未被打开写入）。
