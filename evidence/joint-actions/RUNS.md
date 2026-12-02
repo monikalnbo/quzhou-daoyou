@@ -2,7 +2,8 @@
 
 | run | head | 分支 | 耗时 | artifact |
 | --- | --- | --- | --- | --- |
-| **46934355835**（HEAD `1c47c01`，当前分支末端） | 1c47c01 | phase2/gui-polish | 17:43:33 → 17:45:21 UTC（约 1m48s） | SanXiaoYao-Windows, 98,413,013 B（已下载解压核对） |
+| **46934595603**（HEAD `f10e910`，当前分支末端） | f10e910 | phase2/gui-polish | 17:47:32 → 17:49:48 UTC（约 2m16s） | SanXiaoYao-Windows, 98,413,010 B（已下载解压核对） |
+| 46934355835 | 1c47c01 | phase2/gui-polish | 17:43:33 → 17:45:21 UTC（约 1m48s） | SanXiaoYao-Windows, 98,413,013 B（已下载解压核对） |
 | 46934120276 | 75f7371 | phase2/gui-polish | 17:39:27 → 17:41:14 UTC（约 1m50s） | SanXiaoYao-Windows, 98,413,009 B |
 | 46933969620 | 2e5c868 | phase2/gui-polish | 17:36:45 → 17:38:44 UTC（约 2m） | SanXiaoYao-Windows, 98,413,010 B |
 | 46933776010 | a9a068b | phase2/gui-polish | 17:33:52 → 17:35:47 UTC（约 1m55s） | SanXiaoYao-Windows, 98,413,014 B |
@@ -16,7 +17,7 @@
 | 46928349739 | eff1acc | phase2/gui-polish | 2m09s | SanXiaoYao-Windows, 98,413,012 B（已下载解压核对） |
 | 46923321262 | 0b6826f | phase2/gui-polish | 2m20s | SanXiaoYao-Windows |
 
-- 分支末端 run：https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46934355835
+- 分支末端 run：https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46934595603
 - 这些 run 的 head 提交之间只差 evidence 文档（截图与报告），代码与资源完全相同，因此产物结构一致。
 - 产物清单（exe / dll / 三只 mp4 / 60 帧 / scripts / manifest）以
   `artifact-listing-final.txt`（46929656942）、`artifact-listing-eff1acc.txt`（46928349739）、
