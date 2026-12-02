@@ -230,10 +230,16 @@ FAIL_COUNT=0
 | `scripts/extract_frames.sh` / `gen_resource_manifest.sh` | 2,665 / 2,074 |
 | `README.md` / `resource-manifest.txt` | 11,626 / 11,470 |
 
-- 分支最终 tip `c749e45`（仅追加证据与报告，`git diff eabec33..c749e45 -- '*.rs' '*.toml'` 为 0 行）
-  对应 run **`46972762850`**，同样 `success`，产物 `SanXiaoYao-Windows`
-  （artifact id `15655561529`，98,438,337 字节，`expired=false`）。两个 run 的 workflow
-  与产物结构相同；上表清单来自 46971289179 的实际下载。
+- 后续每个 push 都会自动触发同一 workflow，均成功，且未再改动任何代码/依赖：
+  | run | head | 用途 | 结论 |
+  | --- | --- | --- | --- |
+  | 46971289179 | `eabec33`（修复提交） | 修复本身的 Windows 构建 | success |
+  | 46972762850 | `c749e45`（+报告/证据） | 文档提交的构建 | success |
+  | 46973363470 | `aa2dfde`（分支最终 tip） | 最终 tip 的构建 | success |
+  三个 run 的 workflow 与产物结构相同；上表逐文件清单来自 46971289179 的实际下载。
+  分支最终 tip `aa2dfde` 与修复提交 `eabec33` 的代码差异为 0 行（仅证据/文档）。
+- 本报告定稿后还会随分支推送触发一次构建（内容仅为本报告文本，无代码变化），
+  其结论按同一 workflow 判定，不再逐个列表。
 
 > 说明：本机按硬约束**不跑 release 全量编译**，Windows 包只能来自 Actions；§0 表格中该行
 > 的「真实 GitHub Actions 运行」指 run 46971289179，其余验证项均为本机 debug 实跑。
