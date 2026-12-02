@@ -1,0 +1,12 @@
+# 证物文件 sha256（内容取自本 commit 33abecd 的 git blob）
+# 校验方式: git cat-file -p <blob> | sha256sum
+
+0be3b64bad5749a59b8c390be548ff44de9a7a5c4d9a3dd60e530f73483b4ca9    132245  8fdb32323c64ee6ac1b1b3098e49e5cb082d3805  evidence/phase2-gui/01-idle.png
+7845ac1d7694500b3c3f07b3ada7498ecf51f1cae17e9027c138ed7b7c7f8d01    155268  a5f545bdf514af9eb3c21beb7937c265fbcbb216  evidence/phase2-gui/02-replying.png
+7dd851a6a41b08cc8d6fa02fd7b513f9161911040e5ff3770d26bbb642c97c9c    125977  73fd58d7863187bdb27cdd2c1bdaea68172fe7fe  evidence/phase2-gui/03-after-switch.png
+d7fd5be7de50eb47ccdf3be8acd909d13d12fa4b713f026bfd165407d517b2bf    115568  5ac9b1d4b2375c9fac165f1b8b2975a6ea637abe  evidence/phase2-gui/04-missing-assets.png
+3b90dc829e930b6bf613ad949cc4bcef444437c9641dcd0b958820145b19d3c8      7264  42d5dafbfef48fd491e34ba2140e1d651082c4c4  evidence/phase2-gui/REPORT.md
+f83e3d6627529f8162a4db688a0c3e931c72d4baf4ade159c01a3ec952f3f4af       703  32e4c61224cf44736bbb40e5f847ef28727ffeed  evidence/phase2-gui/DISK.md
+30fd6d6d378a2511b500188882bb4ae432151c35e697dcb6709bf9e5cf846e7b      3150  24a397ab128b52cf5896ae6109a54322e1a09927  evidence/joint-actions/RUNS.md
+bb80fa0e90ef1d9d4501257e07062cfa9bfeac270a2b077069d466f7af9f1283      5973  6f2e112da0807e0c4478dbd9ff95debf05966b0e  evidence/joint-actions/artifact-listing-final.txt
+449c7b42441b402e7dfbcf17fd9f072f40332c9c5ce8169877eea09402377d57      5735  19b520457e18fd2b2f7dec0e56f0cf2c4230794a  evidence/joint-actions/artifact-listing-550650b.txt
