@@ -62,6 +62,8 @@ struct MerchantApp {
     thinking: bool,
     tx: Sender<ChatResponse>,
     rx: Receiver<ChatResponse>,
+    /// 发问成功后置位：下一次界面刷新时自动重取今日统计，不用重启进程
+    refresh_stats: bool,
     // 注册表单
     reg_name: String,
     reg_type: String,
@@ -109,6 +111,7 @@ impl MerchantApp {
             thinking: false,
             tx,
             rx,
+            refresh_stats: false,
             reg_name: String::new(),
             reg_type: String::new(),
             reg_monster: "baibu".to_string(),
@@ -170,6 +173,28 @@ impl MerchantApp {
                 self.shop_error = e;
                 self.shop_full = None;
             }
+        }
+    }
+
+    /// 取一次今日统计（带本店 shop_id）。成功写入 `stats`，失败只更新状态行。
+    fn load_stats(&mut self) {
+        match self.client().stats(self.bound.as_deref()) {
+            Ok(s) => {
+                self.stats = Some(s);
+                self.stats_status.clear();
+            }
+            Err(e) => self.stats_status = format!("取统计失败：{e}"),
+        }
+    }
+
+    /// 取一次周报聚合（本店 / 近 7 天）。失败只更新状态行，不清掉旧数据。
+    fn load_weekly(&mut self) {
+        match self.client().weekly_aggregate(self.bound.as_deref(), 7) {
+            Ok(agg) => {
+                self.weekly = Some(agg);
+                self.stats_status.clear();
+            }
+            Err(e) => self.stats_status = format!("取周报失败：{e}"),
         }
     }
 
@@ -237,6 +262,8 @@ impl MerchantApp {
                 tag: Some(tag.to_string()),
             });
             self.save_chat();
+            // 回复收到了才算一次真实咨询：标记下次界面刷新自动重取统计。
+            self.refresh_stats = true;
         }
     }
 }
@@ -252,6 +279,10 @@ fn monster_name(id: &str) -> String {
 impl eframe::App for MerchantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        if self.refresh_stats && self.bound.is_some() {
+            self.refresh_stats = false;
+            self.load_stats();
+        }
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
@@ -563,63 +594,58 @@ impl MerchantApp {
             self.bind_hint(ui);
             return;
         }
-        if let Some(s) = &self.stats {
-            kit::stats_today_card(ui, s, &self.stats_status);
-            ui.add_space(12.0);
-            if kit::primary_button(ui, "刷新周报聚合", kit::C_GOLD).clicked() {
-                match self.client().weekly_aggregate(self.bound.as_deref(), 7) {
-                    Ok(agg) => {
-                        self.weekly = Some(agg);
-                        self.stats_status.clear();
-                    }
-                    Err(e) => self.stats_status = format!("取周报失败：{e}"),
-                }
+        // 两个刷新入口任何时刻都同时可用：一次统计、一次周报，
+        // 不再受 `stats` 是否已加载影响（旧版 stats 一旦为 Some 就只剩周报按钮）。
+        // 取下限避免与后面的 `&mut self` 方法借用冲突；StatsToday 很小，克隆无压力。
+        match self.stats.clone() {
+            // 状态行统一显示在按钮上方（成功时为空），卡片里不再重复一遍。
+            Some(s) => kit::stats_today_card(ui, &s, ""),
+            None => {
+                kit::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("本店今日咨询")
+                            .size(19.0)
+                            .strong()
+                            .color(kit::C_TEAL),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("还没取过统计，点「刷新统计」从后台取本店数据。")
+                            .size(13.0)
+                            .color(kit::C_GREY),
+                    );
+                });
+            }
+        }
+        if !self.stats_status.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(&self.stats_status)
+                    .size(13.0)
+                    .color(kit::C_RED),
+            );
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if kit::primary_button(ui, "刷新统计", kit::C_TEAL).clicked() {
+                self.load_stats();
             }
             ui.add_space(8.0);
-            match &self.weekly {
-                Some(agg) => kit::weekly_report_card(ui, agg),
-                None => {
-                    ui.label(
-                        RichText::new("点「刷新周报聚合」按店铺 / 主题 / 近 7 天看。")
-                            .size(13.0)
-                            .color(kit::C_GREY),
-                    );
-                }
+            if kit::primary_button(ui, "刷新周报聚合", kit::C_GOLD).clicked() {
+                self.load_weekly();
             }
-        } else {
-            kit::card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
+        });
+        ui.add_space(10.0);
+        match &self.weekly {
+            Some(agg) => kit::weekly_report_card(ui, agg),
+            None => {
                 ui.label(
-                    RichText::new("本店今日咨询")
-                        .size(19.0)
-                        .strong()
-                        .color(kit::C_TEAL),
+                    RichText::new("点「刷新周报聚合」按店铺 / 主题 / 近 7 天看。")
+                        .size(13.0)
+                        .color(kit::C_GREY),
                 );
-                ui.add_space(8.0);
-                if kit::primary_button(ui, "刷新统计", kit::C_TEAL).clicked() {
-                    match self.client().stats(self.bound.as_deref()) {
-                        Ok(s) => {
-                            self.stats = Some(s);
-                            self.stats_status.clear();
-                        }
-                        Err(e) => self.stats_status = format!("取统计失败：{e}"),
-                    }
-                }
-                ui.add_space(8.0);
-                if self.stats_status.is_empty() {
-                    ui.label(
-                        RichText::new("点「刷新统计」从后台取本店数据。")
-                            .size(13.0)
-                            .color(kit::C_GREY),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(&self.stats_status)
-                            .size(13.0)
-                            .color(kit::C_RED),
-                    );
-                }
-            });
+            }
         }
     }
 
