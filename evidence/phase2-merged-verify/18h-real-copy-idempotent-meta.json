@@ -1,0 +1,1 @@
+{"scenario":"real-copy-idempotent-meta","pass":true,"checks":[{"check":"migrated_at_ms_unchanged","ok":true},{"check":"p2_logs_unchanged","ok":true},{"check":"p2_count_unchanged","ok":true},{"check":"legacy_keys_untouched","ok":true},{"check":"server_id_stable","ok":true}],"migrated_at_ms":1796236993873}

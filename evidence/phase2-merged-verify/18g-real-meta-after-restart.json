@@ -1,0 +1,1 @@
+{"scenario":"readmeta","db_dir":"/tmp/realcopy.hRfVC0/server/sanguai_db","schema_version":2,"migrated_at_ms":1796236993873,"server_id":"srv-1a238116551-0000","app_token":"sanguai-demo","seeded":true,"chatlog_days":["2026-12-02"],"p2_logs":13,"p2_count_keys":6,"p2_sessions":0,"p2_devices":0,"legacy_chatlog_keys":1,"legacy_count_keys":6}

@@ -1,0 +1,1 @@
+{"scenario":"query-limits","pass":true,"checks":[{"check":"default_returns_all_6","ok":true},{"check":"limit_2","ok":true},{"check":"offset_1_limit_1","ok":true},{"check":"limit_above_cap_no_error","ok":true}],"detail":{"default":6,"limit2":2,"offset1_limit1":1,"limit9999":6}}

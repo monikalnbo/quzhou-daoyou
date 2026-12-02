@@ -1,0 +1,1 @@
+{"scenario":"read-state","storage":{"devices":0,"logs":3,"migrated_at_ms":1796236875054,"server_id":"srv-1a2380f952e-0000","sessions":0,"shop_identities":2,"version":2},"stats":{"by_monster":[{"count":1,"monster":"dujiao"},{"count":1,"monster":"baibu"},{"count":1,"monster":"yaguai"}],"shop_total":null,"total":3},"logs_count":3,"aggregate_total":3}

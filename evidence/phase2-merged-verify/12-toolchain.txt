@@ -1,0 +1,6 @@
+# 复核所用工具链（2026-12-03 02:41:24 +0800）
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+rustc 1.100.1 (20ddd0171 2026-11-25)
+
+== 单测命令（10-cargo-test.log 的原始命令行）==
+cargo test -p sanguai-infrastructure --lib -- --test-threads=1

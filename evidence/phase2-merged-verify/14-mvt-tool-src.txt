@@ -1,0 +1,4 @@
+# mvt 源码留档（2026-12-03 02:48:28 +0800）
+# 复核客户端 mvt 的完整源码与清单；路径中的工作区前缀已替换为 $WORKSPACE。
+# 原 crate: merged-verify-tools（不属于被测仓库，deps: serde_json / sled 0.34 / chrono）
+sha256(main.rs): ad86356b52d0b7db725886a1170bbd908ada0f169b1d576ea0c3e7bb29ceb078

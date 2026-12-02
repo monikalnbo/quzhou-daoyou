@@ -1,0 +1,4 @@
+real db sha before copy: 381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
+381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2  $WORKSPACE/runtime/run/sanguai_db/db
+copied db sha (should equal source): 381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
+real db sha after run (source must be untouched): 381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2
