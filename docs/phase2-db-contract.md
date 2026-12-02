@@ -396,6 +396,7 @@ impl SanGuaiServices {
         -> Result<ChatResponse, StoreError>;
 
     pub fn shop_identities(&self) -> Vec<ShopIdentity>;
+    pub fn get_shop(&self, shop_id: &str) -> Result<Shop, String>;
     pub fn weekly_report(&self) -> Vec<WeeklyItem>;
     pub fn weekly_items(&self, q: &AggregateQuery) -> Vec<WeeklyItem>;
     pub fn weekly_aggregate(&self, q: &AggregateQuery) -> WeeklyAggregate;
@@ -546,3 +547,86 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 ```bash
 ~/.cargo/bin/cargo test -p sanguai-infrastructure --lib
 ```
+
+---
+
+## 8. 阶段 2 变更清单（供 GUI 那一路对齐）
+
+> 只列**对外可见**的新增 / 变化；已有函数与字段未列出即未变。所有新增字段均带
+> `#[serde(default)]`，旧 JSON 反序列化不受影响；所有新增 HTTP 查询参数均可省略。
+
+### 8.1 新增类型（`domain/src/data_layer.rs`）
+
+| 类型 | 关键字段 | 用途 |
+| --- | --- | --- |
+| `StoreError` | `code: ErrorCode`、`message: String` | 仓储统一错误；`code` → 400/404/409/500 映射见 §3 |
+| `ChatSession` | `id, channel, device_id, shop_id?, monster, started_at_ms, last_active_ms, turn_count, closed, day` | 会话 |
+| `SessionStart` | `channel, device_id?, shop_id?, monster?, device_name?` | 开始/恢复会话入参 |
+| `SessionQuery` | `channel?, shop_id?, device_id?, monster?, from_ms?, to_ms?, limit?`（默认 100，上限 1000） | 会话列表入参 |
+| `DeviceProfile` | `device_id, name, channel, shop_id?, first_seen_ms, last_seen_ms, discoveries` | 设备档案 |
+| `DeviceRegistration` | `device_id?, name?, channel?, shop_id?` | 设备注册/更新入参 |
+| `ShopIdentity` | `shop_id, name, monster, typ, updated_at_ms` | 游客端自动发现用的店铺标识 |
+| `ConsultationQuery` | `shop_id?, monster?, context?, device_id?, session_id?, topic?, from_ms?, to_ms?, limit?, offset?`（`limit` 默认 200，上限 5000） | 咨询检索入参 |
+| `TopicStat` | `topic, label, keywords, asked, heat` | 按主题统计；`heat = asked / 窗口内最高 asked`，0.0–1.0 |
+| `SourceCount` | `source, count` | `local` / `ai` 来源分布 |
+| `ShopStat` | `shop_id?, total, by_monster, by_source` | 按店铺统计；`shop_id: null` = 游客端未绑定店铺导览 |
+| `DailyCount` | `day, total` | 按天趋势 |
+| `WeeklyAggregate` | `from_ms, to_ms, total, sessions, devices, by_monster, by_source, shops, topics, daily` | “按店铺 / 时间窗 / 主题”三合一聚合结果 |
+| `SchemaInfo` | `version, server_id, migrated_at_ms, logs, sessions, devices, shop_identities` | 存储状态 |
+| `MigrationReport` | `from_version, to_version, migrated_logs, already_current` | 迁移结果（幂等标记） |
+| `DiscoveryInfo` | `server_id, shops: Vec<ShopIdentity>` | `GET /api/discovery/info` 出参 |
+
+### 8.2 新增仓储 trait 与方法（默认实现已给，GUI 无需自实现）
+
+| trait | 方法 | 默认实现 |
+| --- | --- | --- |
+| `SessionRepository` | `start_or_resume / touch / get / list / close` | 无（sled 实现） |
+| `DeviceRepository` | `upsert / get / list` | 无（sled 实现） |
+| `ShopIdentityRepository` | `upsert / get / list` | 无（sled 实现） |
+| `PlatformMetaRepository` | `schema_info / server_id / migrate` | 无（sled 实现） |
+| `ConsultationRepository` | `query` | 无（sled 实现，旧键去重合并） |
+| `ConsultationRepository` | `weekly_aggregate` | **有默认实现**：`query` + `aggregate_records`；sled 覆盖为同语义 |
+| `ConsultationRepository` | `record / today_stats / today_shop_total / today_logs` | 原有，语义未变 |
+
+### 8.3 `SanGuaiServices` 构造签名变化（**破坏性**）
+
+```rust
+// 阶段 1（5 参） → 阶段 2（9 参）；server/src/main.rs 已按 9 参组装
+SanGuaiServices::new(kb, shops, consult, config, ai,
+                     sessions, devices, identities, meta)
+```
+
+新增门面方法（GUI 可直接调）：`start_session / get_session / list_sessions /
+close_session / register_device / list_devices / shop_identities / get_shop /
+weekly_aggregate / query_consultations / schema_info / server_id`。
+`ask_visitor_session / ask_shop_session` 为带会话的提问入口，返回
+`Result<ChatResponse, StoreError>`。
+
+### 8.4 既有结构体的新增字段（全部 `#[serde(default)]`，旧调用零改动）
+
+| 结构体 | 新增字段 | 说明 |
+| --- | --- | --- |
+| `ConsultationRecord` | `id?, session_id?, device_id?, channel?, at_ms?, topic?, day?` | 旧记录缺省时 `channel` 按 `context` 推断、`topic` 按 `user` 现场分类 |
+| `ChatRequest` | `device_id?, device_name?, session_id?` | 三个都不带 = 阶段 1 行为 |
+| `ChatResponse` | `session_id?, topic?` | 旧路径返回 `null` |
+| `WeeklyItem` | `topic: Option<String>` | 样例条目 `topic = null`；`asked` 取自 phase1/audit-and-gap-fixes（基线 afd9456 没有），语义未变 |
+
+### 8.5 HTTP 接口变化
+
+| 变化 | 内容 |
+| --- | --- |
+| 新增路由 | `GET/POST /api/sessions`、`GET/DELETE /api/sessions/:id`、`GET/POST /api/devices`、`GET /api/discovery/info`、`GET /api/storage/info`、`GET /api/report/aggregate`、`GET /api/logs/query` |
+| `POST /api/chat` | 请求体可带 `device_id/device_name/session_id`；带了任一个走会话用例，响应回填 `session_id/topic` |
+| 错误响应 | 新增 `StoreError` 映射：`InvalidInput`→400、`NotFound`→404、`Conflict`→409、`Io/Schema`→500 |
+| 鉴权 | 所有新路由同样要求 `X-App-Token`；`/api/ping` 除外 |
+
+### 8.6 GUI 侧接入建议（不改界面代码，仅给调用顺序）
+
+1. 启动：`GET /api/discovery/info` 取 `server_id + shops`，展示“已自动连接后台”。
+2. 游客首次运行：本地持久化 `device_id`（`dev-*`），之后 `POST /api/chat` 带上
+   `device_id + device_name`，从响应取 `session_id` 继续会话。
+3. 头像台切小妖：下一步提问直接换 `monster`；会话按 `device + channel + shop + day`
+   自动复用，无需手动开新会话。
+4. 统计面板：`GET /api/report/aggregate?days=7`（按店铺看 `shops[]`，按主题看
+   `topics[]`，按时间窗传 `from_ms/to_ms`）。
+5. 会话/设备调试页：`GET /api/sessions`、`GET /api/devices`。
