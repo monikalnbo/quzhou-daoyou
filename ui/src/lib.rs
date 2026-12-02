@@ -506,6 +506,25 @@ pub fn weekly_report_card(ui: &mut egui::Ui, agg: &WeeklyAggregate) {
                 chip(ui, &format!("{k} {v}"));
             }
         });
+        // 契约 §8.1 ShopStat：按店铺拆分；shop_id=None 表示游客端未绑定店铺导览。
+        if !agg.shops.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for s in &agg.shops {
+                    let name = s
+                        .shop_id
+                        .clone()
+                        .unwrap_or_else(|| "未绑定店铺".to_string());
+                    let line = format!(
+                        "{} {}  · {}",
+                        name,
+                        s.total,
+                        monster_counts_line(&s.by_monster)
+                    );
+                    chip(ui, &line);
+                }
+            });
+        }
         ui.add_space(8.0);
         if agg.topics.is_empty() {
             ui.label(

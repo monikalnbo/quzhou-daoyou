@@ -78,6 +78,8 @@ struct MerchantApp {
     // 统计
     stats: Option<StatsToday>,
     stats_status: String,
+    /// 契约 §8：按店铺/时间窗/主题三合一聚合（GET /api/report/aggregate）
+    weekly: Option<WeeklyAggregate>,
 }
 
 impl MerchantApp {
@@ -120,6 +122,7 @@ impl MerchantApp {
             qa_status: String::new(),
             stats: None,
             stats_status: String::new(),
+            weekly: None,
         }
     }
 
@@ -140,6 +143,7 @@ impl MerchantApp {
             .unwrap_or_default();
         self.chat.suggestions.clear();
         self.stats = None;
+        self.weekly = None;
     }
 
     fn ensure_shop_loaded(&mut self) {
@@ -561,6 +565,27 @@ impl MerchantApp {
         }
         if let Some(s) = &self.stats {
             kit::stats_today_card(ui, s, &self.stats_status);
+            ui.add_space(12.0);
+            if kit::primary_button(ui, "刷新周报聚合", kit::C_GOLD).clicked() {
+                match self.client().weekly_aggregate(self.bound.as_deref(), 7) {
+                    Ok(agg) => {
+                        self.weekly = Some(agg);
+                        self.stats_status.clear();
+                    }
+                    Err(e) => self.stats_status = format!("取周报失败：{e}"),
+                }
+            }
+            ui.add_space(8.0);
+            match &self.weekly {
+                Some(agg) => kit::weekly_report_card(ui, agg),
+                None => {
+                    ui.label(
+                        RichText::new("点「刷新周报聚合」按店铺 / 主题 / 近 7 天看。")
+                            .size(13.0)
+                            .color(kit::C_GREY),
+                    );
+                }
+            }
         } else {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
