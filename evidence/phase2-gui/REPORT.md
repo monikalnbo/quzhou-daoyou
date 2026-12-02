@@ -25,11 +25,11 @@
 
 ## GitHub Actions 真实 run
 
-- **分支末端 run：`46933776010`**（HEAD `a9a068b`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46933776010
-  - job `build-windows`（windows-latest）成功，17:33:52 → 17:35:47 UTC（约 1m55s）
-  - artifact：`SanXiaoYao-Windows`，98,413,014 字节；**已在本机实际下载解压核对**，
+- **分支末端 run：`46933969620`**（HEAD `2e5c868`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46933969620
+  - job `build-windows`（windows-latest）成功，17:36:45 → 17:38:44 UTC（约 2m）
+  - artifact：`SanXiaoYao-Windows`，98,413,010 字节；**已在本机实际下载解压核对**，
     清单见 `evidence/joint-actions/artifact-listing-8d5e1c7.txt`，与前几次产物文件/字节数一致
-- 前一次 run：`46933457720`（8d5e1c7，1m36s，98,413,013 B，已下载解压核对）；更早的 run：`46933039576`（ffac7c5，2m8s，98,413,012 B）、`46932696245`（638bf84，2m15s，98,413,010 B）、
+- 前一次 run：`46933776010`（a9a068b，1m55s，98,413,014 B）；更早：`46933457720`（8d5e1c7，1m36s，98,413,013 B，已解压核对）、`46933039576`（ffac7c5，2m8s，98,413,012 B）、`46932696245`（638bf84，2m15s，98,413,010 B）、
   `46931730882`（ba22dea，3m14s，98,413,008 B）
 - 已完成并核对过的 run：`46931238402`（head `52f25c9`，2m32s）、`46929656942`（head `e2de785`，1m51s）、
   `46928349739`（head `eff1acc`，2m09s）——artifact 均已实际下载解压，文件与字节数逐一相同；
@@ -115,5 +115,5 @@ git reset --hard ee7398f     # 回到合并数据层文档之后、UI 改动之�
 git revert --no-edit eff1acc 0b6826f
 ```
 
-本分支最终 HEAD 为 `a9a068b`，相对 `main`（`afd9456`）共 19 个提交；数据层合并点
+本分支最终 HEAD 为 `2e5c868`（分支上最后若干提交只改 evidence 文档），相对 `main`（`afd9456`）共 19 个提交；数据层合并点
 `ee7398f`（= `origin/phase2/db-layer-evidence` 的 `ab0727f`）及其之后均为 GUI/报告提交。
