@@ -1,0 +1,24 @@
+[package]
+name = "sanguai-infrastructure"
+version = "1.0.0"
+edition = "2021"
+description = "三小妖上岗 — 基础设施层：sled 仓储 / OpenAI 网关 / HTTP 客户端与服务端传输"
+
+[lib]
+name = "sanguai_infrastructure"
+crate-type = ["dylib"]
+
+[features]
+default = []
+http-server = ["dep:axum", "dep:tokio"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sled = "0.34"
+ureq = { version = "2", features = ["json", "tls"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+axum = { version = "0.7", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"], optional = true }
+sanguai-domain = { path = "../domain" }
+sanguai-application = { path = "../application" }

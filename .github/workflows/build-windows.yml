@@ -17,12 +17,30 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release
-        run: cargo build --release
+      # 整个 workspace 一起构建：三层 DDD 库各产出一个 dll，
+      # 三个 exe 与同一套 dll 配套（不要分开构建，否则 dll 不是同一批）
+      - name: Build release (workspace)
+        run: cargo build --release --workspace
 
-      - name: Upload exe
+      # 分发形态：三个 exe + 若干 dll 放同一目录即可运行。
+      # 除三层库的 dll 外，Rust dylib 还依赖工具链的 std 动态库，
+      # 一并从工具链目录拷入（存在才拷）。
+      - name: Stage distribution files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/sanguai-server.exe dist/
+          Copy-Item target/release/sanguai-visitor.exe dist/
+          Copy-Item target/release/sanguai-merchant.exe dist/
+          Copy-Item target/release/*.dll dist/ -ErrorAction SilentlyContinue
+          $sysroot = rustc --print sysroot
+          $stdDll = Get-ChildItem "$sysroot/lib/rustlib/*/lib/std-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($stdDll) { Copy-Item $stdDll.FullName dist/ }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload exes + dlls
         uses: actions/upload-artifact@v4
         with:
           name: SanXiaoYao-Windows
-          path: target/release/*.exe
+          path: dist/*
           if-no-files-found: error

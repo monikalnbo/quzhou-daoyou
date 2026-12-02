@@ -1,0 +1,17 @@
+[package]
+name = "sanguai-merchant"
+version = "1.0.0"
+edition = "2021"
+description = "三小妖上岗 — 商家端（商家上下文）：本店客服 / 雇小妖注册 / 本店问答管理，只访问本店数据"
+
+[[bin]]
+name = "sanguai-merchant"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+serde_json = "1"
+sanguai-domain = { path = "../domain" }
+sanguai-application = { path = "../application" }
+sanguai-infrastructure = { path = "../infrastructure" }
+sanguai-ui = { path = "../ui" }

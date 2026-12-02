@@ -1,96 +1,155 @@
-# 三小妖上岗 · 独立桌面版
+# 三小妖上岗 · 三端分离版
 
-网易智企帝王蟹黑客松（衢州站）参赛作品《三小妖上岗》的**独立产品原型**：
-让《聊斋志异》里的衢州三小妖（独角小妖、白布小妖、鸭小妖）上岗当客服——
+网易智企帝王蟹黑客松（衢州站）参赛作品《三小妖上岗》：
+让《聊斋志异·衢州三怪》里的三只小妖（独角小妖、白布小妖、鸭小妖）上岗当客服——
 游客侧是三小妖导览客服，商家侧是文旅商家「雇小妖当店员」。
 
-这是一个**原生桌面应用**，不依赖浏览器、不依赖服务器，双击 exe 即可运行。
+本版起改为**三端分离 + 组网互联**架构：游客端、商家端、后台是三个独立程序，
+通过 HTTP/JSON API 互联（可跑在 Tailscale 虚拟局域网上），不再整合在一个程序里——
+游客端里没有任何商家 / 后台界面与数据，商家端也只能看到本店数据。
 
-## 技术选型
+## 三端架构（文字版）
 
-| 层 | 选型 |
+```
+                        Tailscale 虚拟局域网（或普通局域网 / 本机回环）
+   ┌──────────────────┐        HTTP/JSON + X-App-Token        ┌──────────────────┐
+   │  游客端           │ ───────────────────────────────────▶ │                  │
+   │  sanguai-visitor │                                       │  后台             │
+   │  导览上下文       │                                       │  sanguai-server  │
+   └──────────────────┘                                       │  平台上下文       │
+   ┌──────────────────┐                                       │                  │
+   │  商家端           │ ───────────────────────────────────▶ │  全部数据在这台：  │
+   │  sanguai-merchant│        只以本店 shop_id 访问           │  知识库 / 店铺 /   │
+   │  商家上下文       │                                       │  咨询记录 / AI配置 │
+   └──────────────────┘                                       └──────────────────┘
+        ▲ 后台连不上时游客端自动回退内嵌知识库（离线模式，界面小字标注）
+```
+
+| 程序 | 职责 |
 | --- | --- |
-| GUI | Rust + eframe/egui 0.29（原生渲染，非网页套壳） |
-| 数据库 | sled 嵌入式 NoSQL（知识库、聊天记录、商家配置、设置全存本地） |
-| AI 接入 | OpenAI 兼容协议（`/chat/completions`），可接官方 / 中转 / 自建网关 |
-| 打包 | 单个可执行文件：字体（Noto Sans CJK SC）、知识库、角色图、动画帧全部内嵌 |
+| `sanguai-server`（后台） | 持有全部数据（知识库、店铺、聊天记录、咨询计数、AI 配置）；提供 HTTP/JSON API（监听 `0.0.0.0:8642`）；带 egui 管理窗口（服务状态、组网地址、AI 配置、店铺列表、周报十件事、今日统计、咨询记录）。`--headless` 可无窗口只跑 API |
+| `sanguai-visitor`（游客端） | 选小妖聊天、讲故事、三小妖打卡线；聊天优先调后台 API，后台连不上自动回退内嵌本地知识库并标注「离线模式」。不包含任何商家 / 后台功能 |
+| `sanguai-merchant`（商家端） | 本店客服聊天、雇小妖注册表单、本店问答增删改、本店咨询量统计。只以本店 `shop_id` 请求；店铺列表接口只返回 id + 店名 + 类型 + 值班小妖等公开字段，不返回别家问答 |
 
-运行时会在 exe 同目录自动生成 `sanguai_db/` 文件夹存放数据，删掉它即恢复出厂状态。
+### API 清单（后台，全部校验请求头 `X-App-Token`，不对返回 401）
 
-## 功能
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/ping` | 连通性检查 |
+| `POST /api/chat` | `{context: visitor\|shop, shop_id?, monster, message}` → `{answer, source: local\|ai, suggestions}`。逻辑与单机版一致：本地匹配 → 有 AI 配置则 OpenAI 协议增强 → 失败回退本地；回复简短约束保留在人设里 |
+| `GET /api/shops` | 店铺公开列表（只给摘要） |
+| `GET /api/shops/{id}` | 一家店的完整数据（商家端维护本店问答用） |
+| `POST /api/shops` | 雇小妖注册，老板的问题生成占位答案 |
+| `POST /api/shops/{id}/qa`、`PUT/DELETE /api/shops/{id}/qa/{idx}` | 本店问答增 / 改 / 删 |
+| `GET /api/report/weekly` | 周报十件事 |
+| `GET /api/stats/today?shop_id=` | 今日统计（带 shop_id 返回该店口径） |
+| `GET /api/logs/today` | 今日咨询记录 |
 
-- **游客端**：选一只小妖聊天（导览讲解 / 贴心答疑 / 夜班美食），顶部头像会呼吸浮动、
-  回复时播放小妖的动作动画；快捷提问、「讲个故事」、「三小妖打卡线」一键生成路线卡。
-- **商家端**：样板商家（特产铺、民宿）的小妖店员客服；后台新雇的店也会出现在这里。
-- **商家后台**：雇小妖申请表（提交生成「上岗证」，店铺与问题自动入库）、
-  《游客最想知道的十件事》周报、今日咨询统计。
-- **设置**：OpenAI 协议配置（base_url / api_key / model）+ 测试连接。
+## DDD 分层说明
 
-### 聊天与 AI 增强逻辑
+代码按领域驱动设计（DDD）四层组织，三个限界上下文共享领域层作为共享内核，
+上下文之间只通过 API / 应用层 DTO 契约通信，不共享数据库表结构之外的耦合：
 
-1. 先用关键词匹配**本地知识库**（衢州文旅问答 29 条 + 传说故事卡 6 张 + 商家问答）。
-2. 开启「AI 增强」且填了 API Key 时：把命中的前 3 条知识作为上下文 + 小妖人设
-   system prompt 调 `{base_url}/chat/completions`，回答标注「AI增强」，
-   并要求模型简短作答（不超过 80 字、只说要点）。
-3. 调用失败 / 超时自动回退到本地知识库答案（带人设语气），标注「本地知识库」。
-4. 没命中知识库时，小妖用人设口吻兜底并推荐 3 个可问的问题，**绝不编造**。
+```
+┌─ 接口层（三个 app，只做界面与协议适配，调应用层，不直接碰 sled / HTTP 细节）
+│    visitor（导览上下文） · merchant（商家上下文） · server（平台上下文）
+│    sanguai-ui：三端共用的 egui 设计系统与聊天组件（静态库，不进 dll）
+├─ 应用层  sanguai_application.dll
+│    用例编排：游客提问 / 商家提问 / 讲故事 / 生成打卡线 / 雇小妖注册 /
+│    商家维护问答 / 生成周报 / 今日统计；跨上下文 DTO 契约；AiGateway 出站端口
+├─ 领域层  sanguai_domain.dll（共享内核）
+│    实体（小妖、店铺、知识条目、会话）、值对象、聚合根（店铺）、
+│    仓储 trait（只定义接口）、领域服务（关键词匹配问答、人设表达）
+│    ——不依赖任何框架（不引 egui / axum / sled）
+└─ 基础设施层  sanguai_infrastructure.dll
+     sled 仓储实现、内嵌知识仓储（游客离线用）、OpenAI 协议网关、
+     HTTP 客户端 / 服务端（axum）传输实现
 
-## 本地构建
+依赖方向：app → application → domain ← infrastructure（实现 domain/application 的 trait 与端口）
+```
 
-需要 stable Rust（rustup 安装即可）：
+### 动态库分发
+
+DDD 每一层各是一个 Rust `dylib`：`sanguai_domain.dll`、`sanguai_application.dll`、
+`sanguai_infrastructure.dll`（Linux 下为 `libsanguai_*.so`）。三个 exe 链接这三个库，
+**分发形态 = 三个 exe + 若干 dll 放同一目录即可运行**，CI artifact 一起打包。
+
+注意：Rust 的 dylib 还会动态依赖工具链自带的 std 动态库
+（Windows `std-<hash>.dll` / Linux `libstd-<hash>.so`），分发时需一并放入同一目录
+（CI 打包步骤已自动从工具链目录拷入；本机手动分发见「构建」一节）。
+因此请**始终整 workspace 一起构建**，保证 exe 与 dll 是同一批产物。
+
+链式 dylib 有一个 rustc 硬约束：整条依赖图里 `std` 只能出现一次
+（否则报 `cannot satisfy dependencies so std only shows up once`）。
+本仓库已在 `.cargo/config.toml` 里统一设置 `-C prefer-dynamic`
+（全图动态链接 std）+ `-Wl,-rpath,$ORIGIN`（从 exe 自身目录找 dll），
+三层 dll 因此都能成立；不要删掉这个配置文件。
+
+本机实测产物大小（Linux，Windows 同量级）：
+
+| 文件 | 大小 |
+| --- | --- |
+| sanguai-server | 39,376,736 B（约 37.6 MiB） |
+| sanguai-visitor | 39,096,032 B（约 37.3 MiB） |
+| sanguai-merchant | 39,104,920 B（约 37.3 MiB） |
+| libsanguai_domain.so | 815,112 B |
+| libsanguai_application.so | 93,192 B |
+| libsanguai_infrastructure.so | 11,649,224 B（约 11.1 MiB，含 axum/tokio/sled） |
+| libstd-<hash>.so（工具链） | 2,840,040 B |
+
+## Tailscale 组网步骤
+
+三端通信就是普通的 HTTP/JSON over TCP，地址可配置，因此天然跑在 Tailscale 上：
+
+1. 三台设备（后台机、游客机、商家机）都安装 Tailscale 并登录**同一账号**；
+2. 在后台机上查看它的 Tailscale 地址（`100.x.x.x`，或 MagicDNS 名如 `xxx.tailnet.ts.net`），
+   可填进后台窗口「总览」里备忘；
+3. 后台机运行 `sanguai-server`（保持窗口开着或用 `--headless`）；
+4. 游客端 / 商家端打开「设置」，后台地址填 `http://100.x.x.x:8642`（或 MagicDNS 名），
+   Token 填与后台一致的值（默认 `sanguai-demo`，在后台总览里可改），保存并测试连接；
+5. 互联完成。同一局域网时填局域网 IP、本机调试填 `127.0.0.1` 同样可用——不需要真的加入任何特定网络，地址怎么填就走哪条路。
+
+安全说明：Token 是演示级的应用层校验（请求头 `X-App-Token`），真正的传输安全由
+Tailscale 的加密隧道提供；不要把 8642 端口直接暴露到公网。
+
+## 构建
 
 ```bash
-cargo build --release
-# 产物：target/release/sanxiaoyao（Windows 上为 sanxiaoyao.exe）
-./target/release/sanxiaoyao
+# 需要 Rust stable（cargo 在 ~/.cargo/bin 时先 export PATH）
+cargo build --release --workspace   # 必须整 workspace 一起构建
+
+# 产物（target/release/）：
+#   sanguai-server / sanguai-visitor / sanguai-merchant        三个可执行
+#   libsanguai_domain.so / libsanguai_application.so /
+#   libsanguai_infrastructure.so                                三层动态库（Windows 为 .dll）
 ```
 
-Linux 下运行需要图形环境（X11/Wayland 均可）。
+手动组装分发目录（Linux 示例）：把三个 exe、三个 `libsanguai_*.so` 和工具链的
+`libstd-*.so`（`$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/lib/`）
+拷到同一目录即可运行；exe 已带 `$ORIGIN` rpath，会从自身目录找库。
+Windows 下把 `target/release` 里的三个 exe、三个 dll 与 `std-*.dll` 放同一目录即可。
 
-## 在 GitHub 上编译 Windows exe
+运行时数据（都在各自 exe 同目录，互不干扰，删掉即恢复出厂）：
 
-本仓库带了 GitHub Actions 工作流（`.github/workflows/build-windows.yml`）：
+| 程序 | 数据目录 |
+| --- | --- |
+| 后台 | `sanguai_db/`（sled：知识库、店铺、咨询记录、AI 配置、Token） |
+| 游客端 | `sanguai_visitor_db/`（连接配置、聊天记录） |
+| 商家端 | `sanguai_merchant_db/`（连接配置、绑定店铺、本店聊天记录） |
 
-1. 把整个项目推到 GitHub 仓库。
-2. 每次 `push` 会自动触发构建；也可以在仓库的 **Actions** 页手动
-   点 **Build Windows → Run workflow**。
-3. 构建完成后，在该次运行页面底部 **Artifacts** 处下载
-   **`SanXiaoYao-Windows`**，里面就是 `sanxiaoyao.exe`。
-4. exe 拷到任何 Windows 电脑上双击即可运行，无需安装、无需联网
-   （AI 增强功能需要联网 + 自备 API Key）。
+GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
+整 workspace 构建，并把三个 exe + 全部 dll（含 std dll）打成一个 artifact
+`SanXiaoYao-Windows` 上传。
 
-## OpenAI 协议配置说明
+## 功能一览
 
-打开应用 →「设置」页：
-
-| 字段 | 说明 | 示例 |
-| --- | --- | --- |
-| 接口地址 base_url | 兼容 OpenAI 协议的服务根地址 | `https://api.openai.com/v1` |
-| API Key | 你的密钥，只存在本机数据库里 | `sk-...` |
-| 模型 model | 模型名 | `gpt-4o-mini` |
-| AI 增强 | 开关。关 = 纯本地知识库模式 | — |
-
-填好后点「测试连接」验证，再点「保存设置」。配置保存在本机 sled 数据库中，
-不会上传到任何地方（除了调用你填写的接口本身）。
-
-## 目录结构
-
-```
-rust-app/
-├── Cargo.toml
-├── README.md
-├── .github/workflows/build-windows.yml   # GitHub 编译 Windows exe
-├── assets/
-│   ├── kb.json          # 知识库种子（首次启动写入 sled）
-│   ├── font.otf         # 内嵌中文字体 Noto Sans CJK SC
-│   ├── dujiao.png / baibu.png / yaguai.png / group.png
-│   └── frames-<monster>/  # 回复中播放的动画帧（从动画视频抽取）
-└── src/
-    ├── main.rs          # 界面、聊天逻辑、存储、AI 调用
-    └── frames.rs        # 动画帧内嵌清单
-```
-
-## 说明
-
-- 商家端两个样板商家为演示数据（虚构），价格均为样板价。
-- 票价、开放时间等信息以景区官方公告为准，知识库不报死数。
+- **游客端**：三只小妖选聊（导览讲解 / 贴心答疑 / 夜班美食），顶部头像台空闲浮动、
+  回复时播放小妖动画帧；快捷提问 chips、无匹配时推荐问题、「讲个故事」、
+  「三小妖打卡线」一键路线卡；离线模式自动兜底。
+- **商家端**：绑定本店后以本店知识答客；雇小妖注册（店名/类型/值班小妖/电话/老板五问，
+  提交后自动绑定，问题生成占位答案）；问答管理增删改即时生效；本店今日咨询统计。
+- **后台**：总览（服务状态、今日咨询量、Tailscale 地址备忘、Token 设置）、
+  AI 配置（base_url / api_key / model + 测试连接，key 只存后台）、店铺列表、
+  小妖周报十件事、今日咨询记录。
+- **问答逻辑**：本地关键词匹配（关键词强信号 + 通用片段停用词兜底）→ 人设语气包装
+  （事实与语气分离）→ 可选 AI 增强（只拿命中知识作上下文，不许编造）→ 失败回退本地。

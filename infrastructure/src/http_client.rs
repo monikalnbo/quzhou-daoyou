@@ -1,0 +1,137 @@
+//! 后台 HTTP 客户端（基础设施层传输实现）：游客端 / 商家端用它调后台用例契约。
+//! 普通 HTTP/JSON over TCP，可跑在 Tailscale 虚拟局域网、普通局域网或本机回环上。
+
+use crate::ConnConfig;
+use sanguai_application::*;
+use sanguai_domain::{QaEntry, Shop, ShopSummary};
+use std::time::Duration;
+
+pub struct HttpBackendClient {
+    base: String,
+    token: String,
+}
+
+impl HttpBackendClient {
+    pub fn new(conn: &ConnConfig) -> Self {
+        Self {
+            base: conn.base_url.trim_end_matches('/').to_string(),
+            token: conn.token.clone(),
+        }
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build()
+    }
+
+    fn err_text(e: ureq::Error) -> String {
+        match e {
+            ureq::Error::Status(401, _) => "鉴权失败：token 不对，请在设置里检查".to_string(),
+            ureq::Error::Status(code, r) => {
+                let text = r.into_string().unwrap_or_default();
+                let brief: String = text.chars().take(120).collect();
+                format!("后台返回 HTTP {code}：{brief}")
+            }
+            ureq::Error::Transport(t) => format!("连不上后台：{t}"),
+        }
+    }
+
+    fn get<T: for<'de> serde::Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base, path);
+        self.agent()
+            .get(&url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(Self::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))
+    }
+
+    fn post<B: serde::Serialize, T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = format!("{}{}", self.base, path);
+        self.agent()
+            .post(&url)
+            .set("X-App-Token", &self.token)
+            .send_json(serde_json::to_value(body).map_err(|e| e.to_string())?)
+            .map_err(Self::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))
+    }
+
+    fn put<B: serde::Serialize, T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = format!("{}{}", self.base, path);
+        self.agent()
+            .request("PUT", &url)
+            .set("X-App-Token", &self.token)
+            .send_json(serde_json::to_value(body).map_err(|e| e.to_string())?)
+            .map_err(Self::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))
+    }
+
+    fn delete<T: for<'de> serde::Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base, path);
+        self.agent()
+            .request("DELETE", &url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(Self::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))
+    }
+
+    pub fn ping(&self) -> Result<(), String> {
+        let _: serde_json::Value = self.get("/api/ping")?;
+        Ok(())
+    }
+
+    pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, String> {
+        self.post("/api/chat", req)
+    }
+
+    /// 店铺公开列表（只有 id / 店名 / 类型 / 值班小妖）
+    pub fn shops(&self) -> Result<Vec<ShopSummary>, String> {
+        self.get("/api/shops")
+    }
+
+    /// 本店完整聚合（商家端维护自己的问答用）
+    pub fn shop_full(&self, id: &str) -> Result<Shop, String> {
+        self.get(&format!("/api/shops/{id}"))
+    }
+
+    pub fn register_shop(&self, req: &RegisterShopRequest) -> Result<Shop, String> {
+        self.post("/api/shops", req)
+    }
+
+    pub fn add_qa(&self, shop_id: &str, qa: &QaEntry) -> Result<Shop, String> {
+        self.post(&format!("/api/shops/{shop_id}/qa"), qa)
+    }
+
+    pub fn update_qa(&self, shop_id: &str, idx: usize, qa: &QaEntry) -> Result<Shop, String> {
+        self.put(&format!("/api/shops/{shop_id}/qa/{idx}"), qa)
+    }
+
+    pub fn delete_qa(&self, shop_id: &str, idx: usize) -> Result<Shop, String> {
+        self.delete(&format!("/api/shops/{shop_id}/qa/{idx}"))
+    }
+
+    pub fn weekly(&self) -> Result<Vec<WeeklyItem>, String> {
+        self.get("/api/report/weekly")
+    }
+
+    pub fn stats(&self, shop_id: Option<&str>) -> Result<StatsToday, String> {
+        match shop_id {
+            Some(id) => self.get(&format!("/api/stats/today?shop_id={id}")),
+            None => self.get("/api/stats/today"),
+        }
+    }
+}

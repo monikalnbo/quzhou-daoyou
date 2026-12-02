@@ -1,0 +1,18 @@
+[package]
+name = "sanguai-server"
+version = "1.0.0"
+edition = "2021"
+description = "三小妖上岗 — 后台端（平台上下文）：API 服务 + 管理窗口，只做协议适配与界面"
+
+[[bin]]
+name = "sanguai-server"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+sanguai-domain = { path = "../domain" }
+sanguai-application = { path = "../application" }
+sanguai-infrastructure = { path = "../infrastructure", features = ["http-server"] }
+sanguai-ui = { path = "../ui" }

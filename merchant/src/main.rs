@@ -1,0 +1,611 @@
+//! 《三小妖上岗》商家端（商家上下文，sanguai-merchant）。
+//! 只做界面与协议适配：本店客服聊天、雇小妖注册、本店问答管理、本店统计，
+//! 全部走后台 API 且只以本店 shop_id 访问——看不到其他商家的数据
+//! （店铺列表接口只返回公开摘要，不含别家问答）。
+
+use eframe::egui;
+use egui::RichText;
+use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
+use sanguai_domain::*;
+use sanguai_infrastructure::http_client::HttpBackendClient;
+use sanguai_infrastructure::{ConnConfig, LocalStore};
+use sanguai_ui as kit;
+use std::sync::mpsc::{Receiver, Sender};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([940.0, 640.0])
+            .with_title("三小妖上岗 · 商家端"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "三小妖上岗 · 商家端",
+        options,
+        Box::new(move |cc| {
+            kit::setup_fonts(&cc.egui_ctx);
+            kit::setup_style(&cc.egui_ctx);
+            Ok(Box::new(MerchantApp::new(&cc.egui_ctx)))
+        }),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Chat,
+    Register,
+    Qa,
+    Stats,
+    Settings,
+}
+
+struct MerchantApp {
+    assets: kit::Assets,
+    store: LocalStore,
+    view: View,
+    // 连接
+    base_url: String,
+    token: String,
+    conn_status: String,
+    // 绑定
+    bound: Option<String>,
+    shops_cache: Vec<ShopSummary>,
+    shops_status: String,
+    // 本店数据
+    shop_full: Option<Shop>,
+    shop_loaded_for: Option<String>,
+    shop_error: String,
+    // 聊天
+    chat: kit::ChatState,
+    thinking: bool,
+    tx: Sender<ChatResponse>,
+    rx: Receiver<ChatResponse>,
+    // 注册表单
+    reg_name: String,
+    reg_type: String,
+    reg_monster: String,
+    reg_phone: String,
+    reg_q: [String; 5],
+    reg_status: String,
+    // 问答管理表单
+    qa_q: String,
+    qa_k: String,
+    qa_a: String,
+    qa_editing: Option<usize>,
+    qa_status: String,
+    // 统计
+    stats: Option<StatsToday>,
+    stats_status: String,
+}
+
+impl MerchantApp {
+    fn new(ctx: &egui::Context) -> Self {
+        let store = LocalStore::open("sanguai_merchant_db");
+        let conn: ConnConfig = store.get("conn").unwrap_or_default();
+        let bound: Option<String> = store.get("bound_shop");
+        let mut chat = kit::ChatState::default();
+        if let Some(id) = &bound {
+            chat.msgs = store.get(&format!("chat:shop:{id}")).unwrap_or_default();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            assets: kit::Assets::load(ctx),
+            store,
+            view: View::Chat,
+            base_url: conn.base_url,
+            token: conn.token,
+            conn_status: String::new(),
+            bound,
+            shops_cache: Vec::new(),
+            shops_status: String::new(),
+            shop_full: None,
+            shop_loaded_for: None,
+            shop_error: String::new(),
+            chat,
+            thinking: false,
+            tx,
+            rx,
+            reg_name: String::new(),
+            reg_type: String::new(),
+            reg_monster: "baibu".to_string(),
+            reg_phone: String::new(),
+            reg_q: Default::default(),
+            reg_status: String::new(),
+            qa_q: String::new(),
+            qa_k: String::new(),
+            qa_a: String::new(),
+            qa_editing: None,
+            qa_status: String::new(),
+            stats: None,
+            stats_status: String::new(),
+        }
+    }
+
+    fn client(&self) -> HttpBackendClient {
+        let conn: ConnConfig = self.store.get("conn").unwrap_or_default();
+        HttpBackendClient::new(&conn)
+    }
+
+    fn bind(&mut self, id: &str) {
+        self.bound = Some(id.to_string());
+        self.store.put("bound_shop", &id.to_string());
+        self.shop_full = None;
+        self.shop_loaded_for = None;
+        self.shop_error.clear();
+        self.chat.msgs = self
+            .store
+            .get(&format!("chat:shop:{id}"))
+            .unwrap_or_default();
+        self.chat.suggestions.clear();
+        self.stats = None;
+    }
+
+    fn ensure_shop_loaded(&mut self) {
+        let Some(id) = self.bound.clone() else {
+            return;
+        };
+        if self.shop_loaded_for.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.shop_loaded_for = Some(id.clone());
+        match self.client().shop_full(&id) {
+            Ok(shop) => {
+                if self.chat.msgs.is_empty() {
+                    self.chat.msgs.push(ChatMessage {
+                        role: Role::Bot,
+                        text: PersonaService::greeting(&shop.monster, Some(&shop)),
+                        tag: None,
+                    });
+                }
+                self.shop_full = Some(shop);
+                self.shop_error.clear();
+            }
+            Err(e) => {
+                self.shop_error = e;
+                self.shop_full = None;
+            }
+        }
+    }
+
+    fn save_chat(&self) {
+        if let Some(id) = self.bound.clone() {
+            self.store.put(&format!("chat:shop:{id}"), &self.chat.msgs);
+        }
+    }
+
+    fn do_send(&mut self, text: String) {
+        let text = text.trim().to_string();
+        let Some(id) = self.bound.clone() else {
+            return;
+        };
+        if text.is_empty() || self.thinking {
+            return;
+        }
+        self.chat.msgs.push(ChatMessage {
+            role: Role::User,
+            text: text.clone(),
+            tag: None,
+        });
+        self.chat.input.clear();
+        self.chat.suggestions.clear();
+        self.save_chat();
+        self.thinking = true;
+        let client = self.client();
+        let monster = self
+            .shop_full
+            .as_ref()
+            .map(|s| s.monster.clone())
+            .unwrap_or_else(|| "baibu".to_string());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let resp = client
+                .chat(&ChatRequest {
+                    context: "shop".to_string(),
+                    shop_id: Some(id),
+                    monster,
+                    message: text,
+                })
+                .unwrap_or_else(|e| ChatResponse {
+                    answer: format!("暂时答不了：{e}"),
+                    source: "local".to_string(),
+                    suggestions: Vec::new(),
+                });
+            let _ = tx.send(resp);
+        });
+    }
+
+    fn poll(&mut self) {
+        while let Ok(resp) = self.rx.try_recv() {
+            self.thinking = false;
+            let tag = if resp.source == "ai" { "AI增强" } else { "本地知识库" };
+            self.chat.suggestions = resp.suggestions.clone();
+            self.chat.msgs.push(ChatMessage {
+                role: Role::Bot,
+                text: resp.answer,
+                tag: Some(tag.to_string()),
+            });
+            self.save_chat();
+        }
+    }
+}
+
+fn monster_name(id: &str) -> String {
+    monsters()
+        .into_iter()
+        .find(|m| m.id == id)
+        .map(|m| m.name.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+impl eframe::App for MerchantApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        if self.thinking {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
+            ui.horizontal(|ui| {
+                for (view, label) in [
+                    (View::Chat, "本店客服"),
+                    (View::Register, "雇小妖"),
+                    (View::Qa, "问答管理"),
+                    (View::Stats, "本店统计"),
+                    (View::Settings, "设置"),
+                ] {
+                    let selected = self.view == view;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(14.5)
+                            .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
+                    )
+                    .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
+                    .stroke(egui::Stroke::new(1.0, kit::C_LINE))
+                    .rounding(egui::Rounding::same(10.0));
+                    if ui.add(btn).clicked() {
+                        self.view = view;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            kit::hline(ui);
+
+            match self.view {
+                View::Settings => self.view_settings(ui),
+                View::Register => self.view_register(ui),
+                View::Chat => self.view_chat(ui),
+                View::Qa => self.view_qa(ui),
+                View::Stats => self.view_stats(ui),
+            }
+        });
+    }
+}
+
+impl MerchantApp {
+    fn bind_hint(&mut self, ui: &mut egui::Ui) {
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("先绑定你的店铺").size(19.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("商家端只访问本店数据。已有店铺就从下面选一家绑定；还没有就去「雇小妖」注册一家。")
+                    .size(13.5)
+                    .color(kit::C_GREY),
+            );
+            ui.add_space(12.0);
+            if kit::ghost_button(ui, "刷新店铺列表").clicked() {
+                match self.client().shops() {
+                    Ok(list) => {
+                        self.shops_cache = list;
+                        self.shops_status = "已从后台取得公开店铺列表（只有店名与值班小妖）。".to_string();
+                    }
+                    Err(e) => self.shops_status = format!("取列表失败：{e}"),
+                }
+            }
+            if !self.shops_status.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&self.shops_status).size(13.0).color(kit::C_GREY));
+            }
+            ui.add_space(8.0);
+            let cache = self.shops_cache.clone();
+            for s in &cache {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}（{} · {}）", s.name, s.typ, monster_name(&s.monster))).size(14.5));
+                    if kit::primary_button(ui, "绑定本店", kit::C_TEAL).clicked() {
+                        self.bind(&s.id);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn view_chat(&mut self, ui: &mut egui::Ui) {
+        if self.bound.is_none() {
+            self.bind_hint(ui);
+            return;
+        }
+        self.ensure_shop_loaded();
+        if !self.shop_error.is_empty() {
+            ui.label(RichText::new(format!("本店数据加载失败：{}", self.shop_error)).color(kit::C_RED));
+            if kit::ghost_button(ui, "重试").clicked() {
+                self.shop_loaded_for = None;
+            }
+            ui.add_space(12.0);
+        }
+        let Some(shop) = self.shop_full.clone() else {
+            ui.label(RichText::new("正在加载本店数据…").color(kit::C_GREY));
+            return;
+        };
+        let monster = monster_by_id(&shop.monster);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            kit::avatar_stage(ui, &self.assets, &monster, self.thinking, Some(&format!("{} · 值班中", shop.name)));
+            ui.add_space(8.0);
+            let avatar = self.assets.avatar(&shop.monster).cloned();
+            let action = kit::chat_panel(
+                ui,
+                &format!("shop-{}", shop.id),
+                &mut self.chat,
+                avatar.as_ref(),
+                &shop.qa,
+                false,
+                self.thinking,
+            );
+            if let Some(kit::ChatAction::Send(t)) = action {
+                self.do_send(t);
+            }
+        });
+    }
+
+    fn view_register(&mut self, ui: &mut egui::Ui) {
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("雇小妖上岗").size(19.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("填完提交到后台，小妖当场上岗。老板的问题会先生成占位答案，之后在「问答管理」里补成正式答案。")
+                    .size(13.5)
+                    .color(kit::C_GREY),
+            );
+            ui.add_space(16.0);
+            let fw = ui.available_width().min(520.0);
+            kit::form_label(ui, "店铺名");
+            kit::form_input(ui, &mut self.reg_name, "例如：老街口胡柚铺", fw);
+            kit::form_label(ui, "店铺类型");
+            kit::form_input(ui, &mut self.reg_type, "例如：特产零售 / 民宿 / 餐饮", fw);
+            kit::form_label(ui, "值班小妖");
+            ui.horizontal(|ui| {
+                for m in monsters() {
+                    ui.radio_value(&mut self.reg_monster, m.id.to_string(), m.name);
+                }
+            });
+            ui.add_space(12.0);
+            kit::form_label(ui, "联系电话");
+            kit::form_input(ui, &mut self.reg_phone, "占位答案里会留这个电话", fw);
+            kit::form_label(ui, "老板最想被问的 5 个问题（可留空）");
+            for i in 0..5 {
+                kit::form_input(ui, &mut self.reg_q[i], &format!("问题 {}", i + 1), fw);
+            }
+            if kit::primary_button(ui, "提交注册，小妖上岗", kit::C_TEAL).clicked() {
+                let req = RegisterShopRequest {
+                    name: self.reg_name.clone(),
+                    typ: self.reg_type.clone(),
+                    monster: self.reg_monster.clone(),
+                    phone: self.reg_phone.clone(),
+                    questions: self.reg_q.to_vec(),
+                };
+                match self.client().register_shop(&req) {
+                    Ok(shop) => {
+                        let id = shop.id.clone();
+                        self.reg_status = format!(
+                            "注册成功！「{}」已上岗，编号 {id}，生成 {} 条占位问答。已自动绑定为本店。",
+                            shop.name,
+                            shop.qa.len()
+                        );
+                        self.bind(&id);
+                    }
+                    Err(e) => self.reg_status = format!("注册失败：{e}"),
+                }
+            }
+            if !self.reg_status.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&self.reg_status).size(13.0).color(kit::C_TEAL));
+            }
+        });
+    }
+
+    fn view_qa(&mut self, ui: &mut egui::Ui) {
+        if self.bound.is_none() {
+            self.bind_hint(ui);
+            return;
+        }
+        self.ensure_shop_loaded();
+        let Some(shop) = self.shop_full.clone() else {
+            if !self.shop_error.is_empty() {
+                ui.label(RichText::new(format!("本店数据加载失败：{}", self.shop_error)).color(kit::C_RED));
+                if kit::ghost_button(ui, "重试").clicked() {
+                    self.shop_loaded_for = None;
+                }
+            } else {
+                ui.label(RichText::new("正在加载本店数据…").color(kit::C_GREY));
+            }
+            return;
+        };
+        let shop_id = shop.id.clone();
+        // 表单
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(if self.qa_editing.is_some() { "修改问答" } else { "新增问答" })
+                    .size(19.0)
+                    .strong()
+                    .color(kit::C_TEAL),
+            );
+            ui.add_space(12.0);
+            let fw = ui.available_width().min(560.0);
+            kit::form_label(ui, "标准问法");
+            kit::form_input(ui, &mut self.qa_q, "例如：胡柚怎么保存？", fw);
+            kit::form_label(ui, "命中关键词（逗号分隔）");
+            kit::form_input(ui, &mut self.qa_k, "例如：胡柚，保存，放多久", fw);
+            kit::form_label(ui, "答案（事实即可，小妖负责语气）");
+            ui.add_sized(
+                [fw, 72.0],
+                egui::TextEdit::multiline(&mut self.qa_a)
+                    .hint_text("例如：阴凉通风处放两周更甜，冷藏可放一个月。")
+                    .font(egui::TextStyle::Body),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if kit::primary_button(ui, if self.qa_editing.is_some() { "保存修改" } else { "添加问答" }, kit::C_TEAL).clicked() {
+                    let qa = QaEntry {
+                        k: self
+                            .qa_k
+                            .split(['，', ',', '、'])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        q: self.qa_q.trim().to_string(),
+                        a: self.qa_a.trim().to_string(),
+                    };
+                    if qa.q.is_empty() || qa.a.is_empty() {
+                        self.qa_status = "问法和答案都要填。".to_string();
+                    } else {
+                        let result = match self.qa_editing {
+                            Some(idx) => self.client().update_qa(&shop_id, idx, &qa),
+                            None => self.client().add_qa(&shop_id, &qa),
+                        };
+                        match result {
+                            Ok(updated) => {
+                                self.shop_full = Some(updated);
+                                self.qa_status = "已保存到后台，本店客服即时生效。".to_string();
+                                self.qa_q.clear();
+                                self.qa_k.clear();
+                                self.qa_a.clear();
+                                self.qa_editing = None;
+                            }
+                            Err(e) => self.qa_status = format!("保存失败：{e}"),
+                        }
+                    }
+                }
+                if self.qa_editing.is_some() && kit::ghost_button(ui, "取消修改").clicked() {
+                    self.qa_editing = None;
+                    self.qa_q.clear();
+                    self.qa_k.clear();
+                    self.qa_a.clear();
+                }
+            });
+            if !self.qa_status.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&self.qa_status).size(13.0).color(kit::C_TEAL));
+            }
+        });
+        ui.add_space(16.0);
+        // 列表
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("本店问答（{} 条）", shop.qa.len()))
+                    .size(17.0)
+                    .strong()
+                    .color(kit::C_TEAL),
+            );
+            ui.add_space(8.0);
+            for (i, qa) in shop.qa.iter().enumerate() {
+                ui.label(RichText::new(format!("{}. {}", i + 1, qa.q)).size(15.0).strong());
+                ui.label(RichText::new(&qa.a).size(13.5).color(kit::C_GREY));
+                ui.horizontal(|ui| {
+                    if kit::ghost_button(ui, "改这条").clicked() {
+                        self.qa_editing = Some(i);
+                        self.qa_q = qa.q.clone();
+                        self.qa_k = qa.k.join("，");
+                        self.qa_a = qa.a.clone();
+                    }
+                    if kit::ghost_button(ui, "删这条").clicked() {
+                        match self.client().delete_qa(&shop_id, i) {
+                            Ok(updated) => {
+                                self.shop_full = Some(updated);
+                                self.qa_status = "已删除。".to_string();
+                                if self.qa_editing == Some(i) {
+                                    self.qa_editing = None;
+                                }
+                            }
+                            Err(e) => self.qa_status = format!("删除失败：{e}"),
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        });
+    }
+
+    fn view_stats(&mut self, ui: &mut egui::Ui) {
+        if self.bound.is_none() {
+            self.bind_hint(ui);
+            return;
+        }
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("本店今日咨询").size(19.0).strong().color(kit::C_TEAL));
+            ui.add_space(8.0);
+            if kit::primary_button(ui, "刷新统计", kit::C_TEAL).clicked() {
+                match self.client().stats(self.bound.as_deref()) {
+                    Ok(s) => {
+                        self.stats = Some(s);
+                        self.stats_status.clear();
+                    }
+                    Err(e) => self.stats_status = format!("取统计失败：{e}"),
+                }
+            }
+            ui.add_space(8.0);
+            if let Some(s) = &self.stats {
+                ui.label(RichText::new(format!("本店今日咨询：{} 次", s.shop_total.unwrap_or(0))).size(16.0));
+                for mc in &s.by_monster {
+                    ui.label(format!("· {} 接待：{} 次", monster_name(&mc.monster), mc.count));
+                }
+                ui.label(
+                    RichText::new("注：这里只统计本店（按 shop_id 隔离），看不到别家数据。")
+                        .size(12.5)
+                        .color(kit::C_GREY),
+                );
+            } else if !self.stats_status.is_empty() {
+                ui.label(RichText::new(&self.stats_status).size(13.0).color(kit::C_RED));
+            } else {
+                ui.label(RichText::new("点「刷新统计」从后台取本店数据。").size(13.0).color(kit::C_GREY));
+            }
+        });
+    }
+
+    fn view_settings(&mut self, ui: &mut egui::Ui) {
+        if kit::conn_form(ui, &mut self.base_url, &mut self.token, &self.conn_status) {
+            let conn = ConnConfig {
+                base_url: self.base_url.trim().to_string(),
+                token: self.token.trim().to_string(),
+            };
+            self.store.put("conn", &conn);
+            self.conn_status = match HttpBackendClient::new(&conn).ping() {
+                Ok(()) => "连接成功：后台在线。".to_string(),
+                Err(e) => format!("已保存，但暂时连不上：{e}"),
+            };
+            // 连接变了，本店数据要重取
+            self.shop_loaded_for = None;
+            self.shop_full = None;
+        }
+        ui.add_space(16.0);
+        if let Some(id) = self.bound.clone() {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("当前绑定店铺编号：{id}")).size(14.0));
+                ui.add_space(8.0);
+                if kit::ghost_button(ui, "解绑（换一家店）").clicked() {
+                    self.bound = None;
+                    self.shop_full = None;
+                    self.shop_loaded_for = None;
+                    self.chat.msgs.clear();
+                }
+            });
+        }
+    }
+}
