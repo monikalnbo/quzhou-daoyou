@@ -22,10 +22,11 @@
 
 ## GitHub Actions 真实 run
 
-- **最新 run：`46928349739`**  https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46928349739
-  - head `eff1acc`，job `build-windows` 成功，总耗时 **2m09s**（16:45:03 → 16:47:12 UTC）
-  - artifact：`SanXiaoYao-Windows`，98,413,012 字节，已实际下载解压核对
-- 前一个 run：`46923321262`（head `0b6826f`，2m20s，同样成功），artifact 同名同结构。
+- **最新 run：`46929656942`**  https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46929656942
+  - head `e2de785`，job `build-windows` 成功，**1m51s**（16:53:56 → 16:55:44 UTC）
+  - artifact：`SanXiaoYao-Windows`，98,413,007 字节，已实际下载解压核对
+- 前两次同样成功的 run：`46928349739`（head `eff1acc`，2m09s）、`46923321262`（head `0b6826f`，2m20s），
+  artifact 同名同结构，前两次均已下载核对。
 
 产物解压后同一个目录，**三个 exe + dll 齐备**：
 
