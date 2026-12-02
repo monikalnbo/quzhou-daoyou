@@ -3,7 +3,7 @@
 > 基线：`phase2/integration-final` @ `5ca1ec8f62ee3df1af3fa9ec580be20929dfe378`
 > 分支：`phase2/flush-fix-v2`（新建 ref，普通 push；未 force、未改动/删除任何既有远端 ref）
 > 修复 commit：`d81464658aa109103d81666f56b9238b51b3caa4`
-> 证据 commit：`00a430794cd6e7a6e83a8401c606b5b7e323add3`（推送时分支 tip）
+> 证据 commit：`00a430794cd6e7a6e83a8401c606b5b7e323add3`（其后只回写证据/报告，不再改源码）；分支 tip 与报告所在提交以 `git rev-parse origin/phase2/flush-fix-v2` 为准
 > 独立克隆：`/root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-v2-clone/`
 > 证据目录：同克隆内 `evidence/phase2-flush-fix-v2/`（本报告定稿副本也放这里）
 
@@ -173,17 +173,21 @@ sanguai-server 数据已落盘，退出。
 
 - 触发：普通 `git push -u origin phase2/flush-fix-v2`（无 force）；workflow 「Build Windows」`on: push`，`runs-on: windows-latest`，执行 `cargo build --release --workspace` 并上传 `SanXiaoYao-Windows`。
 - 分支 tip：`00a430794cd6e7a6e83a8401c606b5b7e323add3`
-- Run id：`46979677920`；head sha：`00a430794cd6e7a6e83a8401c606b5b7e323add3`（与分支 tip 一致）
-- 事件/分支：`push` → `phase2/flush-fix-v2`；workflow `Build Windows`
-- **结论：`success`**（job `build-windows` 3m25s：2026-12-02T21:56:11Z → 21:59:36Z）
-- 构建证据：日志中 `Run cargo build --release --workspace` → `Finished release profile [optimized] target(s) in 1m 43s`；全 workspace 编译通过（无 error；唯一警告是既有的 `LINK : warning LNK4044: unrecognized option '/Wl,-rpath,$ORIGIN'; ignored`——`.cargo/config.toml` 的 rpath 参数在 Windows 链接器上被忽略，与本次修复无关，分发靠同目录 DLL 已兜住）
-- 产物：`SanXiaoYao-Windows`（artifact id `15660036097`，打包 98,438,389 字节，未过期）
-- 产物内容：`sanguai-server.exe`(30,164,992B) / `sanguai-visitor.exe`(29,955,584B) / `sanguai-merchant.exe`(29,970,432B) / `sanguai_{application,domain,infrastructure}.dll` / `std-3b7b0a042028dca8.dll` / `README.md` / `resource-manifest.txt` / 3 个 mp4 + 60 帧 png，共 74 个文件、解包 117MB
-- 原始元数据：`evidence/phase2-flush-fix-v2/17-actions-run-raw.txt`；逐文件字节数 + sha256 + artifact 信息：`evidence/phase2-flush-fix-v2/ACTION-RUN-46979677920.txt`
+本分支共触发 2 个真实 run（都是 `push`，无 force）：
+
+| run | head | 内容 | 结论 | job 耗时 | artifact |
+| --- | --- | --- | --- | --- | --- |
+| `46979677920` | `00a4307`（修复+证据） | 源码+证据提交 | **success** | 3m25s（21:56:11→21:59:36Z） | `SanXiaoYao-Windows` id `15660036097`，98,438,389B |
+| `46981137774` | `5c114c3`（最终 tip） | 相对上一条只改 `evidence/`（0 个源码文件变化） | **success** | 2m16s（22:04:29→22:06:45Z） | `SanXiaoYao-Windows` id `15659277117`，98,438,390B |
+
+- 构建证据：两次日志都有 `Run cargo build --release --workspace` → `Finished release profile [optimized] target(s) in 1m 43s` / `1m 22s`；全 workspace 编译通过（无 error；唯一警告是既有的 `LINK : warning LNK4044: unrecognized option '/Wl,-rpath,$ORIGIN'; ignored`——`.cargo/config.toml` 的 rpath 参数在 Windows 链接器上被忽略，与本次修复无关，分发靠同目录 DLL 已兜住）。
+- 产物内容（两次一致，共 74 个文件、解包 117MB）：`sanguai-server.exe` / `sanguai-visitor.exe` / `sanguai-merchant.exe`（各约 30MB）+ `sanguai_{application,domain,infrastructure}.dll` + `std-3b7b0a042028dca8.dll` + `README.md` + `resource-manifest.txt` + `scripts/` + 3 个 mp4 + 60 帧 png。
+- 逐文件字节数 + sha256：`ACTION-RUN-46979677920.txt`、`ACTION-RUN-46981137774.txt`；run 原始元数据：`17-actions-run-raw.txt`、`18-actions-run-tip-raw.txt`。
+- 说明：两个 run 源码完全相同，但 exe/dll 的 sha256 **不同**（MSVC 构建含非确定的时间戳/路径元数据）；同一 run 内的 exe 与 dll 是同一批、配套分发，跨 run 不要混用文件。
 
 > 硬约束执行：本机全程**未执行** `cargo build --release`、未执行 `--workspace`；debug 只构建 `-p sanguai-server`（dev profile）用于起服务验证，测完即删 `target`（`df` 记录见 §10）。Windows release 构建只认 Actions 的真实 run，不用本机猜测代替。
 
-**Actions 结论（已在 run 完成后核对，非本机推测）**：run `46979677920` 在 head `00a4307…` 上 `success`；`cargo build --release --workspace` 于 windows-latest 真实执行并产出 3 个 exe + 3 个分层 dll + 工具链 std dll，已附 artifact 逐文件清单与 sha256。本机未跑 release，本报告所有 release/Windows 结论均以此为唯一来源。
+**Actions 结论（已在 run 完成后核对，非本机推测）**：两个 run 均 `success`；`cargo build --release --workspace` 于 windows-latest 真实执行并产出 3 个 exe + 3 个分层 dll + 工具链 std dll，已附 artifact 逐文件清单与 sha256。**最终交付以 tip `5c114c3` 对应的 run `46981137774` 为准**；本机未跑 release，本报告所有 release/Windows 结论均以此为唯一来源。
 
 > 说明：本次推送前该分支尚无远端 ref，所以 GitHub 只触发了一个新的 `Build Windows` run；`phase2/flush-fix` 上的既有 run（如 `46971289179`、`46973363470`）属于另一分支/另一 commit，未被本轮 push 影响（refs 对照见 `09-remote-refs-before/after.txt`）。
 
@@ -259,6 +263,8 @@ git checkout 5ca1ec8f62ee3df1af3fa9ec580be20929dfe378 -- .
 
 **分支名**：`phase2/flush-fix-v2`（远端 `origin/phase2/flush-fix-v2`）
 **修复 commit**：`d81464658aa109103d81666f56b9238b51b3caa4`
-**证据 commit**：`00a430794cd6e7a6e83a8401c606b5b7e323add3`
-**Actions run**：`46979677920` — `success`（head `00a4307…`，artifact `SanXiaoYao-Windows` id `15660036097`）
-**Actions 证据**：`evidence/phase2-flush-fix-v2/17-actions-run-raw.txt`、`ACTION-RUN-46979677920.txt`
+**源码修复 commit**：`d81464658aa109103d81666f56b9238b51b3caa4`
+**证据 commit**：`00a430794cd6e7a6e83a8401c606b5b7e323add3`（其后只回写证据/报告，不改源码）
+**分支 tip**：以 `git rev-parse origin/phase2/flush-fix-v2` 为准（报告随分支交付，Actions run 记录见 §8）
+**Actions run**：`46979677920`（head `00a4307…`）与 `46981137774`（head `5c114c3…`，最终）——均 `success`，artifact `SanXiaoYao-Windows` id `15660036097` / `15659277117`
+**Actions 证据**：`17-actions-run-raw.txt`、`18-actions-run-tip-raw.txt`、`ACTION-RUN-46979677920.txt`、`ACTION-RUN-46981137774.txt`（均在 `evidence/phase2-flush-fix-v2/`）

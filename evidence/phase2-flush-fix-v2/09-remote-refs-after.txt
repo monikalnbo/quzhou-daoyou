@@ -1,7 +1,12 @@
+# 远端 refs 快照（报告定稿时，2026-12-03 06:10:07 +0800）
+# 首次 push（修复+证据 00a4307）后 branch phase2/flush-fix-v2 = 00a430794cd6e7a6e83a8401c606b5b7e323add3
+# 报告提交 5c114c3 推送后，本快照中 phase2/flush-fix-v2 = 5c114c3（本快照之后的新提交若存在，属同分支快进，不影响其它 ref）
+c5911bcfa2515b0aa59a752daa5ec855890a70ed	refs/heads/fix/merchant-stats-refresh
+# 注：快照期间远端出现他人新建的 fix/merchant-stats-refresh（c5911bc），非本任务推送；本任务只新增 phase2/flush-fix-v2，其余既有 ref sha 均未变。
 afd9456b98ec28fd5d3d78c604198cfa9cfefd75	refs/heads/main
 45343477150c12b19eb5b0a4b9c0cf8051620f3c	refs/heads/phase2/db-final-verify
 8a58ffda5c02013cb97b4722128cebe2014fe9ad	refs/heads/phase2/flush-fix
-00a430794cd6e7a6e83a8401c606b5b7e323add3	refs/heads/phase2/flush-fix-v2
+5c114c3d1752821aa0a222d6ee3cc6d87dca6f73	refs/heads/phase2/flush-fix-v2
 2134d3e44f4f0f83faef72d4b3b04bd090a71ca3	refs/heads/phase2/gui-evidence-preserve
 8c215ba5baae1a9bd11025487c9e78a9808d864f	refs/heads/phase2/gui-polish
 a3586939d7eda4dccdc3d5d9e47b9a264289d3b9	refs/heads/phase2/gui-polish-docs
