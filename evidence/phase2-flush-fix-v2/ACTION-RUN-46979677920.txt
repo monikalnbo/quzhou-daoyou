@@ -1,0 +1,100 @@
+run: 46979677920  https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46979677920
+workflow: Build Windows   event: push   branch: phase2/flush-fix-v2
+head: 00a430794cd6e7a6e83a8401c606b5b7e323add3
+status: completed  conclusion: success
+job: build-windows success  2026-12-02T21:56:11Z -> 2026-12-02T21:59:36Z
+created: 2026-12-02T21:56:09Z  updated: 2026-12-02T21:59:36Z
+
+artifact: SanXiaoYao-Windows id=15660036097 size_in_bytes(packed)=98438389 expired=false
+
+== artifact top-level files (bytes, sha256) ==
+  29970432  1b74c2e42072612ad67bf664206027104a93347386e63636f870f4c09723d140  sanguai-merchant.exe
+  30164992  9622d639ee48c39017bd76ada633251e4c6ae430fbc267da8b493f7fe9eb0c8e  sanguai-server.exe
+  29955584  eb160efc5b02ee796ff520581439f571824240cdbb5562d3adb0dcbd79cb6492  sanguai-visitor.exe
+    110080  5f3ab3773650483d73d58f90818593913d36c50a8589db7b10d498b119852db2  sanguai_application.dll
+   2006528  5ec0d8d68bfbe77b44d60a24e4e4a8a3f9341c7772d69ba860bceb531ea0227a  sanguai_domain.dll
+   9290240  77d1c12ff96550798b1600fb354414d9f0da1bf7d9375b9fae246272ddb5ce9e  sanguai_infrastructure.dll
+    786432  472d05ccff7d2e1cc57fb543cdd1ddde0cbf54d6563211a73c9e58ed71c5555c  std-3b7b0a042028dca8.dll
+     11626  37c38d4d194e8b55809bd142de1ef14e1e0dde2e39629ee193ad43a7266ac000  README.md
+     11470  4298809155a178790f5cebff10fab1c7246db77608db387fd9fbb8ac12103cf1  resource-manifest.txt
+      2665  9c1b3204059e54dc9055cd42ffafc0d1a36d6d7d8828f28edecef12b838bf9ca  scripts/extract_frames.sh
+      2074  f92fea071cba027cde5b9997dfae40ead58fd72b014a447d8743057603988612  scripts/gen_resource_manifest.sh
+   6139020  69a3926434f80c01203f6b6a32c9d9838526069e12ff56cfd3969cedaba2b873  assets/videos/baibu.mp4
+   4868564  581b809ac13e75f6cf6cdfb32644286b671ad5ab91dfb03e328ae620394314e9  assets/videos/dujiao.mp4
+   4593700  24972e34556f1699c130add6f2e7005fe3533562286c189265285630c112c7c1  assets/videos/yaguai.mp4
+
+== full file list (relative size bytes, mode) ==
+     69691  644  ./assets/frames-baibu/f01.png
+     69359  644  ./assets/frames-baibu/f02.png
+     68522  644  ./assets/frames-baibu/f03.png
+     71746  644  ./assets/frames-baibu/f04.png
+     72948  644  ./assets/frames-baibu/f05.png
+     74888  644  ./assets/frames-baibu/f06.png
+     77206  644  ./assets/frames-baibu/f07.png
+     78547  644  ./assets/frames-baibu/f08.png
+     82385  644  ./assets/frames-baibu/f09.png
+     84888  644  ./assets/frames-baibu/f10.png
+     88717  644  ./assets/frames-baibu/f11.png
+     89210  644  ./assets/frames-baibu/f12.png
+     95432  644  ./assets/frames-baibu/f13.png
+     91440  644  ./assets/frames-baibu/f14.png
+     99817  644  ./assets/frames-baibu/f15.png
+     98798  644  ./assets/frames-baibu/f16.png
+    101054  644  ./assets/frames-baibu/f17.png
+    100727  644  ./assets/frames-baibu/f18.png
+    101636  644  ./assets/frames-baibu/f19.png
+    105351  644  ./assets/frames-baibu/f20.png
+     61723  644  ./assets/frames-dujiao/f01.png
+     61826  644  ./assets/frames-dujiao/f02.png
+     69902  644  ./assets/frames-dujiao/f03.png
+     73964  644  ./assets/frames-dujiao/f04.png
+     73454  644  ./assets/frames-dujiao/f05.png
+     75769  644  ./assets/frames-dujiao/f06.png
+     61217  644  ./assets/frames-dujiao/f07.png
+     74162  644  ./assets/frames-dujiao/f08.png
+     65508  644  ./assets/frames-dujiao/f09.png
+     66785  644  ./assets/frames-dujiao/f10.png
+     60895  644  ./assets/frames-dujiao/f11.png
+     58072  644  ./assets/frames-dujiao/f12.png
+     58709  644  ./assets/frames-dujiao/f13.png
+     57655  644  ./assets/frames-dujiao/f14.png
+     62664  644  ./assets/frames-dujiao/f15.png
+     61941  644  ./assets/frames-dujiao/f16.png
+     59289  644  ./assets/frames-dujiao/f17.png
+     60064  644  ./assets/frames-dujiao/f18.png
+     59659  644  ./assets/frames-dujiao/f19.png
+     60918  644  ./assets/frames-dujiao/f20.png
+     72646  644  ./assets/frames-yaguai/f01.png
+     71787  644  ./assets/frames-yaguai/f02.png
+     74233  644  ./assets/frames-yaguai/f03.png
+     74084  644  ./assets/frames-yaguai/f04.png
+     71814  644  ./assets/frames-yaguai/f05.png
+     69266  644  ./assets/frames-yaguai/f06.png
+     72172  644  ./assets/frames-yaguai/f07.png
+     71160  644  ./assets/frames-yaguai/f08.png
+     67504  644  ./assets/frames-yaguai/f09.png
+     71780  644  ./assets/frames-yaguai/f10.png
+     61728  644  ./assets/frames-yaguai/f11.png
+     67183  644  ./assets/frames-yaguai/f12.png
+     69456  644  ./assets/frames-yaguai/f13.png
+     65294  644  ./assets/frames-yaguai/f14.png
+     66397  644  ./assets/frames-yaguai/f15.png
+     65750  644  ./assets/frames-yaguai/f16.png
+     67956  644  ./assets/frames-yaguai/f17.png
+     68991  644  ./assets/frames-yaguai/f18.png
+     68701  644  ./assets/frames-yaguai/f19.png
+     59852  644  ./assets/frames-yaguai/f20.png
+   6139020  644  ./assets/videos/baibu.mp4
+   4868564  644  ./assets/videos/dujiao.mp4
+   4593700  644  ./assets/videos/yaguai.mp4
+     11626  644  ./README.md
+     11470  644  ./resource-manifest.txt
+    110080  644  ./sanguai_application.dll
+   2006528  644  ./sanguai_domain.dll
+   9290240  644  ./sanguai_infrastructure.dll
+  29970432  644  ./sanguai-merchant.exe
+  30164992  644  ./sanguai-server.exe
+  29955584  644  ./sanguai-visitor.exe
+      2665  644  ./scripts/extract_frames.sh
+      2074  644  ./scripts/gen_resource_manifest.sh
+    786432  644  ./std-3b7b0a042028dca8.dll

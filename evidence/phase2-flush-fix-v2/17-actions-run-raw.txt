@@ -1,0 +1,113 @@
+# Actions run 46979677920 完整元数据（gh run view --json）
+{
+  "conclusion": "success",
+  "createdAt": "2026-12-02T21:56:09Z",
+  "databaseId": 46979677920,
+  "event": "push",
+  "headBranch": "phase2/flush-fix-v2",
+  "headSha": "00a430794cd6e7a6e83a8401c606b5b7e323add3",
+  "jobs": [
+    {
+      "completedAt": "2026-12-02T21:59:36Z",
+      "conclusion": "success",
+      "databaseId": 143816903005,
+      "name": "build-windows",
+      "startedAt": "2026-12-02T21:56:11Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-12-02T21:56:14Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-12-02T21:56:12Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:56:22Z",
+          "conclusion": "success",
+          "name": "Checkout",
+          "number": 2,
+          "startedAt": "2026-12-02T21:56:14Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:56:44Z",
+          "conclusion": "success",
+          "name": "Install Rust (stable)",
+          "number": 3,
+          "startedAt": "2026-12-02T21:56:22Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:57:01Z",
+          "conclusion": "success",
+          "name": "Cache cargo",
+          "number": 4,
+          "startedAt": "2026-12-02T21:56:44Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:58:45Z",
+          "conclusion": "success",
+          "name": "Build release (workspace)",
+          "number": 5,
+          "startedAt": "2026-12-02T21:57:01Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:58:46Z",
+          "conclusion": "success",
+          "name": "Stage distribution files",
+          "number": 6,
+          "startedAt": "2026-12-02T21:58:45Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:58:53Z",
+          "conclusion": "success",
+          "name": "Stage resources + manifest",
+          "number": 7,
+          "startedAt": "2026-12-02T21:58:46Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:59:00Z",
+          "conclusion": "success",
+          "name": "Upload exes + dlls",
+          "number": 8,
+          "startedAt": "2026-12-02T21:58:53Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:59:32Z",
+          "conclusion": "success",
+          "name": "Post Cache cargo",
+          "number": 15,
+          "startedAt": "2026-12-02T21:59:00Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:59:34Z",
+          "conclusion": "success",
+          "name": "Post Checkout",
+          "number": 16,
+          "startedAt": "2026-12-02T21:59:32Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-12-02T21:59:34Z",
+          "conclusion": "success",
+          "name": "Complete job",
+          "number": 17,
+          "startedAt": "2026-12-02T21:59:34Z",
+          "status": "completed"
+        }
+      ],
+      "url": "https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46979677920/job/143816903005"
+    }
+  ],
+  "status": "completed",
+  "updatedAt": "2026-12-02T21:59:36Z",
+  "workflowName": "Build Windows"
+}
