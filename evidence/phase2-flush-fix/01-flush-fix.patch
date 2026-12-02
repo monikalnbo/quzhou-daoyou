@@ -1,0 +1,169 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f12b527..5682b2d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3429,6 +3429,7 @@ dependencies = [
+  "libc",
+  "mio",
+  "pin-project-lite",
++ "signal-hook-registry",
+  "socket2",
+  "tokio-macros",
+  "windows-sys 0.61.2",
+diff --git a/infrastructure/Cargo.toml b/infrastructure/Cargo.toml
+index 5fd0140..66f3603 100644
+--- a/infrastructure/Cargo.toml
++++ b/infrastructure/Cargo.toml
+@@ -19,6 +19,6 @@ sled = "0.34"
+ ureq = { version = "2", features = ["json", "tls"] }
+ chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ axum = { version = "0.7", optional = true }
+-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"], optional = true }
++tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"], optional = true }
+ sanguai-domain = { path = "../domain" }
+ sanguai-application = { path = "../application" }
+diff --git a/infrastructure/src/http_server.rs b/infrastructure/src/http_server.rs
+index ee7a77e..2d9af44 100644
+--- a/infrastructure/src/http_server.rs
++++ b/infrastructure/src/http_server.rs
+@@ -21,6 +21,19 @@ pub struct ServerState {
+     pub services: Arc<SanGuaiServices>,
+ }
+ 
++/// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
++/// 由持有持久化的调用方实现，用于把尚未落盘的数据显式刷入磁盘。
++pub trait ShutdownHook: Send + Sync {
++    fn on_shutdown(&self);
++}
++
++/// 不关心持久化时的空钩子。
++pub struct NoopShutdown;
++
++impl ShutdownHook for NoopShutdown {
++    fn on_shutdown(&self) {}
++}
++
+ async fn auth(State(st): State<ServerState>, req: Request<axum::body::Body>, next: Next) -> Response {
+     let token = req
+         .headers()
+@@ -403,9 +416,44 @@ async fn delete_session_router_close(
+ pub async fn serve(
+     services: Arc<SanGuaiServices>,
+     addr: &str,
++) -> Result<(), Box<dyn std::error::Error>> {
++    serve_with_shutdown_hook(services, addr, Arc::new(NoopShutdown)).await
++}
++
++/// 带停机收尾钩子的 HTTP 服务：收到 SIGTERM / SIGINT 后先停止接受新连接
++/// （无 keep-alive 的连接随即断开，有 keep-alive 的最多等在途请求处理完），
++/// 再调用 `hook.on_shutdown()`（调用方在这里显式 flush 数据库），最后返回。
++pub async fn serve_with_shutdown_hook(
++    services: Arc<SanGuaiServices>,
++    addr: &str,
++    hook: Arc<dyn ShutdownHook>,
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     let listener = tokio::net::TcpListener::bind(addr).await?;
+     println!("sanguai-server 监听 {addr}");
+-    axum::serve(listener, router(services)).await?;
++    axum::serve(listener, router(services))
++        .with_graceful_shutdown(shutdown_signal())
++        .await?;
++    println!("sanguai-server 已停止接收请求，正在落盘数据…");
++    hook.on_shutdown();
++    println!("sanguai-server 数据已落盘，退出。");
+     Ok(())
+ }
++
++/// 等待终止信号：Unix 下为 SIGTERM / SIGINT（与生产停服、Ctrl-C 一致）。
++async fn shutdown_signal() {
++    #[cfg(unix)]
++    {
++        use tokio::signal::unix::{signal, SignalKind};
++        let mut term = signal(SignalKind::terminate()).expect("注册 SIGTERM 处理器失败");
++        let mut int = signal(SignalKind::interrupt()).expect("注册 SIGINT 处理器失败");
++        tokio::select! {
++            _ = term.recv() => {}
++            _ = int.recv() => {}
++        }
++    }
++    #[cfg(not(unix))]
++    {
++        // Windows 没有 SIGTERM 语义：进程被结束时无法再执行收尾，这里保持永不触发。
++        std::future::pending::<()>().await
++    }
++}
+diff --git a/infrastructure/src/sled_store.rs b/infrastructure/src/sled_store.rs
+index 3d8cae7..e81810f 100644
+--- a/infrastructure/src/sled_store.rs
++++ b/infrastructure/src/sled_store.rs
+@@ -819,6 +819,15 @@ impl PlatformMetaRepository for SledPlatformStore {
+ }
+ 
+ impl SledPlatformStore {
++    /// 把 sled 尚未落盘的写入立即刷入磁盘并等待完成。
++    /// 停机收尾时调用：sled 平时约 500ms 异步 flush，进程直接退出会丢掉最后一小段写入。
++    pub fn flush(&self) -> Result<(), StoreError> {
++        self.db
++            .flush()
++            .map(|_| ())
++            .map_err(|e| StoreError::io(format!("数据库落盘失败：{e}")))
++    }
++
+     /// `PlatformMetaRepository::server_id` 的底层实现（避免与 trait 方法同名递归）。
+     fn rust_server_id(&self) -> String {
+         if let Some(id) = tree_get::<String>(&self.t_meta, K::KEY_SERVER_ID) {
+@@ -858,6 +867,16 @@ impl ConfigRepository for SledPlatformStore {
+     }
+ }
+ 
++#[cfg(feature = "http-server")]
++impl crate::http_server::ShutdownHook for SledPlatformStore {
++    fn on_shutdown(&self) {
++        match self.flush() {
++            Ok(()) => println!("后台数据库已显式 flush 完成"),
++            Err(e) => eprintln!("后台数据库 flush 失败：{}", e.message),
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/server/src/main.rs b/server/src/main.rs
+index 83c90bd..8957908 100644
+--- a/server/src/main.rs
++++ b/server/src/main.rs
+@@ -39,9 +39,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+ 
+     let headless = std::env::args().any(|a| a == "--headless")
+         || std::env::var("SANGUAI_HEADLESS").map(|v| v == "1").unwrap_or(false);
++    // 停机收尾钩子：SIGTERM / SIGINT 触发优雅停机后，由 store 显式 flush 数据库。
++    let shutdown_hook: Arc<dyn sanguai_infrastructure::http_server::ShutdownHook> = store.clone();
+     if headless {
+         let rt = tokio::runtime::Runtime::new()?;
+-        rt.block_on(sanguai_infrastructure::http_server::serve(services, SERVER_ADDR))?;
++        rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook(
++            services,
++            SERVER_ADDR,
++            shutdown_hook,
++        ))?;
+         return Ok(());
+     }
+ 
+@@ -50,9 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+         let services = services.clone();
+         std::thread::spawn(move || {
+             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
+-            if let Err(e) =
+-                rt.block_on(sanguai_infrastructure::http_server::serve(services, SERVER_ADDR))
+-            {
++            if let Err(e) = rt.block_on(
++                sanguai_infrastructure::http_server::serve_with_shutdown_hook(
++                    services,
++                    SERVER_ADDR,
++                    shutdown_hook,
++                ),
++            ) {
+                 eprintln!("API 服务退出：{e}");
+             }
+         });

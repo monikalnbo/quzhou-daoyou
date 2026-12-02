@@ -21,6 +21,19 @@ pub struct ServerState {
     pub services: Arc<SanGuaiServices>,
 }
 
+/// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
+/// 由持有持久化的调用方实现，用于把尚未落盘的数据显式刷入磁盘。
+pub trait ShutdownHook: Send + Sync {
+    fn on_shutdown(&self);
+}
+
+/// 不关心持久化时的空钩子。
+pub struct NoopShutdown;
+
+impl ShutdownHook for NoopShutdown {
+    fn on_shutdown(&self) {}
+}
+
 async fn auth(State(st): State<ServerState>, req: Request<axum::body::Body>, next: Next) -> Response {
     let token = req
         .headers()
@@ -404,8 +417,43 @@ pub async fn serve(
     services: Arc<SanGuaiServices>,
     addr: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    serve_with_shutdown_hook(services, addr, Arc::new(NoopShutdown)).await
+}
+
+/// 带停机收尾钩子的 HTTP 服务：收到 SIGTERM / SIGINT 后先停止接受新连接
+/// （无 keep-alive 的连接随即断开，有 keep-alive 的最多等在途请求处理完），
+/// 再调用 `hook.on_shutdown()`（调用方在这里显式 flush 数据库），最后返回。
+pub async fn serve_with_shutdown_hook(
+    services: Arc<SanGuaiServices>,
+    addr: &str,
+    hook: Arc<dyn ShutdownHook>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("sanguai-server 监听 {addr}");
-    axum::serve(listener, router(services)).await?;
+    axum::serve(listener, router(services))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    println!("sanguai-server 已停止接收请求，正在落盘数据…");
+    hook.on_shutdown();
+    println!("sanguai-server 数据已落盘，退出。");
     Ok(())
+}
+
+/// 等待终止信号：Unix 下为 SIGTERM / SIGINT（与生产停服、Ctrl-C 一致）。
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("注册 SIGTERM 处理器失败");
+        let mut int = signal(SignalKind::interrupt()).expect("注册 SIGINT 处理器失败");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 没有 SIGTERM 语义：进程被结束时无法再执行收尾，这里保持永不触发。
+        std::future::pending::<()>().await
+    }
 }

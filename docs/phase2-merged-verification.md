@@ -295,6 +295,12 @@ state after restart:  {"logs_count":3,"aggregate_total":3}
 写入），不是迁移幂等问题。复核脚本据此在停服前等待 2s；生产环境建议补优雅停机或写入后
 同步 flush——本轮只做复核，未改代码。
 
+> **后续修复（`phase2/flush-fix`）**：该缺口已用最小改动修复——服务端在 SIGTERM / SIGINT
+> 上先停止接受新请求（`axum` 优雅停机），再显式 `sled::Db::flush()`，最后退出。修复后同一
+> 「写入后立刻 SIGTERM」脚本复测：8/8 条记录全部在库，逐条 id / user / monster / answer /
+> at_ms / topic 全匹配；六条 E2E 不再需要 `sleep 2` 兜底。证据见 `evidence/phase2-flush-fix/`，
+> 数据模型、键空间与契约文档均未改动。
+
 ## 5. 真实库只读副本复核
 
 真实库：`runtime/run/sanguai_db`（阶段 1 形状，`schema_version` 为空、`chatlog:2026-12-02`
