@@ -1,0 +1,4 @@
+# mvt 工具二进制 sha256
+06ab793c1cbd359bc59332a392715cbbacc4079d361b256a0a22f1c2d876f2bb  flush-fix-tools/target/debug/mvt
+# mvt 源码 = evidence 内 15-mvt-src-snapshot.rs（sha256）
+4fb85a5e4d91c6ae273b02408035b8d5ffb11b81f801c34c5bfd66ca52369f12  flush-fix-tools/src/main.rs

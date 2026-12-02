@@ -1,0 +1,4 @@
+sanguai-server 监听 0.0.0.0:8642
+sanguai-server 已停止接收请求，正在落盘数据…
+后台数据库已显式 flush 完成
+sanguai-server 数据已落盘，退出。

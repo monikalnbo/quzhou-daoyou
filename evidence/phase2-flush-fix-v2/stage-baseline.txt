@@ -1,0 +1,15 @@
+staged std: /root/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd-4bd8b0308e1f99f0.so
+== staged binaries ==
+total 320704
+drwxr-xr-x 2 root root       159 Dec  3 05:37 .
+drwxr-xr-x 4 root root        35 Dec  3 05:37 ..
+-rwxr-xr-x 1 root root   1212032 Dec  3 05:37 libsanguai_application.so
+-rwxr-xr-x 1 root root   5109880 Dec  3 05:37 libsanguai_domain.so
+-rwxr-xr-x 1 root root  91618296 Dec  3 05:37 libsanguai_infrastructure.so
+-rwxr-xr-x 1 root root   2840040 Dec  3 05:37 libstd-4bd8b0308e1f99f0.so
+-rwxr-xr-x 1 root root 228310240 Dec  3 05:37 sanguai-server
+5057457c7f0d6fe729ec5591028fb0f8cd74a6be1a9ecc7887f44fbb9021987f  flush-fix-v2-work/run-base/server/sanguai-server
+{"scenario":"seedlegacy","db_dir":"flush-fix-v2-work/run-base/seedgen/db-p1","day":"2026-12-03","legacy_records":3}
+== staged db ==
+8.0K	flush-fix-v2-work/run-base/server/sanguai_db
+71b914b657edc9a508c662d41f38cbd9c38703dfed32be28525224b9ded7ef2d  flush-fix-v2-work/run-base/server/sanguai_db/db

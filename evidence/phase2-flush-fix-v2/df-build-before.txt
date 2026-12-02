@@ -1,0 +1,2 @@
+/dev/vda1        40G   29G   12G  73% /
+/dev/vda1        40G   30G   11G  75% /

@@ -1,0 +1,5 @@
+第1问 session_id=sess-1a238b897a7-0001
+关闭会话 DELETE /api/sessions/sess-1a238b897a7-0001: {"id":"sess-1a238b897a7-0001","closed":true,"turn_count":1}
+关闭后带旧 session_id 再问: session_id=sess-1a238b897f9-0003 （是否新会话：YES）
+会话列表: [{"id":"sess-1a238b897f9-0003","closed":false,"turn_count":1,"monster":"dujiao"},{"id":"sess-1a238b897a7-0001","closed":true,"turn_count":1,"monster":"dujiao"}]
+probe done

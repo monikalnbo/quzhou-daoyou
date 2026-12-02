@@ -1,0 +1,34 @@
+## P1 游客会话提问（visitor + device，无 shop_id，与 visitor/src/main.rs:243 同形）
+{"answer":"本小妖答你：常山胡柚一般秋冬上市，刚摘时带点苦味，放一段时间“后熟”之后苦味变淡、甜味上来，很多人专门放一阵再吃。挑胡柚选沉的、表皮光滑细腻的，买回去常温通风存放就行。","source":"local","suggestions":[],"session_id":"sess-1a238ba0eb2-0001","topic":"shopping"}
+
+## P2 该游客会话详情（GET /api/sessions 过滤）
+[{"id":"sess-1a238ba0eb2-0001","channel":"visitor","device_id":"dev-probe-visitor-0001","shop_id":null,"monster":"dujiao","started_at_ms":1796248047281,"last_active_ms":1796248047281,"turn_count":1,"closed":false,"day":"2026-12-03"}]
+## P3 咨询记录里的 context/shop_id/device/session
+[{"context":"visitor","shop_id":null,"device_id":"dev-probe-visitor-0001","session_id":"sess-1a238ba0eb2-0001","day":"2026-12-03"}]
+
+## P4 店铺维度统计（商户端默认口径）
+stats?shop_id=techang: {"total":1,"shop_total":0}
+aggregate?shop_id=techang: {"total":0,"shops":[]}
+aggregate 全店铺: {"total":1,"shops":[{"shop_id":null,"total":1,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":1}]}]}
+
+## P5 对照：商户端同会话路径提问（shop 上下文带 techang）
+{"session_id":"sess-1a238ba0f5b-0003","topic":"shopping"}
+stats?shop_id=techang（新增后）: {"total":2,"shop_total":1}
+
+## P6 切小妖（同 device + channel + day，换 monster）
+dujiao session_id=sess-1a238ba0f98-0005
+baibu  session_id=sess-1a238ba0f98-0005
+会话记录: [{"id":"sess-1a238ba0f98-0005","monster":"baibu","turn_count":2,"shop_id":null,"day":"2026-12-03"}]
+
+## P7 说明：服务端 /api/chat 对 visitor 请求的 shop_id 不做白名单，原样入库；缺绑定是游客端未发送
+{"session_id":"sess-1a238ba1019-0008","topic":"route"}
+该条的库内记录: [{"context":"visitor","shop_id":null,"monster":"baibu","session_id":"sess-1a238ba1019-0008"}]
+aggregate 全店铺（含 techang 游客桶）: {"shops":[{"shop_id":null,"total":4,"by_monster":[{"monster":"dujiao","count":2},{"monster":"baibu","count":2},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":4}]},{"shop_id":"techang","total":1,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"by_source":[{"source":"local","count":1}]}]}
+
+## server.log
+sanguai-server 监听 0.0.0.0:8642
+sanguai-server 已停止接收请求，正在落盘数据…
+后台数据库已显式 flush 完成
+sanguai-server 数据已落盘，退出。
+
+probe done

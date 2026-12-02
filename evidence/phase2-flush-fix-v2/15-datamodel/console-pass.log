@@ -1,0 +1,24 @@
+## P7a visitor 请求带 shop_id=techang（无 session_id，设备新）
+{"answer":"包在布上：推荐三样：常山胡柚（衢州下辖常山县的招牌水果，能放、耐带）、开化纸（开化县的传统手工纸，明清时就是有名的印书用纸，适合做文创伴手礼）、邵永丰麻饼（老字号茶点）。怕麻烦的话，特产店一般都能直接打包邮寄。","source":"local","suggestions":[],"session_id":"sess-1a238b74b6a-0001","topic":"route"}
+
+## P7b 同一设备再问一次（会话已存在，仍带 shop_id）
+{"answer":"常山胡柚一般秋冬上市，刚摘时带点苦味，放一段时间“后熟”之后苦味变淡、甜味上来，很多人专门放一阵再吃。挑胡柚选沉的、表皮光滑细腻的，买回去常温通风存放就行。放心，包在布上。","source":"local","suggestions":[],"session_id":"sess-1a238b74b6a-0001","topic":"shopping"}
+
+## P7c 该设备的会话（看 session.shop_id）
+[{"id":"sess-1a238b74b6a-0001","channel":"visitor","shop_id":"techang","monster":"baibu","turn_count":2}]
+
+## P7d 该设备的咨询记录（看 record.shop_id）
+[{"context":"visitor","shop_id":null,"monster":"baibu","session_id":"sess-1a238b74b6a-0001"},{"context":"visitor","shop_id":null,"monster":"baibu","session_id":"sess-1a238b74b6a-0001"}]
+
+## P7e 店铺统计 / 聚合
+stats?shop_id=techang: {"total":2,"shop_total":0}
+aggregate?shop_id=techang: {"total":0,"shops":[]}
+
+## P7f 对照：shop 上下文同设备（应进 techang 桶）
+{"session_id":"sess-1a238b74bfc-0004","topic":"shopping"}
+stats?shop_id=techang: {"total":3,"shop_total":1}
+sanguai-server 监听 0.0.0.0:8642
+sanguai-server 已停止接收请求，正在落盘数据…
+后台数据库已显式 flush 完成
+sanguai-server 数据已落盘，退出。
+probe done

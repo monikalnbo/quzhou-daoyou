@@ -1,0 +1,11 @@
+# 上下文快照 2026-12-03 05:52:48 +0800
+clone: /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-v2-clone
+branch: phase2/flush-fix-v2
+HEAD: 9181dbd4bcbf93335b98c7a75481c075cff63962
+base: 5ca1ec8f62ee3df1af3fa9ec580be20929dfe378
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo: cargo 1.100.1 (3acc79c0c 2026-11-05)
+uname: Linux ser684397919775 6.12.118+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.118-1 (2026-11-20) x86_64 GNU/Linux
+固定二进制 sha256:
+5057457c7f0d6fe729ec5591028fb0f8cd74a6be1a9ecc7887f44fbb9021987f  ../flush-fix-v2-work/run-base/server/sanguai-server
+ba4deb8f394776d6d5fceda6e8c706699f21b7e28383fb9c655ca31ad052fcbb  ../flush-fix-v2-work/run-fixed/server/sanguai-server

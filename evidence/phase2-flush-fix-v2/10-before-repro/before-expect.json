@@ -1,0 +1,98 @@
+{
+  "ids": [
+    "rec-1a238b1db39-0001",
+    "rec-1a238b1db3c-0002",
+    "rec-1a238b1db3f-0003",
+    "rec-1a238b1db42-0004",
+    "rec-1a238b1db46-0005",
+    "rec-1a238b1db49-0006",
+    "rec-1a238b1db4d-0007",
+    "rec-1a238b1db51-0008"
+  ],
+  "n": 8,
+  "prefix": "flushfix",
+  "records": [
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509816,
+      "context": "visitor",
+      "id": "rec-1a238b1db39-0001",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-00"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509820,
+      "context": "visitor",
+      "id": "rec-1a238b1db3c-0002",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-01"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509823,
+      "context": "visitor",
+      "id": "rec-1a238b1db3f-0003",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-02"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509826,
+      "context": "visitor",
+      "id": "rec-1a238b1db42-0004",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-03"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509830,
+      "context": "visitor",
+      "id": "rec-1a238b1db46-0005",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-04"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509833,
+      "context": "visitor",
+      "id": "rec-1a238b1db49-0006",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-05"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509837,
+      "context": "visitor",
+      "id": "rec-1a238b1db4d-0007",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-06"
+    },
+    {
+      "answer": "这个问题，超出本小妖四百年的见识了。本小妖不编——你换个问法，或者问问下面这几个，本小妖张口就来。",
+      "at_ms": 1796247509841,
+      "context": "visitor",
+      "id": "rec-1a238b1db51-0008",
+      "monster": "dujiao",
+      "topic": "other",
+      "user": "flushfix-写入后立刻停服-07"
+    }
+  ],
+  "scenario": "write-burst",
+  "storage_before": {
+    "devices": 0,
+    "logs": 3,
+    "migrated_at_ms": 1796247509786,
+    "server_id": "srv-1a238b1db1a-0000",
+    "sessions": 0,
+    "shop_identities": 2,
+    "version": 2
+  }
+}

@@ -1,0 +1,68 @@
+   Compiling libc v0.2.191
+   Compiling smallvec v1.16.6
+   Compiling syn v3.0.10
+   Compiling serde_core v1.0.229
+   Compiling num-traits v0.2.19
+   Compiling simd-adler32 v0.3.10
+   Compiling log v0.4.35
+   Compiling percent-encoding v2.3.2
+   Compiling serde_json v1.0.154
+   Compiling form_urlencoded v1.2.3
+   Compiling miniz_oxide v0.9.1
+   Compiling memchr v2.8.3
+   Compiling flate2 v1.1.11
+   Compiling chrono v0.4.45
+   Compiling getrandom v0.2.17
+   Compiling parking_lot_core v0.8.6
+   Compiling fs2 v0.4.3
+   Compiling ring v0.17.14
+   Compiling parking_lot v0.11.2
+   Compiling sled v0.34.7
+   Compiling synstructure v0.14.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling serde_derive v1.0.229
+   Compiling rustls-webpki v0.103.17
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling zerotrie v0.2.5
+   Compiling zerovec v0.11.9
+   Compiling rustls v0.23.46
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_locale_core v2.4.0
+   Compiling serde v1.0.229
+   Compiling icu_provider v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling sanguai-domain v1.0.0 (/root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-v2-clone/domain)
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling sanguai-application v1.0.0 (/root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-v2-clone/application)
+   Compiling ureq v2.12.1
+   Compiling sanguai-infrastructure v1.0.0 (/root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/flush-fix-v2-clone/infrastructure)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.82s
+     Running unittests src/lib.rs (target/debug/build/sanguai-infrastructure/601b0b7a71ce0a87/out/sanguai_infrastructure-601b0b7a71ce0a87)
+
+running 14 tests
+test data_keys::tests::bad_keys_are_rejected_not_panicking ... ok
+test data_keys::tests::ms13_is_fixed_width_and_ordered ... ok
+test data_keys::tests::range_bounds_cover_whole_millisecond ... ok
+test data_keys::tests::session_key_roundtrip ... ok
+test sled_store::tests::closed_session_starts_a_new_one ... ok
+test sled_store::tests::consultation_record_lands_in_new_keyspace_and_legacy_keys ... ok
+test sled_store::tests::device_upsert_keeps_first_seen_and_counts_discoveries ... ok
+test sled_store::tests::fresh_store_migrates_and_seeds_shops ... ok
+test sled_store::tests::invalid_session_inputs_are_rejected ... ok
+test sled_store::tests::legacy_chatlog_migrates_and_is_readable_once ... ok
+test sled_store::tests::query_filters_by_monster_device_and_paginates ... ok
+test sled_store::tests::session_reuses_per_device_shop_day ... ok
+test sled_store::tests::touch_updates_session_counters ... ok
+test sled_store::tests::weekly_aggregate_groups_by_shop_topic_and_window ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+

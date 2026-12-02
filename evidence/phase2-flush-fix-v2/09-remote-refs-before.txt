@@ -1,0 +1,8 @@
+afd9456b98ec28fd5d3d78c604198cfa9cfefd75	refs/heads/main
+45343477150c12b19eb5b0a4b9c0cf8051620f3c	refs/heads/phase2/db-final-verify
+8a58ffda5c02013cb97b4722128cebe2014fe9ad	refs/heads/phase2/flush-fix
+2134d3e44f4f0f83faef72d4b3b04bd090a71ca3	refs/heads/phase2/gui-evidence-preserve
+8c215ba5baae1a9bd11025487c9e78a9808d864f	refs/heads/phase2/gui-polish
+a3586939d7eda4dccdc3d5d9e47b9a264289d3b9	refs/heads/phase2/gui-polish-docs
+5ca1ec8f62ee3df1af3fa9ec580be20929dfe378	refs/heads/phase2/integration-final
+acad2b5c7ee94a0489a3ea6409f71091a3b4efc9	refs/heads/phase2/integration-r2
