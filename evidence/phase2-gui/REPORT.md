@@ -21,13 +21,13 @@
   - `eff1acc` 收口：四态截图、联合实测数据、Actions 产物清单留档
   - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run；
     `ba22dea` 报告与 run 汇总更新到最新 run；`638bf84` 收口补正（截图换正确帧 + 产物留档）；
-    `ffac7c5` 最终 run 清单与报告定稿；`8d5e1c7` 起为纯 evidence 文档提交，末端 `f10e910`（当前 HEAD）
+    `ffac7c5` 最终 run 清单与报告定稿；`8d5e1c7` 起为纯 evidence 文档提交，末端 `550650b`（当前 HEAD）
 
 ## GitHub Actions 真实 run
 
-- **分支末端 run：`46934595603`**（HEAD `f10e910`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46934595603
-  - job `build-windows`（windows-latest）成功，17:47:32 → 17:49:48 UTC（约 2m16s）
-  - artifact：`SanXiaoYao-Windows`，98,413,010 字节；清单见 `artifact-listing-f10e910.txt`，与 `artifact-listing-8d5e1c7.txt` 完全一致；**已在本机实际下载解压核对**，
+- **分支末端 run：`46934879314`**（HEAD `550650b`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46934879314
+  - job `build-windows`（windows-latest）成功，17:52:11 → 17:55:06 UTC（约 2m55s）
+  - artifact：`SanXiaoYao-Windows`，98,413,010 字节；清单见 `artifact-listing-550650b.txt`，与 `artifact-listing-8d5e1c7.txt` 完全一致；**已在本机实际下载解压核对**，
     清单见 `evidence/joint-actions/artifact-listing-8d5e1c7.txt`，与前几次产物文件/字节数一致
 - 前一次 run：`46933776010`（a9a068b，1m55s，98,413,014 B）；更早：`46933457720`（8d5e1c7，1m36s，98,413,013 B，已解压核对）、`46933039576`（ffac7c5，2m8s，98,413,012 B）、`46932696245`（638bf84，2m15s，98,413,010 B）、
   `46931730882`（ba22dea，3m14s，98,413,008 B）
@@ -61,7 +61,7 @@
 - yaguai.mp4 4,593,700
 
 另有 `assets/frames-{dujiao,baibu,yaguai}/f01..f20.png`（各 20 帧）与 `scripts/`。完整清单见
-`evidence/joint-actions/artifact-listing-f10e910.txt`（分支末端 run 实际下载，与 8d5e1c7 那次完全一致）。
+`evidence/joint-actions/artifact-listing-550650b.txt`（分支末端 run 实际下载，与 8d5e1c7 那次完全一致）。
 
 ## 头像台 + 四态截图（本机最小 debug 运行）
 
@@ -115,5 +115,5 @@ git reset --hard ee7398f     # 回到合并数据层文档之后、UI 改动之�
 git revert --no-edit eff1acc 0b6826f
 ```
 
-本分支最终 HEAD 为 `f10e910`（分支上最后若干提交只改 evidence 文档），相对 `main`（`afd9456`）共 19 个提交；数据层合并点
+本分支最终 HEAD 为 `550650b`（分支上最后若干提交只改 evidence 文档），相对 `main`（`afd9456`）共 19 个提交；数据层合并点
 `ee7398f`（= `origin/phase2/db-layer-evidence` 的 `ab0727f`）及其之后均为 GUI/报告提交。
