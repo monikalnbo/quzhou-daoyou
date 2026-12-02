@@ -433,7 +433,7 @@ impl SanGuaiServices {
 | PUT/DELETE | `/api/shops/:id/qa/:idx` | `QaEntry` / — | `Shop` |
 | GET | `/api/report/weekly` | `?shop_id&monster&days&from_ms&to_ms` | `Vec<WeeklyItem>`（旧形状） |
 | GET | `/api/report/aggregate` | `?shop_id&monster&days&from_ms&to_ms` | `WeeklyAggregate` |
-| GET | `/api/stats/today` | `?shop_id` | `StatsToday{total,by_monster,shop_total?}` |
+| GET | `/api/stats/today` | `?shop_id` | `StatsToday{total,by_monster,shop_total?}`；**作用域**：`total` 恒为全站今日总数，只有 `by_monster`（按小妖明细）与 `shop_total`（该店今日总数）是 `shop_id` 口径；不带 `shop_id` 时 `shop_total: null` |
 | GET | `/api/logs/today` | — | `Vec<ConsultationRecord>` |
 | GET | `/api/logs/query` | `?shop_id&monster&context&device_id&session_id&topic&from_ms&to_ms&limit&offset` | `Vec<ConsultationRecord>` |
 | GET/POST | `/api/sessions` | 查询：`SessionListQuery`；创建：`SessionStart` | `Vec<ChatSession>` / `ChatSession` |
@@ -559,7 +559,7 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 
 | 类型 | 关键字段 | 用途 |
 | --- | --- | --- |
-| `StoreError` | `code: ErrorCode`、`message: String` | 仓储统一错误；`code` → 400/404/409/500 映射见 §3 |
+| `StoreError` | `code: StoreErrorCode`、`message: String` | 仓储统一错误；`code` → 400/404/409/500 映射见 §3 |
 | `ChatSession` | `id, channel, device_id, shop_id?, monster, started_at_ms, last_active_ms, turn_count, closed, day` | 会话 |
 | `SessionStart` | `channel, device_id?, shop_id?, monster?, device_name?` | 开始/恢复会话入参 |
 | `SessionQuery` | `channel?, shop_id?, device_id?, monster?, from_ms?, to_ms?, limit?`（默认 100，上限 1000） | 会话列表入参 |
@@ -573,8 +573,19 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 | `DailyCount` | `day, total` | 按天趋势 |
 | `WeeklyAggregate` | `from_ms, to_ms, total, sessions, devices, by_monster, by_source, shops, topics, daily` | “按店铺 / 时间窗 / 主题”三合一聚合结果 |
 | `SchemaInfo` | `version, server_id, migrated_at_ms, logs, sessions, devices, shop_identities` | 存储状态 |
-| `MigrationReport` | `from_version, to_version, migrated_logs, already_current` | 迁移结果（幂等标记） |
+| `MigrationReport` | `migrated, legacy_records, shop_identities, from_version, to_version` | 迁移结果（幂等标记）；字段与 §4.4 一致 |
 | `DiscoveryInfo` | `server_id, shops: Vec<ShopIdentity>` | `GET /api/discovery/info` 出参 |
+
+阶段 1 已存在、阶段 2 仍对外可见的统计类型（非新增，列出避免漏查）：
+
+| 类型 | 关键字段 | 用途 |
+| --- | --- | --- |
+| `DailyStats` | `total, by_monster` | `ConsultationRepository::today_stats` 返回值（`domain/src/lib.rs`） |
+| `StatsToday` | `total, by_monster, shop_total?` | 门面 `today_stats` / `GET /api/stats/today` 返回值；作用域见 §4.6 |
+
+> 复核修正（2026-12-03）：本表 `StoreError.code` 类型、`MigrationReport` 字段名已按实际代码
+> 更正，并补列 `DailyStats` / `StatsToday`；依据与 commit 见
+> `docs/phase2-merged-verification.md` §6.3。
 
 ### 8.2 新增仓储 trait 与方法（默认实现已给，GUI 无需自实现）
 
