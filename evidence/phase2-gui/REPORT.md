@@ -21,15 +21,15 @@
   - `eff1acc` 收口：四态截图、联合实测数据、Actions 产物清单留档
   - `e2de785` 收口报告；`3b64f07` 产物清单留档；`52f25c9` 报告更新为最终 run；
     `ba22dea` 报告与 run 汇总更新到最新 run；`638bf84` 收口补正（截图换正确帧 + 产物留档）；
-    `ffac7c5` 最终 run 清单与报告定稿；`8d5e1c7` 报告定稿（分支末端，当前 HEAD）
+    `ffac7c5` 最终 run 清单与报告定稿；`8d5e1c7`/`a9a068b` 报告定稿（分支末端，当前 HEAD）
 
 ## GitHub Actions 真实 run
 
-- **分支末端 run：`46933457720`**（HEAD `8d5e1c7`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46933457720
-  - job `build-windows`（windows-latest）成功，17:29:03 → 17:30:39 UTC（约 1m36s）
-  - artifact：`SanXiaoYao-Windows`，98,413,013 字节；**已在本机实际下载解压核对**，
+- **分支末端 run：`46933776010`**（HEAD `a9a068b`） https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46933776010
+  - job `build-windows`（windows-latest）成功，17:33:52 → 17:35:47 UTC（约 1m55s）
+  - artifact：`SanXiaoYao-Windows`，98,413,014 字节；**已在本机实际下载解压核对**，
     清单见 `evidence/joint-actions/artifact-listing-8d5e1c7.txt`，与前几次产物文件/字节数一致
-- 前几次 run：`46933039576`（ffac7c5，2m8s，98,413,012 B）、`46932696245`（638bf84，2m15s，98,413,010 B）、
+- 前一次 run：`46933457720`（8d5e1c7，1m36s，98,413,013 B，已下载解压核对）；更早的 run：`46933039576`（ffac7c5，2m8s，98,413,012 B）、`46932696245`（638bf84，2m15s，98,413,010 B）、
   `46931730882`（ba22dea，3m14s，98,413,008 B）
 - 已完成并核对过的 run：`46931238402`（head `52f25c9`，2m32s）、`46929656942`（head `e2de785`，1m51s）、
   `46928349739`（head `eff1acc`，2m09s）——artifact 均已实际下载解压，文件与字节数逐一相同；
@@ -115,5 +115,5 @@ git reset --hard ee7398f     # 回到合并数据层文档之后、UI 改动之�
 git revert --no-edit eff1acc 0b6826f
 ```
 
-本分支最终 HEAD 为 `8d5e1c7`，相对 `main`（`afd9456`）共 19 个提交；数据层合并点
+本分支最终 HEAD 为 `a9a068b`，相对 `main`（`afd9456`）共 19 个提交；数据层合并点
 `ee7398f`（= `origin/phase2/db-layer-evidence` 的 `ab0727f`）及其之后均为 GUI/报告提交。
