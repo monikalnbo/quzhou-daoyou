@@ -1,0 +1,9 @@
+date: 2026-12-03 02:06:46 +0800
+pwd: $WORKSPACE/merged-verify-clone
+HEAD: 33abecd9e3cbb91faa426298352ccccb0e20bbbc 收口：末端 run 46934879314 产物清单留档与报告定稿
+branch: phase2/db-merged-verify
+disk_before:
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   24G   17G  59% /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   24G   17G  59% /

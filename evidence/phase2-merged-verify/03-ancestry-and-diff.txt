@@ -1,0 +1,23 @@
+# 合并后 HEAD 与阶段 2 数据层分支的关系（2026-12-03T02:33:08+08:00）
+
+HEAD: 33abecd9e3cbb91faa426298352ccccb0e20bbbc
+branch: phase2/db-merged-verify
+
+commit ee7398f: ee7398f Merge remote-tracking branch 'origin/phase2/db-layer-evidence' into phase2/gui-polish
+  ancestor-of-HEAD: yes
+commit ab0727f: ab0727f C 段：真实数据实测记录（咨询增长 3→4、三类聚合、兼容不重复计数）
+  ancestor-of-HEAD: yes
+commit ee12733: ee12733 数据层落地：会话/咨询/设备/店铺标识与周报聚合（阶段 2）
+  ancestor-of-HEAD: yes
+commit 1c56774: 1c56774 阶段 2-4：对齐数据层契约（ee12733），补三只小妖播放/切换/降级截图
+  ancestor-of-HEAD: yes
+
+== 合并后 HEAD 与数据层分支 ee12733 在这些路径上的差异（应为空） ==
+(end diff)
+
+== 合并提交 ee7398f 的信息 ==
+ee7398f324ff099216c88335fd4d2c26d7aca04d 1c56774a263aaf9f255d682494257687cd8e9963 ab0727f4aa729271bf3db43be0b0b2849d812a12
+Merge remote-tracking branch 'origin/phase2/db-layer-evidence' into phase2/gui-polish
+
+== HEAD 上 docs/phase2-db-contract.md 的 blob ==
+b6add5dae9e37b118a7eb2d62ed01a0322073e0a

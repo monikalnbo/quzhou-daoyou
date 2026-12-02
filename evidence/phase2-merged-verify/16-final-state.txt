@@ -1,0 +1,20 @@
+# 复核结束时复核对象状态（2026-12-03 02:38:24 +0800）
+date: 2026-12-03 02:38:24 +0800
+HEAD: 33abecd9e3cbb91faa426298352ccccb0e20bbbc 收口：末端 run 46934879314 产物清单留档与报告定稿
+branch: phase2/db-merged-verify
+
+== 真实库 sha256（应仍为 381c9fb2...）==
+381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2  $WORKSPACE/runtime/run/sanguai_db/db
+
+== df -h / ==
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   25G   16G  62% /
+
+== release 目录搜索（克隆与工具 crate，应无输出）==
+(end)
+
+== 克隆内 target（应无输出）==
+(克隆内无 target)
+
+== 工具 crate target 大小 ==
+155M	$WORKSPACE/merged-verify-tools/target

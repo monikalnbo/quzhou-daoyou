@@ -1,0 +1,37 @@
+# 磁盘占用（2026-12-03T02:34:35+08:00）
+== 开始复核前（00-env.txt 记录） ==
+date: 2026-12-03 02:06:46 +0800
+pwd: $WORKSPACE/merged-verify-clone
+HEAD: 33abecd9e3cbb91faa426298352ccccb0e20bbbc 收口：末端 run 46934879314 产物清单留档与报告定稿
+branch: phase2/db-merged-verify
+disk_before:
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   24G   17G  59% /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   24G   17G  59% /
+
+== 当前 df -h / ==
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   25G   16G  62% /
+
+== 复核期间所有 cargo 调用（来自留档日志的 profile 行） ==
+   Compiling sled v0.34.7
+   Compiling eframe v0.29.1
+   Compiling ureq v2.12.1
+   Compiling sanguai-application v1.0.0 ($WORKSPACE/merged-verify-clone/application)
+   Compiling sanguai-ui v1.0.0 ($WORKSPACE/merged-verify-clone/ui)
+   Compiling sanguai-infrastructure v1.0.0 ($WORKSPACE/merged-verify-clone/infrastructure)
+   Compiling sanguai-server v1.0.0 ($WORKSPACE/merged-verify-clone/server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3m 51s
+
+== 证明没有 release 产物：在独立克隆与工具 crate 里搜 release 目录 ==
+(以上应为空)
+
+== 目标目录现状（克隆内 target 已删除；工具 crate 仅有 dev target） ==
+(克隆内 target 应为空)
+155M	$WORKSPACE/merged-verify-tools/target
+CACHEDIR.TAG
+debug
+
+== 独立克隆工作树状态（只新增 evidence 目录） ==
+?? evidence/phase2-merged-verify/

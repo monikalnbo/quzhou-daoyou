@@ -1,0 +1,24 @@
+== logs/query all window: count and per-day histogram ==
+13
+2026-12-02 13
+== ids ==
+legacy-2026-12-02-0000
+legacy-2026-12-02-0001
+legacy-2026-12-02-0002
+legacy-2026-12-02-0003
+legacy-2026-12-02-0004
+legacy-2026-12-02-0005
+legacy-2026-12-02-0006
+legacy-2026-12-02-0007
+legacy-2026-12-02-0008
+legacy-2026-12-02-0009
+legacy-2026-12-02-0010
+legacy-2026-12-02-0011
+legacy-2026-12-02-0012
+== first record ==
+{"ts":"22:02:47","context":"visitor","shop_id":null,"monster":"dujiao","user":"衢州有什么好玩的","answer":"最有名的是“三头一掌”：鸭头、兔头、鱼头和鸭掌，卤味香辣，是衢州人夜宵的灵魂。另外别错过不老神鸡、邵永丰麻饼、冻米糖和夏天的冷饮水晶糕。衢州口味偏辣，吃不了辣点单时记得提前说。记好了。","source":"local","id":"legacy-2026-12-02-0012","session_id":null,"device_id":null,"channel":"visitor","at_ms":1796220167000,"topic":"other","day":"2026-12-02"}
+== aggregate all window: total/daily/by_monster ==
+{"total":13,"daily":[{"day":"2026-12-02","total":13}],"by_monster":[{"monster":"dujiao","count":11},{"monster":"baibu","count":1},{"monster":"yaguai","count":1}]}
+== logs/today count (today is 12-03) ==
+0
+real db sha after inspect (must be unchanged): 381c9fb2244b95b84f48c9a5b0584b39754437fb5398d42ba582660ef8ff16a2

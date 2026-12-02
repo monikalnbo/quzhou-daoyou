@@ -1,0 +1,14 @@
+# 证据目录路径规范化（2026-12-03 02:47:26 +0800）
+# 把工作区绝对路径替换为 $WORKSPACE 占位符（原始文件别处仍可追溯）
+
+替换前包含绝对路径的文件数：9
+patched: evidence/phase2-merged-verify/00-env.txt
+patched: evidence/phase2-merged-verify/30-e2e-console.log
+patched: evidence/phase2-merged-verify/29-db-meta-after-restart.json
+patched: evidence/phase2-merged-verify/27-db-meta-before-restart.json
+patched: evidence/phase2-merged-verify/18a-real-copy-source.txt
+patched: evidence/phase2-merged-verify/16-final-state.txt
+patched: evidence/phase2-merged-verify/10-cargo-test.log
+patched: evidence/phase2-merged-verify/11-cargo-build-server-debug.log
+patched: evidence/phase2-merged-verify/15-disk-and-no-release.txt
+替换后包含绝对路径的文件数：0
