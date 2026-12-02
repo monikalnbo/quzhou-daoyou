@@ -1,0 +1,5 @@
+== gh run view 46972762850 (HEAD c749e45) ==
+{"conclusion":"success","createdAt":"2026-12-02T21:17:42Z","databaseId":46972762850,"event":"push","headBranch":"phase2/flush-fix","headSha":"c749e45fe8cabeff37be8586cbfb02034ffd376d","jobs":[{"completedAt":"2026-12-02T21:20:09Z","conclusion":"success","name":"build-windows","startedAt":"2026-12-02T21:17:45Z","status":"completed"}],"name":"Build Windows","status":"completed","updatedAt":"2026-12-02T21:20:10Z","url":"https://github.com/monikalnbo/quzhou-daoyou/actions/runs/46972762850"}
+
+== artifacts ==
+{"created_at":"2026-12-02T21:20:05Z","expired":false,"id":15655561529,"name":"SanXiaoYao-Windows","size_in_bytes":98438337}

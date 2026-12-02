@@ -230,6 +230,11 @@ FAIL_COUNT=0
 | `scripts/extract_frames.sh` / `gen_resource_manifest.sh` | 2,665 / 2,074 |
 | `README.md` / `resource-manifest.txt` | 11,626 / 11,470 |
 
+- 分支最终 tip `c749e45`（仅追加证据与报告，`git diff eabec33..c749e45 -- '*.rs' '*.toml'` 为 0 行）
+  对应 run **`46972762850`**，同样 `success`，产物 `SanXiaoYao-Windows`
+  （artifact id `15655561529`，98,438,337 字节，`expired=false`）。两个 run 的 workflow
+  与产物结构相同；上表清单来自 46971289179 的实际下载。
+
 > 说明：本机按硬约束**不跑 release 全量编译**，Windows 包只能来自 Actions；§0 表格中该行
 > 的「真实 GitHub Actions 运行」指 run 46971289179，其余验证项均为本机 debug 实跑。
 
