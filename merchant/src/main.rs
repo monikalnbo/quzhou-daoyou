@@ -206,11 +206,16 @@ impl MerchantApp {
                     shop_id: Some(id),
                     monster,
                     message: text,
+                    device_id: None,
+                    device_name: None,
+                    session_id: None,
                 })
                 .unwrap_or_else(|e| ChatResponse {
                     answer: format!("暂时答不了：{e}"),
                     source: "local".to_string(),
                     suggestions: Vec::new(),
+                    session_id: None,
+                    topic: None,
                 });
             let _ = tx.send(resp);
         });

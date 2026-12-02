@@ -4,6 +4,7 @@
 //! sled 仓储、内嵌知识仓储、OpenAI 协议网关、HTTP 客户端 / 服务端传输。
 //! 接口层（三个 app）只通过本层与应用层工作，不直接碰 sled / HTTP 细节。
 
+pub mod data_keys;
 pub mod embedded;
 pub mod http_client;
 #[cfg(feature = "http-server")]

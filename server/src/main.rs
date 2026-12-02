@@ -26,6 +26,10 @@ fn build_services() -> (Arc<SanGuaiServices>, Arc<SledPlatformStore>) {
         store.clone(),
         config,
         ai,
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
     ));
     (services, store)
 }

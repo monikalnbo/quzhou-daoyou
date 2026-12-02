@@ -134,4 +134,90 @@ impl HttpBackendClient {
             None => self.get("/api/stats/today"),
         }
     }
+
+    // ---------------- 阶段 2：会话 / 设备 / 聚合 ----------------
+
+    /// 完整周报聚合（店铺 / 时间窗 / 主题维度）。
+    pub fn weekly_aggregate(
+        &self,
+        shop_id: Option<&str>,
+        days: i64,
+    ) -> Result<WeeklyAggregate, String> {
+        let mut path = format!("/api/report/aggregate?days={days}");
+        if let Some(id) = shop_id {
+            path.push_str(&format!("&shop_id={id}"));
+        }
+        self.get(&path)
+    }
+
+    /// 咨询检索（新键空间 + 旧 chatlog 兼容）。
+    pub fn query_logs(
+        &self,
+        shop_id: Option<&str>,
+        topic: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<sanguai_domain::ConsultationRecord>, String> {
+        let mut path = format!("/api/logs/query?limit={limit}");
+        if let Some(id) = shop_id {
+            path.push_str(&format!("&shop_id={id}"));
+        }
+        if let Some(t) = topic {
+            path.push_str(&format!("&topic={t}"));
+        }
+        self.get(&path)
+    }
+
+    pub fn start_session(
+        &self,
+        start: &sanguai_domain::SessionStart,
+    ) -> Result<sanguai_domain::ChatSession, String> {
+        self.post("/api/sessions", start)
+    }
+
+    pub fn get_session(
+        &self,
+        id: &str,
+    ) -> Result<sanguai_domain::ChatSession, String> {
+        self.get(&format!("/api/sessions/{id}"))
+    }
+
+    pub fn close_session(
+        &self,
+        id: &str,
+    ) -> Result<sanguai_domain::ChatSession, String> {
+        self.delete(&format!("/api/sessions/{id}"))
+    }
+
+    pub fn sessions(
+        &self,
+        shop_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<sanguai_domain::ChatSession>, String> {
+        let mut path = format!("/api/sessions?limit={limit}");
+        if let Some(id) = shop_id {
+            path.push_str(&format!("&shop_id={id}"));
+        }
+        self.get(&path)
+    }
+
+    pub fn devices(&self) -> Result<Vec<sanguai_domain::DeviceProfile>, String> {
+        self.get("/api/devices")
+    }
+
+    pub fn register_device(
+        &self,
+        reg: &sanguai_domain::DeviceRegistration,
+    ) -> Result<sanguai_domain::DeviceProfile, String> {
+        self.post("/api/devices", reg)
+    }
+
+    /// 自动发现数据：后台实例 id + 店铺标识列表。
+    pub fn discovery_info(&self) -> Result<sanguai_domain::DiscoveryInfo, String> {
+        self.get("/api/discovery/info")
+    }
+
+    /// 存储迁移状态。
+    pub fn schema_info(&self) -> Result<sanguai_domain::SchemaInfo, String> {
+        self.get("/api/storage/info")
+    }
 }
