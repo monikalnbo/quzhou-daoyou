@@ -60,6 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("SANXIAOYAO_SELFTEST_OFFLINE").map(|v| v == "1").unwrap_or(false) {
         selftest(true);
     }
+    // 资源自查：不开窗口，打印内嵌动画帧的解码结果后退出。
+    if kit::verify_cli() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 800.0])
@@ -97,10 +101,17 @@ struct VisitorApp {
     seed_visitor: Vec<QaEntry>,
     view: View,
     cur: String,
+    /// 最近一次切换小妖的时刻（秒）；头像台据此做 0.45 秒淡入过渡。
+    switch_t: f64,
     chats: HashMap<String, kit::ChatState>,
     story_idx: HashMap<String, usize>,
     thinking: bool,
     offline_now: bool,
+    /// 无头演示脚本（SANXIAOYAO_DEMO）；未设置时恒为 None，行为与原来一致。
+    demo: Option<kit::DemoPlan>,
+    demo_sent: bool,
+    demo_switched: bool,
+    demo_busy_until: f64,
     tx: Sender<Pending>,
     rx: Receiver<Pending>,
     // 设置表单
@@ -139,10 +150,15 @@ impl VisitorApp {
             seed_visitor: seed.visitor,
             view: View::Chat,
             cur: "dujiao".to_string(),
+            switch_t: -1.0,
             chats,
             story_idx: HashMap::new(),
             thinking: false,
             offline_now: false,
+            demo: kit::DemoPlan::from_env(),
+            demo_sent: false,
+            demo_switched: false,
+            demo_busy_until: 0.0,
             tx,
             rx,
             base_url: conn.base_url,
@@ -252,9 +268,50 @@ impl VisitorApp {
     }
 }
 
+impl VisitorApp {
+    /// 无头演示：按 SANXIAOYAO_DEMO 的时间点自动发问、切换小妖、退出。
+    /// 期间用 busy_hold 让“回复中”动画保持可见，便于截图取证。
+    fn run_demo(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.demo.clone() else { return };
+        let now = ctx.input(|i| i.time);
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        if let Some(t) = plan.send_at {
+            if !self.demo_sent && now >= t {
+                self.demo_sent = true;
+                self.demo_busy_until = now + plan.busy_hold;
+                self.do_send("衢州有什么好玩的".to_string());
+            }
+        }
+        if let Some((t, id)) = &plan.switch_at {
+            if !self.demo_switched && now >= *t {
+                self.demo_switched = true;
+                if *id != self.cur {
+                    self.switch_t = now;
+                    if let Some(st) = self.chats.get_mut(id) {
+                        st.suggestions.clear();
+                    }
+                    self.cur = id.clone();
+                }
+            }
+        }
+        // 回复到达后 poll() 会把 thinking 置回 false；演示期间继续压住，
+        // 保证头像台持续播放动画帧供截图。
+        if now < self.demo_busy_until && !self.thinking {
+            self.thinking = true;
+        }
+        if let Some(t) = plan.exit_at {
+            if now >= t {
+                eprintln!("[demo] 演示结束，退出（t={now:.1}s）");
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
 impl eframe::App for VisitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.run_demo(ctx);
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
@@ -274,7 +331,7 @@ impl eframe::App for VisitorApp {
                             .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
                     )
                     .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
-                    .stroke(egui::Stroke::new(1.0, kit::C_LINE))
+                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
                     .rounding(egui::Rounding::same(10.0));
                     if ui.add(btn).clicked() {
                         self.view = view;
@@ -307,20 +364,29 @@ impl eframe::App for VisitorApp {
                 View::Chat => {
                     let ms = monsters();
                     if let Some(picked) = kit::monster_cards(ui, &self.assets, &ms, &self.cur) {
+                        if picked != self.cur {
+                            // 切换小妖：记录时刻，头像台做淡入过渡，并清掉上一只的推荐问
+                            self.switch_t = ui.input(|i| i.time);
+                            if let Some(st) = self.chats.get_mut(&picked) {
+                                st.suggestions.clear();
+                            }
+                            self.thinking = false;
+                        }
                         self.cur = picked;
                     }
                     ui.add_space(16.0);
                     let monster = monster_by_id(&self.cur);
                     kit::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        kit::avatar_stage(
+                        kit::avatar_stage2(
                             ui,
                             &self.assets,
                             &monster,
                             self.thinking,
+                            self.switch_t,
                             if self.offline_now { Some("离线模式") } else { None },
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
                         let avatar = self.assets.avatar(&self.cur).cloned();
                         let mut action = None;
                         if let Some(st) = self.chats.get_mut(&self.cur) {

@@ -36,11 +36,30 @@ jobs:
           $sysroot = rustc --print sysroot
           $stdDll = Get-ChildItem "$sysroot/lib/rustlib/*/lib/std-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($stdDll) { Copy-Item $stdDll.FullName dist/ }
-          Get-ChildItem dist | Format-Table Name, Length
+
+      # 资源随包：动画帧已 include_bytes! 编进 exe，这里再附带源视频、
+      # 帧图目录、抽帧脚本，便于复现和核对，并生成 sha256 资源清单。
+      - name: Stage resources + manifest
+        shell: bash
+        run: |
+          mkdir -p dist/assets/videos
+          cp assets/videos/*.mp4 dist/assets/videos/
+          for d in dujiao baibu yaguai; do
+            mkdir -p "dist/assets/frames-$d"
+            cp assets/frames-$d/*.png "dist/assets/frames-$d/"
+          done
+          mkdir -p dist/scripts
+          cp scripts/extract_frames.sh scripts/gen_resource_manifest.sh dist/scripts/
+          cp README.md dist/
+          bash scripts/gen_resource_manifest.sh dist
+          echo "---- dist ----"
+          find dist -type f | sort
+          echo "---- manifest (head) ----"
+          head -n 12 dist/resource-manifest.txt
 
       - name: Upload exes + dlls
         uses: actions/upload-artifact@v4
         with:
           name: SanXiaoYao-Windows
-          path: dist/*
+          path: dist/**
           if-no-files-found: error

@@ -141,10 +141,22 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 整 workspace 构建，并把三个 exe + 全部 dll（含 std dll）打成一个 artifact
 `SanXiaoYao-Windows` 上传。
 
+### 动画资源（阶段 2）
+
+- 源视频：`assets/videos/{dujiao,baibu,yaguai}.mp4`，各 10 秒 / 24fps / 960×960 / H.264。
+- 运行时用的不是视频解码，而是预抽帧：`scripts/extract_frames.sh` 以 2fps 抽出
+  **每只 20 帧**（260×260，并把米白底抠成透明），放进 `assets/frames-<小妖>/`。
+- 帧图由 `ui/src/frames.rs` 的 `include_bytes!` 在**编译期打进三个 exe**，
+  所以 exe 单独拷走也能播放动画；缺帧会编译报错（宁可编译失败也不运行时黑屏）。
+- 打包步骤除 exe/dll 外，还附带 `assets/videos/`、`assets/frames-*/`、
+  `scripts/`、`README.md`，并用 `scripts/gen_resource_manifest.sh` 生成
+  `dist/resource-manifest.txt`（每项含大小与 sha256，便于核对）。
+
 ## 功能一览
 
-- **游客端**：三只小妖选聊（导览讲解 / 贴心答疑 / 夜班美食），顶部头像台空闲浮动、
-  回复时播放小妖动画帧；快捷提问 chips、无匹配时推荐问题、「讲个故事」、
+- **游客端**：三只小妖选聊（导览讲解 / 贴心答疑 / 夜班美食）；顶部头像台为深色舞台，
+  空闲时立绘轻微浮动、回复中按约 7fps 循环播放 20 帧动画、切换小妖有 0.45 秒淡入，
+  缺资源时自动降级为静态立绘或占位圆盘（不崩溃）；快捷提问 chips、无匹配时推荐问题、「讲个故事」、
   「三小妖打卡线」一键路线卡；离线模式自动兜底。
 - **商家端**：绑定本店后以本店知识答客；雇小妖注册（店名/类型/值班小妖/电话/老板五问，
   提交后自动绑定，问题生成占位答案）；问答管理增删改即时生效；本店今日咨询统计。

@@ -262,7 +262,7 @@ impl eframe::App for MerchantApp {
                             .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
                     )
                     .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
-                    .stroke(egui::Stroke::new(1.0, kit::C_LINE))
+                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
                     .rounding(egui::Rounding::same(10.0));
                     if ui.add(btn).clicked() {
                         self.view = view;
@@ -342,8 +342,15 @@ impl MerchantApp {
         let monster = monster_by_id(&shop.monster);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            kit::avatar_stage(ui, &self.assets, &monster, self.thinking, Some(&format!("{} · 值班中", shop.name)));
-            ui.add_space(8.0);
+            kit::avatar_stage2(
+                ui,
+                &self.assets,
+                &monster,
+                self.thinking,
+                -1.0,
+                Some(&format!("{} · 值班中", shop.name)),
+            );
+            ui.add_space(12.0);
             let avatar = self.assets.avatar(&shop.monster).cloned();
             let action = kit::chat_panel(
                 ui,

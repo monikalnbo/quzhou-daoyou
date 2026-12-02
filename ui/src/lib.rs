@@ -1,6 +1,11 @@
 //! 《三小妖上岗》共享 egui 设计系统与聊天组件（接口层共用，不进共享内核）。
 //! 间距刻度只用 4/8/12/16/24/32；圆角：卡片 14、按钮 10、气泡 14。
 //! 配色：米白底 + 白卡片 + 黛青主色，朱砂红只做关键点缀，金极少量。
+//!
+//! 阶段 2（头像台动画 + 界面美化）要点：
+//! - 动画帧由 `assets/videos/*.mp4` 抽取后 `include_bytes!` 进二进制，
+//!   头像是“大舞台”；每只小妖的帧按 2fps×10s 抽取，播放约 7fps。
+//! - 帧加载失败、静态立绘缺失都会降级为占位圆盘 + 名字首字，不 panic。
 
 pub mod frames;
 
@@ -11,6 +16,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 // ---------------- 内嵌素材 ----------------
+// 静态立绘 / 组图 / 字体：三个 exe 均通过本 crate 内嵌，运行时不再读外部文件。
 pub static FONT_BYTES: &[u8] = include_bytes!("../../assets/font.otf");
 pub static IMG_DUJIAO: &[u8] = include_bytes!("../../assets/dujiao.png");
 pub static IMG_BAIBU: &[u8] = include_bytes!("../../assets/baibu.png");
@@ -28,6 +34,21 @@ pub const C_INK: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x26);
 pub const C_GREY: Color32 = Color32::from_rgb(0x8A, 0x86, 0x7C);
 pub const C_LINE: Color32 = Color32::from_rgb(0xE4, 0xDD, 0xCC);
 pub const C_IMG_BG: Color32 = Color32::from_rgb(0xF4, 0xEA, 0xE2);
+/// 头像台专用深色底：舞台感更强，突出动画本身。
+pub const C_STAGE_TOP: Color32 = Color32::from_rgb(0x1B, 0x53, 0x5F);
+pub const C_STAGE_BOTTOM: Color32 = Color32::from_rgb(0x0F, 0x33, 0x3C);
+
+// ---------------- 字号层级（页面级统一） ----------------
+/// 页标题
+pub const FS_TITLE: f32 = 24.0;
+/// 区块标题（卡片内）
+pub const FS_SECTION: f32 = 19.0;
+/// 正文
+pub const FS_BODY: f32 = 15.5;
+/// 次要说明
+pub const FS_SUB: f32 = 13.0;
+/// 小字标注 / 标签
+pub const FS_TINY: f32 = 12.0;
 
 // ---------------- 字体与全局样式 ----------------
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -56,7 +77,7 @@ pub fn setup_style(ctx: &egui::Context) {
     );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(15.5, egui::FontFamily::Proportional),
+        egui::FontId::new(FS_BODY, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
@@ -64,16 +85,17 @@ pub fn setup_style(ctx: &egui::Context) {
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
         egui::FontId::new(14.0, egui::FontFamily::Monospace),
     );
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(14.0, 7.0);
+    style.spacing.button_padding = egui::vec2(16.0, 8.0);
     style.spacing.indent = 16.0;
     style.spacing.scroll.bar_width = 6.0;
+    style.spacing.text_edit_width = 320.0;
 
     let v = &mut style.visuals;
     v.window_fill = C_BG;
@@ -83,7 +105,7 @@ pub fn setup_style(ctx: &egui::Context) {
     v.override_text_color = Some(C_INK);
     v.hyperlink_color = C_TEAL;
     v.selection.bg_fill = Color32::from_rgb(0xC9, 0xD8, 0xD6);
-    v.selection.stroke = egui::Stroke::new(1.0, C_TEAL);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, C_TEAL);
     v.window_shadow = egui::epaint::Shadow::NONE;
     v.popup_shadow = egui::epaint::Shadow {
         offset: egui::vec2(0.0, 2.0),
@@ -91,6 +113,8 @@ pub fn setup_style(ctx: &egui::Context) {
         spread: 0.0,
         color: Color32::from_black_alpha(18),
     };
+    // 输入框（TextEdit）默认浅米白，聚焦时描黛青
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0xFD, 0xFB, 0xF6);
     for w in [
         &mut v.widgets.inactive,
         &mut v.widgets.hovered,
@@ -98,20 +122,18 @@ pub fn setup_style(ctx: &egui::Context) {
         &mut v.widgets.open,
     ] {
         w.rounding = egui::Rounding::same(10.0);
-        w.bg_fill = C_CARD;
-        w.weak_bg_fill = C_CARD;
-        w.bg_stroke = egui::Stroke::new(1.0, C_LINE);
-        w.fg_stroke = egui::Stroke::new(1.0, C_INK);
+        w.bg_stroke = egui::Stroke::new(1.0_f32, C_LINE);
+        w.fg_stroke = egui::Stroke::new(1.0_f32, C_INK);
         w.expansion = 0.0;
     }
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, C_TEAL);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, C_TEAL);
     v.widgets.hovered.weak_bg_fill = C_TEAL_SOFT;
     v.widgets.active.bg_fill = C_TEAL_SOFT;
     v.widgets.noninteractive.rounding = egui::Rounding::same(12.0);
     v.widgets.noninteractive.bg_fill = C_CARD;
     v.widgets.noninteractive.weak_bg_fill = C_CARD;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, C_LINE);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, C_INK);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, C_LINE);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, C_INK);
     ctx.set_style(style);
 }
 
@@ -134,28 +156,40 @@ pub fn load_texture(
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
 }
 
-/// 三只小妖的静态图 + 动画帧纹理
+/// 三只小妖的静态图 + 动画帧纹理。
+///
+/// 加载策略：任何一张图/一帧坏了都只跳过它，记录一条 eprintln 日志；
+/// `tex` 与 `frames_tex` 都可能是空的，渲染方必须能处理“没有纹理”的情况。
 #[derive(Default)]
 pub struct Assets {
     pub tex: HashMap<String, TextureHandle>,
+    /// 去背景后的动画帧（透明底），头像台深色舞台上播放。
     pub frames_tex: HashMap<String, Vec<TextureHandle>>,
+    /// 未去背景的原始动画帧，仅作自查/取证用（`SANXIAOYAO_VERIFY=1`）。
+    pub frames_raw: HashMap<String, usize>,
 }
 
 impl Assets {
     pub fn load(ctx: &egui::Context) -> Self {
         let mut tex = HashMap::new();
-        if let Some(t) = load_texture(ctx, "dujiao", IMG_DUJIAO, 420) {
-            tex.insert("dujiao".to_string(), t);
-        }
-        if let Some(t) = load_texture(ctx, "baibu", IMG_BAIBU, 420) {
-            tex.insert("baibu".to_string(), t);
-        }
-        if let Some(t) = load_texture(ctx, "yaguai", IMG_YAGUAI, 420) {
-            tex.insert("yaguai".to_string(), t);
+        for (id, bytes, label) in [
+            ("dujiao", IMG_DUJIAO, "独角小妖"),
+            ("baibu", IMG_BAIBU, "白布小妖"),
+            ("yaguai", IMG_YAGUAI, "鸭小妖"),
+        ] {
+            match load_texture(ctx, id, bytes, 420) {
+                Some(t) => {
+                    tex.insert(id.to_string(), t);
+                }
+                None => eprintln!("[assets] 静态立绘解码失败：{id}（{label}），将使用占位"),
+            }
         }
         if let Some(t) = load_texture(ctx, "group", IMG_GROUP, 980) {
             tex.insert("group".to_string(), t);
+        } else {
+            eprintln!("[assets] 组图 group 解码失败，后台侧栏将不显示群像");
         }
+
         let mut frames_tex: HashMap<String, Vec<TextureHandle>> = HashMap::new();
         for (mid, frames) in [
             ("dujiao", frames::FRAMES_DUJIAO),
@@ -163,56 +197,113 @@ impl Assets {
             ("yaguai", frames::FRAMES_YAGUAI),
         ] {
             let mut vec = Vec::new();
+            let mut bad = 0usize;
             for (i, bytes) in frames.iter().enumerate() {
                 if let Some(t) = load_texture(ctx, &format!("{mid}-f{i}"), bytes, 320) {
                     vec.push(t);
+                } else {
+                    bad += 1;
                 }
             }
+            if bad > 0 {
+                eprintln!("[assets] {mid} 有 {bad}/{} 帧解码失败，已跳过（播放不会崩）", frames.len());
+            }
+            eprintln!(
+                "[assets] {mid}: 静态立绘 {}，动画帧 {}/{}",
+                if tex.contains_key(mid) { "已加载" } else { "缺失" },
+                vec.len(),
+                frames.len(),
+            );
             frames_tex.insert(mid.to_string(), vec);
         }
-        Self { tex, frames_tex }
+        // 原始帧只统计数量（不建纹理，省显存）：用于证明“编进 exe 的帧”确实存在，
+        // 而播放用的是去背景版本。
+        let mut frames_raw = HashMap::new();
+        for (mid, frames) in [
+            ("dujiao", frames::FRAMES_DUJIAO),
+            ("baibu", frames::FRAMES_BAIBU),
+            ("yaguai", frames::FRAMES_YAGUAI),
+        ] {
+            frames_raw.insert(mid.to_string(), frames.len());
+        }
+        Self {
+            tex,
+            frames_tex,
+            frames_raw,
+        }
     }
 
     pub fn avatar(&self, monster_id: &str) -> Option<&TextureHandle> {
         self.tex.get(monster_id)
     }
+
+    /// 取某一时刻应显示的纹理：有动画帧时按 `fps` 循环播放，否则退回静态立绘。
+    /// 两者都缺失时返回 None（调用方画占位）。
+    pub fn frame(&self, monster_id: &str, t: f64, fps: f64) -> Option<&TextureHandle> {
+        if let Some(frames) = self.frames_tex.get(monster_id) {
+            if !frames.is_empty() {
+                let idx = ((t.max(0.0) * fps) as usize) % frames.len();
+                return frames.get(idx);
+            }
+        }
+        self.tex.get(monster_id)
+    }
+
+    pub fn frame_count(&self, monster_id: &str) -> usize {
+        self.frames_tex.get(monster_id).map(|f| f.len()).unwrap_or(0)
+    }
+
+    pub fn has_avatar(&self, monster_id: &str) -> bool {
+        self.tex.contains_key(monster_id)
+    }
 }
 
 // ---------------- 通用小部件 ----------------
 pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(text).color(Color32::WHITE).size(15.0))
             .fill(color)
             .stroke(egui::Stroke::NONE)
             .rounding(egui::Rounding::same(10.0)),
-    )
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(text).color(C_TEAL).size(14.0))
             .fill(C_CARD)
-            .stroke(egui::Stroke::new(1.0, C_LINE))
+            .stroke(egui::Stroke::new(1.0_f32, C_LINE))
             .rounding(egui::Rounding::same(10.0)),
-    )
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 pub fn chip(ui: &mut egui::Ui, text: &str) -> bool {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(text).color(C_INK).size(13.0))
             .fill(C_CARD)
-            .stroke(egui::Stroke::new(1.0, C_LINE))
+            .stroke(egui::Stroke::new(1.0_f32, C_LINE))
             .rounding(egui::Rounding::same(16.0)),
-    )
-    .clicked()
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }
 
 pub fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(C_CARD)
         .rounding(egui::Rounding::same(14.0))
-        .stroke(egui::Stroke::new(1.0, C_LINE))
-        .inner_margin(egui::Margin::same(16.0))
+        .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+        .inner_margin(egui::Margin::same(20.0))
         .shadow(egui::epaint::Shadow {
             offset: egui::vec2(0.0, 1.0),
             blur: 8.0,
@@ -222,15 +313,16 @@ pub fn card_frame() -> egui::Frame {
 }
 
 pub fn form_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(13.0).color(C_GREY));
+    ui.label(RichText::new(text).size(FS_SUB).color(C_GREY));
     ui.add_space(4.0);
 }
 
 pub fn form_input(ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32) {
     ui.add_sized(
-        [w, 36.0],
+        [w, 38.0],
         egui::TextEdit::singleline(text)
             .hint_text(hint)
+            .margin(egui::vec2(10.0, 8.0))
             .font(egui::TextStyle::Body),
     );
     ui.add_space(12.0);
@@ -240,11 +332,12 @@ pub fn form_input(ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32) {
 pub fn header(ui: &mut egui::Ui, title: &str, sub: &str, right: &str) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(24.0).strong().color(C_TEAL));
-            ui.label(RichText::new(sub).size(13.0).color(C_RED));
+            ui.label(RichText::new(title).size(FS_TITLE).strong().color(C_TEAL));
+            ui.add_space(2.0);
+            ui.label(RichText::new(sub).size(FS_SUB).color(C_RED));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            ui.label(RichText::new(right).size(13.0).color(C_GREY));
+            ui.label(RichText::new(right).size(FS_SUB).color(C_GREY));
         });
     });
     ui.add_space(16.0);
@@ -262,13 +355,13 @@ pub fn conn_form(ui: &mut egui::Ui, base_url: &mut String, token: &mut String, s
     let mut test = false;
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("后台连接").size(19.0).strong().color(C_TEAL));
+        ui.label(RichText::new("后台连接").size(FS_SECTION).strong().color(C_TEAL));
         ui.add_space(4.0);
         ui.label(
             RichText::new(
                 "三端通过网络互联：把后台地址填成后台机在 Tailscale 里的 100.x 地址（或 MagicDNS 名），同一账号组网即可。本机调试可用 127.0.0.1。",
             )
-            .size(13.0)
+            .size(FS_SUB)
             .color(C_GREY),
         );
         ui.add_space(16.0);
@@ -282,14 +375,103 @@ pub fn conn_form(ui: &mut egui::Ui, base_url: &mut String, token: &mut String, s
         }
         if !status.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new(status).size(13.0).color(C_TEAL));
+            ui.label(RichText::new(status).size(FS_SUB).color(C_TEAL));
         }
     });
     test
 }
 
-// ---------------- 顶部头像台 ----------------
-/// 聊天视图顶部固定头像：空闲轻微浮动；回复中播放该小妖的动画帧（约 8fps）
+/// 自查模式（`SANXIAOYAO_VERIFY=1`）：不开窗口，把内嵌资源的加载结果以
+/// 文本打到 stdout，供回归与取证使用。返回 true 表示已完成、调用方应退出。
+pub fn verify_cli() -> bool {
+    if std::env::var("SANXIAOYAO_VERIFY").map(|v| v != "1").unwrap_or(true) {
+        return false;
+    }
+    println!("[verify] 内嵌资源自查（不依赖外部文件）");
+    for (mid, frames, still, name) in [
+        ("dujiao", frames::FRAMES_DUJIAO, IMG_DUJIAO, "独角小妖"),
+        ("baibu", frames::FRAMES_BAIBU, IMG_BAIBU, "白布小妖"),
+        ("yaguai", frames::FRAMES_YAGUAI, IMG_YAGUAI, "鸭小妖"),
+    ] {
+        let ok = frames.iter().filter(|b| image::load_from_memory(b).is_ok()).count();
+        let still_ok = image::load_from_memory(still).is_ok();
+        // 第 1/6/11/16 帧字节数不同，说明抽到的是不同画面而非重复帧。
+        let picks: Vec<usize> = vec![0, 5, 10, 15].into_iter().filter(|i| *i < frames.len()).collect();
+        let sizes: Vec<usize> = picks.iter().map(|i| frames[*i].len()).collect();
+        println!(
+            "[verify] {mid}（{name}）: 静态立绘={}，动画帧 解码成功 {}/{}，样本帧字节数={:?}",
+            if still_ok { "OK" } else { "缺失" },
+            ok,
+            frames.len(),
+            sizes
+        );
+        if ok != frames.len() {
+            println!("[verify] 结论: FAIL（有帧无法解码）");
+            return true;
+        }
+    }
+    println!("[verify] 结论: PASS（3 只小妖动画帧全部可解码）");
+    true
+}
+
+// ---------------- 演示/截图驱动 ----------------
+/// 由 `SANXIAOYAO_DEMO` 环境变量驱动的一次性界面脚本，用于无头环境稳定截到
+/// “动画播放中”的真实画面（人工操作在无头环境不可行）。格式：
+/// `send@2,switch@7:baibu,exit@10`（秒；逗号分隔，顺序不限）。
+/// 未设置该变量时返回 None，正常运行完全不受影响。
+#[derive(Clone, Debug, Default)]
+pub struct DemoPlan {
+    pub send_at: Option<f64>,
+    pub switch_at: Option<(f64, String)>,
+    pub exit_at: Option<f64>,
+    /// 收到回复后强制把“回复中”状态再多保持几秒，方便截到动画帧。
+    pub busy_hold: f64,
+}
+
+impl DemoPlan {
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("SANXIAOYAO_DEMO").ok()?;
+        let mut plan = DemoPlan {
+            busy_hold: std::env::var("SANXIAOYAO_DEMO_BUSY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0),
+            ..Default::default()
+        };
+        for part in raw.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (action, arg) = match part.split_once('@') {
+                Some((a, b)) => (a.trim(), b.trim()),
+                None => continue,
+            };
+            match action {
+                "send" => plan.send_at = arg.parse().ok(),
+                "switch" => {
+                    if let Some((sec, id)) = arg.split_once(':') {
+                        if let Ok(t) = sec.trim().parse::<f64>() {
+                            plan.switch_at = Some((t, id.trim().to_string()));
+                        }
+                    }
+                }
+                "exit" => plan.exit_at = arg.parse().ok(),
+                _ => {}
+            }
+        }
+        Some(plan)
+    }
+}
+
+// ---------------- 头像台 ----------------
+/// 头像台高度：大舞台，给 10 秒动画足够展示空间。
+pub const STAGE_HEIGHT: f32 = 212.0;
+const STAGE_AVATAR: f32 = 152.0;
+const ANIM_FPS: f64 = 7.0;
+
+/// 顶部头像台（旧签名，保留兼容）：内部转调用 `avatar_stage2`。
+#[deprecated(note = "改用 avatar_stage2(...)，支持加载态/切换态/降级占位")]
 pub fn avatar_stage(
     ui: &mut egui::Ui,
     assets: &Assets,
@@ -297,55 +479,165 @@ pub fn avatar_stage(
     busy: bool,
     extra_status: Option<&str>,
 ) {
-    let time = ui.input(|i| i.time);
-    ui.ctx()
-        .request_repaint_after(Duration::from_millis(if busy { 60 } else { 90 }));
-    let tex = if busy {
-        assets
-            .frames_tex
-            .get(monster.id)
-            .filter(|f| !f.is_empty())
-            .map(|f| f[((time * 8.0) as usize) % f.len()].clone())
-            .or_else(|| assets.tex.get(monster.id).cloned())
-    } else {
-        assets.tex.get(monster.id).cloned()
-    };
-    let bob = if busy { 0.0 } else { (time * 1.4).sin() as f32 * 3.0 };
-    let (area, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 112.0), egui::Sense::hover());
-    let cx = area.center().x;
-    let img_c = egui::pos2(cx, area.top() + 54.0 + bob);
-    ui.painter().rect_filled(
-        egui::Rect::from_center_size(img_c, egui::vec2(104.0, 104.0)),
-        20.0,
-        C_IMG_BG,
-    );
-    if let Some(t) = &tex {
-        ui.put(
-            egui::Rect::from_center_size(img_c, egui::vec2(96.0, 96.0)),
-            egui::Image::new(t)
-                .max_size(egui::vec2(96.0, 96.0))
-                .rounding(egui::Rounding::same(16.0)),
-        );
-    }
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(monster.name).size(17.0).strong().color(C_TEAL));
-        ui.add_space(2.0);
-        if busy {
-            ui.label(RichText::new("回复中…").size(13.0).color(C_RED));
-        } else if let Some(s) = extra_status {
-            ui.label(RichText::new(s).size(13.0).color(C_GREY));
-        } else {
-            ui.label(
-                RichText::new(format!("{} · 在线", monster.role))
-                    .size(13.0)
-                    .color(C_GREY),
-            );
-        }
-    });
+    avatar_stage2(ui, assets, monster, busy, -1.0, extra_status);
 }
 
-/// 三只小妖选择卡（游客端）
+/// 头像台（阶段 2）：深色舞台 + 大动画 + 名字/角色层级 + 上岗证式角标。
+///
+/// - 播放：空闲时静态立绘轻微浮动，`busy`（回复中）按约 7fps 循环播放 10 秒动画；
+/// - 切换：`switch_t` 为切换开始时刻（秒），<0 表示不在切换态，切换后 0.45 秒淡入；
+/// - 降级：没有动画帧就放静态立绘；连立绘也没有就画占位圆盘 + 名字首字。
+pub fn avatar_stage2(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    busy: bool,
+    switch_t: f64,
+    extra_status: Option<&str>,
+) {
+    let time = ui.input(|i| i.time);
+    let switching = switch_t >= 0.0 && time - switch_t < 0.45;
+    let animating = busy || switching;
+    // 动画/切换时 60ms 一帧；空闲只做轻微浮动，90ms 足够，省电。
+    ui.ctx()
+        .request_repaint_after(Duration::from_millis(if animating { 60 } else { 90 }));
+
+    let tex = if animating {
+        assets.frame(monster.id, time, ANIM_FPS)
+    } else {
+        assets.avatar(monster.id)
+    };
+
+    let (area, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), STAGE_HEIGHT), egui::Sense::hover());
+    let painter = ui.painter_at(area);
+
+    // 舞台底：上下两段深色，越往底越深（模拟竖向渐变）
+    let rounds = egui::Rounding::same(16.0);
+    painter.rect_filled(area, rounds, C_STAGE_TOP);
+    let bottom = egui::Rect::from_min_max(
+        egui::pos2(area.left(), area.top() + STAGE_HEIGHT * 0.45),
+        area.max,
+    );
+    painter.rect_filled(bottom, rounds, C_STAGE_BOTTOM);
+
+    // 舞台聚光：头像后方一圈金色柔光
+    let cx = area.center().x;
+    let avatar_c = egui::pos2(cx, area.top() + 80.0);
+    let glow_r = STAGE_AVATAR * 0.50;
+    for (k, alpha) in [(1.0f32, 6u8), (0.8, 10), (0.6, 16)] {
+        painter.circle_filled(
+            avatar_c,
+            glow_r * k + 18.0,
+            Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), alpha),
+        );
+    }
+    // 圆形头像底盘 + 金线描边
+    painter.circle_filled(avatar_c, STAGE_AVATAR * 0.56, Color32::from_rgb(0x12, 0x3A, 0x43));
+    painter.circle_stroke(
+        avatar_c,
+        STAGE_AVATAR * 0.56,
+        egui::Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 150)),
+    );
+
+    // 切换瞬间：整体淡入（透明度过渡）
+    let fade = if switching {
+        ((time - switch_t) / 0.45).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let tint = Color32::from_white_alpha((fade * 255.0) as u8);
+    let bob = if animating { 0.0 } else { (time * 1.4).sin() as f32 * 3.0 };
+    let img_c = egui::pos2(cx, avatar_c.y + bob);
+
+    match tex {
+        Some(t) => {
+            let rect = egui::Rect::from_center_size(img_c, egui::vec2(STAGE_AVATAR, STAGE_AVATAR));
+            painter.image(
+                t.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                tint,
+            );
+        }
+        None => {
+            // 降级占位：名字首字 + 圆盘
+            let initial = monster.name.chars().next().unwrap_or('妖');
+            painter.text(
+                img_c,
+                egui::Align2::CENTER_CENTER,
+                initial,
+                egui::FontId::new(56.0, egui::FontFamily::Proportional),
+                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 160),
+            );
+        }
+    }
+
+    // 名字与角色：白字反压在深色舞台上
+    painter.text(
+        egui::pos2(cx, area.top() + 170.0),
+        egui::Align2::CENTER_CENTER,
+        monster.name,
+        egui::FontId::new(20.0, egui::FontFamily::Proportional),
+        Color32::WHITE,
+    );
+    let status = if animating {
+        "上场中…".to_string()
+    } else if let Some(s) = extra_status {
+        s.to_string()
+    } else {
+        format!("{} · 在线", monster.role)
+    };
+    painter.text(
+        egui::pos2(cx, area.top() + 192.0),
+        egui::Align2::CENTER_CENTER,
+        status,
+        egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
+        Color32::from_rgb(0xD7, 0xC9, 0xA0),
+    );
+
+    // 右上角：动画状态角标（帧计数 / 静态 / 占位）
+    let frames = assets.frame_count(monster.id);
+    let (badge, color) = if frames == 0 {
+        ("静态立绘".to_string(), Color32::from_rgb(0xD7, 0xC9, 0xA0))
+    } else if animating {
+        (format!("动画 {frames} 帧 · 播放中"), Color32::from_rgb(0xE8, 0xC4, 0x6A))
+    } else {
+        (format!("动画 {frames} 帧 · 待机"), Color32::from_rgb(0xD7, 0xC9, 0xA0))
+    };
+    painter.text(
+        egui::pos2(area.right() - 14.0, area.top() + 14.0),
+        egui::Align2::RIGHT_TOP,
+        badge,
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+        color,
+    );
+}
+
+/// 小妖上岗证：金色描边小牌（金色只做描边，不做填充）。
+pub fn duty_badge(ui: &mut egui::Ui, monster: &Monster) {
+    let text = format!("上岗证 · {} · {}", monster.name, monster.role);
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        egui::FontId::proportional(11.5),
+        C_GOLD,
+    );
+    let size = egui::vec2(galley.size().x + 18.0, galley.size().y + 8.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        9.0,
+        C_BG,
+        egui::Stroke::new(1.0_f32, C_GOLD),
+    );
+    ui.painter().galley(
+        egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        C_GOLD,
+    );
+}
+
+/// 三只小妖选择卡（游客端）。
 pub fn monster_cards(
     ui: &mut egui::Ui,
     assets: &Assets,
@@ -360,28 +652,48 @@ pub fn monster_cards(
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(card_w, 118.0), egui::Sense::click());
             let selected = cur == m.id;
+            let hovered = resp.hovered();
             let painter = ui.painter();
-            painter.rect_filled(rect, 14.0, C_CARD);
+            let fill = if selected {
+                // 选中的卡片用极浅黛青，避免整块红太重
+                Color32::from_rgb(0xF1, 0xF6, 0xF5)
+            } else if hovered {
+                Color32::from_rgb(0xFD, 0xFB, 0xF6)
+            } else {
+                C_CARD
+            };
+            painter.rect_filled(rect, 14.0, fill);
             painter.rect_stroke(
                 rect,
                 14.0,
                 if selected {
-                    egui::Stroke::new(2.0, C_RED)
+                    egui::Stroke::new(2.0_f32, C_RED)
+                } else if hovered {
+                    egui::Stroke::new(1.5_f32, C_TEAL)
                 } else {
-                    egui::Stroke::new(1.0, C_LINE)
+                    egui::Stroke::new(1.0_f32, C_LINE)
                 },
             );
+            // 小头像：优先静态立绘，缺图就画占位
+            let img_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.top() + 38.0),
+                egui::vec2(54.0, 54.0),
+            );
+            painter.rect_filled(img_rect, 27.0, C_IMG_BG);
             if let Some(t) = assets.tex.get(m.id) {
-                let img_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.center().x, rect.top() + 36.0),
-                    egui::vec2(54.0, 54.0),
-                );
-                painter.rect_filled(img_rect, 10.0, C_IMG_BG);
                 painter.image(
                     t.id(),
-                    img_rect.shrink(2.0),
+                    img_rect.shrink(3.0),
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
+                );
+            } else {
+                painter.text(
+                    img_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    m.name.chars().next().unwrap_or('妖'),
+                    egui::FontId::new(22.0, egui::FontFamily::Proportional),
+                    C_GREY,
                 );
             }
             painter.text(
@@ -398,7 +710,15 @@ pub fn monster_cards(
                 egui::FontId::new(12.5, egui::FontFamily::Proportional),
                 C_GREY,
             );
-            if resp.hovered() {
+            // 选中标记：右上角小圆点
+            if selected {
+                painter.circle_filled(
+                    egui::pos2(rect.right() - 16.0, rect.top() + 16.0),
+                    5.0,
+                    C_RED,
+                );
+            }
+            if hovered {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if resp.clicked() {
@@ -424,7 +744,7 @@ pub enum ChatAction {
 }
 
 fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage) {
-    let max_w = (ui.available_width() * 0.64).max(220.0);
+    let max_w = (ui.available_width() * 0.60).max(220.0);
     let bubble_shadow = egui::epaint::Shadow {
         offset: egui::vec2(0.0, 1.0),
         blur: 6.0,
@@ -434,26 +754,46 @@ fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage)
     match msg.role {
         Role::Bot => {
             ui.horizontal_top(|ui| {
-                if let Some(tex) = avatar {
-                    ui.add(
-                        egui::Image::new(tex)
-                            .max_size(egui::vec2(30.0, 30.0))
-                            .rounding(egui::Rounding::same(15.0)),
-                    );
+                // 固定 30×30 头像位，缺图也留白，勾住左侧对齐
+                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                match avatar {
+                    Some(tex) => {
+                        ui.painter().image(
+                            tex.id(),
+                            r,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        ui.painter().circle_filled(r.center(), 15.0, C_IMG_BG);
+                    }
                 }
+                ui.add_space(2.0);
                 ui.vertical(|ui| {
                     egui::Frame::none()
                         .fill(C_CARD)
-                        .rounding(egui::Rounding::same(14.0))
-                        .stroke(egui::Stroke::new(1.0, C_LINE))
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .rounding(egui::Rounding {
+                            nw: 4.0,
+                            ne: 14.0,
+                            sw: 14.0,
+                            se: 14.0,
+                        })
+                        .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+                        .inner_margin(egui::Margin::symmetric(14.0, 11.0))
                         .shadow(bubble_shadow)
                         .show(ui, |ui| {
                             ui.set_max_width(max_w);
-                            ui.label(RichText::new(&msg.text).size(15.5).color(C_INK));
+                            ui.label(
+                                RichText::new(&msg.text)
+                                    .size(FS_BODY)
+                                    .color(C_INK)
+                                    .line_height(Some(22.0)),
+                            );
                         });
                     if let Some(tag) = &msg.tag {
-                        ui.label(RichText::new(tag).size(12.0).color(C_GREY));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(tag).size(FS_TINY).color(C_GREY));
                     }
                 });
             });
@@ -462,12 +802,22 @@ fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 egui::Frame::none()
                     .fill(C_TEAL)
-                    .rounding(egui::Rounding::same(14.0))
-                    .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                    .rounding(egui::Rounding {
+                        nw: 14.0,
+                        ne: 4.0,
+                        sw: 14.0,
+                        se: 14.0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(14.0, 11.0))
                     .shadow(bubble_shadow)
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
-                        ui.label(RichText::new(&msg.text).size(15.5).color(Color32::WHITE));
+                        ui.label(
+                            RichText::new(&msg.text)
+                                .size(FS_BODY)
+                                .color(Color32::WHITE)
+                                .line_height(Some(22.0)),
+                        );
                     });
             });
         }
@@ -492,7 +842,7 @@ pub fn chat_panel(
         152.0
     };
     egui::ScrollArea::vertical()
-        .id_source(format!("scroll-{id_salt}"))
+        .id_salt(format!("scroll-{id_salt}"))
         .stick_to_bottom(true)
         .max_height((ui.available_height() - bottom_h).max(140.0))
         .show(ui, |ui| {
@@ -502,7 +852,20 @@ pub fn chat_panel(
                 msg_row(ui, avatar, msg);
             }
             if thinking {
-                ui.label(RichText::new("小妖正在思考…").size(13.0).color(C_GREY));
+                ui.horizontal(|ui| {
+                    // 思考中三点示意
+                    ui.label(RichText::new("小妖正在思考").size(FS_SUB).color(C_GREY));
+                    let t = ui.input(|i| i.time);
+                    for k in 0..3 {
+                        let on = ((t * 2.0) as i64 % 3) == k;
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            r.center(),
+                            2.5,
+                            if on { C_TEAL } else { C_LINE },
+                        );
+                    }
+                });
                 ui.add_space(8.0);
             }
         });
@@ -511,7 +874,7 @@ pub fn chat_panel(
     if !state.suggestions.is_empty() {
         let suggestions = state.suggestions.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("试试问：").size(13.0).color(C_GREY));
+            ui.label(RichText::new("试试问：").size(FS_SUB).color(C_GREY));
             for q in &suggestions {
                 if chip(ui, q) {
                     action = Some(ChatAction::Send(q.clone()));
@@ -542,9 +905,10 @@ pub fn chat_panel(
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 92.0).max(160.0);
         let resp = ui.add_sized(
-            [w, 38.0],
+            [w, 40.0],
             egui::TextEdit::singleline(&mut state.input)
                 .hint_text("输入你的问题…")
+                .margin(egui::vec2(12.0, 9.0))
                 .font(egui::TextStyle::Body),
         );
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
