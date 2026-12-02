@@ -198,7 +198,7 @@ cp -a "$SRC" /root/db-final-verify-real/sanguai_db     # 先复制，后只在�
 
 | # | 契约文档处 | 文档原文要点 | 实际代码（行号） | 结论 |
 | --- | --- | --- | --- | --- |
-| 1 | §4.1（`docs/phase2-db-contract.md:94`）、§8.1 类型表（`:562`） | `StoreError.code: StoreErrorCode` | `domain/src/data_layer.rs:38-41`：`pub struct StoreError { pub code: StoreErrorCode, pub message: String }`（字段在 `:39`）；枚举 `:21-34`（`InvalidInput/NotFound/Conflict/Io/Schema`，snake_case）；HTTP 映射 `:76-84`（400/404/409/500/500） | **一致** |
+| 1 | §3 错误类型（`docs/phase2-db-contract.md:94`）、§8.1 类型表（`:562`） | `StoreError.code: StoreErrorCode` | `domain/src/data_layer.rs:38-41`：`pub struct StoreError { pub code: StoreErrorCode, pub message: String }`（字段在 `:39`）；枚举 `:21-34`（`InvalidInput/NotFound/Conflict/Io/Schema`，snake_case）；HTTP 映射 `:76-84`（400/404/409/500/500） | **一致** |
 | 2 | §4.4（`:360-366`）、§8.1 类型表（`:576`） | `MigrationReport` 五字段：`migrated, legacy_records, shop_identities, from_version, to_version` | `domain/src/data_layer.rs:709-720` 结构体恰为这 5 个字段；`infrastructure/src/sled_store.rs:794-800` 的 `migrate()` 返回 `Ok(MigrationReport{migrated:true, legacy_records, shop_identities, from_version, to_version})` | **一致** |
 | 3 | §8.1 阶段 1 保留类型（`:583-584`） | `DailyStats{total,by_monster}`；`StatsToday{total,by_monster,shop_total?}`；并注明来自 `domain/src/lib.rs` | `domain/src/lib.rs:200-203` `pub struct DailyStats { pub total: u64, pub by_monster: Vec<MonsterCount> }`；`:477-483` `pub struct StatsToday { pub total, pub by_monster, #[serde(default)] pub shop_total: Option<u64> }` | **一致** |
 | 4 | §4.6（`:436`） | `/api/stats/today?shop_id`：`total` 恒为**全站**今日总数；只有 `by_monster` 与 `shop_total` 是 `shop_id` 口径；不带 `shop_id` 时 `shop_total:null` | 路由 `infrastructure/src/http_server.rs:231-238`；门面 `application/src/lib.rs:319-326`（`total: daily.total` 不带店铺过滤，`shop_total: shop_id.map(...)`）；存储 `sled_store.rs:337-374`（total 读 `count:total:{day}`，by_monster 按 shop 前缀）与 `:376-384`（`today_shop_total` 读 `count:shop:{shop_id}:{day}`）。运行旁证：A 套 `stats?shop_id=techang` → `total=5 / shop_total=1`；不带 shop_id → `shop_total:null` | **一致** |
@@ -258,6 +258,7 @@ scripts/e2e-real-db.sh          B 套脚本（可复现）
 scripts/dump_legacy.rs          旧库只读 dump 小工具源码
 final/04-disk-history.txt       磁盘时间线
 final/05-disk-release.txt       收工 df + release 目录计数
+final/06-remote-after.txt       推送证物 ref 后的远端 ref 快照（既有 6 ref 未变）
 ```
 
 ## 10. 回滚命令
