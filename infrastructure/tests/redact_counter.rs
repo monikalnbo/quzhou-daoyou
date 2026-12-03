@@ -1,14 +1,15 @@
-//! 脱敏**反证**测试（用户第 3 条要求）：构造含手机号 / 身份证 / 经纬度 / 密钥
-//! 的事件，走真实上报函数，断言：
+//! 脱敏**反证**测试（用户第 1 条要求）：构造含手机号 / 身份证 / 精确经纬度 /
+//! 密钥的事件，断言**两处真实落盘文件**里都搜不到原文：
 //!
-//! 1. **上报 payload**（`uploader::send_batch` 真正 POST 出去的请求体）里搜不到原文；
-//! 2. 把这份 payload 真的投给**真服务**，服务端落盘的 `received-events.jsonl` 里
-//!    也搜不到原文（服务端按设计不再二次脱敏，所以这一步证明的是「客户端上传前
-//!    已经把原文抹掉了」，而不是「服务端兜住了」）。
+//! 1. 客户端本地落盘 `events-*.jsonl`（走真实 `telemetry::init` → `track` → sink）；
+//! 2. 服务端落盘 `received-events.jsonl`（真实上报函数 `send_batch` 真正 POST
+//!    到真服务，服务端再落盘）。
 //!
-//! 口径说明（必须诚实）：本地 sink 的 `events-*.jsonl` 写的是**客户端原始事件**，
-//! 不做脱敏；脱敏发生在 [`sanguai_infrastructure::telemetry::uploader::send_batch`]
-//! 发请求之前。本测试覆盖的是「离开本机的那份数据」，不含本地文件。
+//! 正向单测（`redact.rs` 里的 `redact_text` 用例）证明规则本身对；这里证明
+//! **真实链路上**原文没有从任何一条出口漏出去。
+//!
+//! 为了让「搜不到」不是假绿，每个用例先打印**脱敏前**的事件，证明原文确实
+//! 进了链路，再逐处打印文件全文与「每条原文命中数 = 0」。
 #![cfg(feature = "http-server")]
 
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,10 @@ use sanguai_infrastructure::http_server::{router_with_stores, RECEIVED_EVENT_DIR
 use sanguai_infrastructure::openai::OpenAiGateway;
 use sanguai_infrastructure::sled_store::SledPlatformStore;
 use sanguai_infrastructure::support::{BillingStore, SupportStore};
-use sanguai_infrastructure::telemetry::event::TelemetryEvent;
+use sanguai_infrastructure::telemetry;
+use sanguai_infrastructure::telemetry::event::{
+    ApiErrorProps, AppErrorProps, AppStartProps, ChatSendProps, EventProps, TelemetryEvent,
+};
 use sanguai_infrastructure::telemetry::uploader::{send_batch, UploadConfig};
 use sanguai_infrastructure::DEFAULT_TOKEN;
 
@@ -71,35 +75,57 @@ fn make_services(tag: &str) -> Arc<SanGuaiServices> {
     ))
 }
 
-/// 含明文隐私字段的事件（模拟「有人把自由文本 / 定位塞进 props」）。
-fn dirty_events() -> Vec<TelemetryEvent> {
-    let ts = now_ms();
-    let mk = |props: serde_json::Value| TelemetryEvent {
-        event: "chat_send".to_string(),
-        ts,
-        session_id: "sess-redact-1".to_string(),
-        user_pseudo_id: "pseudo-redact-0001".to_string(),
-        app_version: "1.0.0".to_string(),
-        platform: "windows".to_string(),
-        props,
-    };
+/// 含明文隐私字段的 props（模拟「有人把自由文本 / 定位塞进来」）。
+/// 全部走真实业务 props 类型，不是伪造 JSON。
+fn dirty_props() -> Vec<EventProps> {
     vec![
-        mk(serde_json::json!({
-            "phone": format!("联系我 {RAW_PHONE}"),
-            "id_card": format!("身份证 {RAW_ID}"),
-        })),
-        mk(serde_json::json!({
-            "note": format!("位置 {RAW_GEO_LAT},{RAW_GEO_LNG}"),
-            "token": format!("key {RAW_SK}"),
-            "hex": format!("sig {RAW_HEX}"),
-            // 嵌套结构也必须扫到
-            "nested": {"list": [format!("{RAW_PHONE}"), 3, true]},
-        })),
+        EventProps::ChatSend(ChatSendProps {
+            role: format!("联系我 {RAW_PHONE}"),
+            channel: "visitor".to_string(),
+            length: 12,
+            offline: false,
+        }),
+        EventProps::ApiError(ApiErrorProps {
+            endpoint: format!("身份证 {RAW_ID}"),
+            method: "GET".to_string(),
+            status: 500,
+            code: 50001,
+        }),
+        EventProps::AppError(AppErrorProps {
+            module: format!("位置 {RAW_GEO_LAT},{RAW_GEO_LNG}"),
+            kind: format!("key {RAW_SK}"),
+        }),
+        EventProps::AppError(AppErrorProps {
+            module: "store".to_string(),
+            kind: format!("sig {RAW_HEX}"),
+        }),
     ]
 }
 
+/// 打印逐条原文在文本里的命中数（这就是「grep 实际输出」的机器版）。
+fn print_hits(where_: &str, text: &str) -> usize {
+    let mut total = 0;
+    for raw in RAWS {
+        let n = text.matches(raw).count();
+        total += n;
+        eprintln!("grep {raw} {where_} → {n} 命中");
+    }
+    total
+}
+
+fn assert_no_raw(where_: &str, text: &str) {
+    let hits = print_hits(where_, text);
+    assert_eq!(hits, 0, "{where_} 里出现了 {hits} 处明文！内容：\n{text}");
+}
+
+fn assert_placeholders(where_: &str, text: &str) {
+    for ph in ["[phone]", "[id_card]", "[geo]", "[secret]"] {
+        assert!(text.contains(ph), "{where_} 缺少占位符 {ph}：{text}");
+    }
+    eprintln!("{where_}：占位符 [phone]/[id_card]/[geo]/[secret] 齐全");
+}
+
 /// 起一个只负责「收上报、记住请求体、回 code=0」的假后台。
-/// 返回 (地址, 捕获到的请求体列表)。
 fn start_capture_sink() -> (String, Arc<Mutex<Vec<String>>>) {
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let store = captured.clone();
@@ -134,13 +160,16 @@ fn start_capture_sink() -> (String, Arc<Mutex<Vec<String>>>) {
         });
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
+    loop {
         if std::net::TcpStream::connect(&addr).is_ok() {
             break;
         }
+        if Instant::now() > deadline {
+            panic!("假接收端 10 秒内没起来：{addr}");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    (addr, captured)
+    (format!("http://{addr}"), captured)
 }
 
 /// 起真服务（用于「服务端落盘」那一层）。
@@ -178,7 +207,7 @@ fn start_real_server(tag: &str) -> String {
             .call()
             .is_ok()
         {
-            return addr;
+            return format!("http://{addr}");
         }
         if Instant::now() > deadline {
             panic!("服务在 10 秒内没起来：{addr}");
@@ -187,46 +216,134 @@ fn start_real_server(tag: &str) -> String {
     }
 }
 
-/// 服务端落盘目录是**进程级**环境变量。本文件只有这一个用例，但仍加锁，
-/// 万一以后有人往本文件加用例也不会互相串目录。
-static RECV_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 两个用例都要改进程级环境变量（事件目录 / 服务端落盘目录），且
+/// `telemetry::init` 是全局一次性的，所以整个文件串行跑。
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn assert_no_raw(where_: &str, text: &str) {
-    for raw in RAWS {
-        assert!(
-            !text.contains(raw),
-            "{where_} 里出现了明文 {raw}！内容：\n{text}"
-        );
+/// 第一处：客户端本地落盘 `events-*.jsonl`。
+#[test]
+fn local_event_file_contains_no_raw_pii() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let evt_dir = tmp_dir("local_events");
+    let cfg_dir = tmp_dir("local_cfg");
+    std::env::set_var(telemetry::sink::DIR_ENV, &evt_dir);
+    std::env::set_var("SANXIAOYAO_CONFIG_DIR", &cfg_dir);
+
+    let props = dirty_props();
+    // 脱敏前：用与 track 完全相同的构造路径打印出来，证明原文真的进了链路。
+    let before: Vec<TelemetryEvent> = props
+        .iter()
+        .map(|p| TelemetryEvent::build(p, now_ms(), "sess-redact-1", "pseudo-1", "1.0.0"))
+        .collect();
+    for ev in &before {
+        eprintln!("脱敏前事件（内存中）：{}", serde_json::to_string(ev).unwrap());
     }
+    let before_text = serde_json::to_string(&before).unwrap();
+    assert_eq!(
+        print_hits("脱敏前事件(内存)", &before_text),
+        6,
+        "构造有问题：脱敏前事件应命中全部 6 条原文"
+    );
+
+    let t = telemetry::init("redact-counter-test", "1.0.0-test");
+    // 顶层 session_id 也塞原文（客户端上报的 session_id 是调用方给的）。
+    t.track_in_session(
+        EventProps::AppStart(AppStartProps {
+            site: format!("visitor {RAW_PHONE}"),
+        }),
+        &format!("sess-{RAW_PHONE}"),
+        now_ms(),
+    );
+    for p in props {
+        t.track(p);
+    }
+    assert!(t.flush(Duration::from_secs(5)), "本地埋点队列 5 秒内没刷完盘");
+    let counters = t.counters();
+    eprintln!(
+        "本地落盘计数：written={} write_fails={} dropped={}",
+        counters.written, counters.write_fails, counters.dropped
+    );
+    assert_eq!(counters.write_fails, 0, "本地埋点写盘失败：{counters:?}");
+    assert_eq!(counters.dropped, 0, "本地埋点有丢弃：{counters:?}");
+    assert_eq!(counters.written, 5, "本地落盘行数应等于 track 次数：{counters:?}");
+
+    let mut files: Vec<_> = std::fs::read_dir(&evt_dir)
+        .expect("读不到本地事件目录")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "本地事件目录里没有 events-*.jsonl：{}",
+        evt_dir.display()
+    );
+    let mut local_text = String::new();
+    for f in &files {
+        eprintln!("--- 本地事件文件 {} ---", f.display());
+        let body = std::fs::read_to_string(f).expect("读不到本地事件文件");
+        for line in body.lines().filter(|l| !l.trim().is_empty()) {
+            eprintln!("{line}");
+        }
+        local_text.push_str(&body);
+    }
+    assert_eq!(
+        local_text.lines().filter(|l| !l.trim().is_empty()).count(),
+        5,
+        "本地文件行数不对：{local_text}"
+    );
+    assert_no_raw("本地落盘 events-*.jsonl", &local_text);
+    assert_placeholders("本地落盘 events-*.jsonl", &local_text);
+    // 非隐私字段不能误伤；顶层 session_id 里的原文明文也要被抹掉。
+    assert!(local_text.contains("pseudo-1"), "{local_text}");
+    assert!(local_text.contains("sess-[phone]"), "{local_text}");
+
+    std::env::remove_var(telemetry::sink::DIR_ENV);
+    std::env::remove_var("SANXIAOYAO_CONFIG_DIR");
 }
 
+/// 第二处：真实上报后服务端落盘 `received-events.jsonl`。
 #[test]
 fn upload_payload_and_server_file_contain_no_raw_pii() {
-    // ---- 第一层：真实发送函数 → 捕获 payload ----
-    let (sink_addr, captured) = start_capture_sink();
-    let cfg = UploadConfig::from_parts(true, &sink_addr, DEFAULT_TOKEN);
-    send_batch(&cfg, &dirty_events()).expect("上报应成功（假后台回 code=0）");
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // 先证明上报源头确实是原文。
+    let ts = now_ms();
+    let events: Vec<TelemetryEvent> = dirty_props()
+        .iter()
+        .map(|p| TelemetryEvent::build(p, ts, "sess-redact-1", "pseudo-1", "1.0.0"))
+        .collect();
+    let events_text = serde_json::to_string(&events).unwrap();
+    eprintln!("上报前事件（内存中）：{events_text}");
+    assert_eq!(
+        print_hits("上报前事件(内存)", &events_text),
+        6,
+        "构造有问题：上报前事件应命中全部 6 条原文"
+    );
 
+    let (sink_base, captured) = start_capture_sink();
+    let cfg = UploadConfig::from_parts(true, &sink_base, DEFAULT_TOKEN);
+    send_batch(&cfg, &events).expect("上报应成功（假后台回 code=0）");
     let payload = {
         let g = captured.lock().unwrap();
         assert_eq!(g.len(), 1, "假后台应只收到 1 次上报，实际 {}", g.len());
         g[0].clone()
     };
+    eprintln!("捕获到的上报 payload：{payload}");
     assert_no_raw("上报 payload", &payload);
-    // 正向对照：占位符确实出现了（否则「搜不到原文」可能只是什么都没发）。
-    for ph in ["[phone]", "[id_card]", "[geo]", "[secret]"] {
-        assert!(payload.contains(ph), "payload 缺少占位符 {ph}：{payload}");
-    }
-    // 事件本身的结构字段（非隐私）不应被误伤。
+    assert_placeholders("上报 payload", &payload);
     assert!(payload.contains("sess-redact-1"), "{payload}");
-    assert!(payload.contains("\"event\":\"chat_send\""), "{payload}");
 
-    // ---- 第二层：把真实 payload 投给真服务 → 落盘文件 ----
-    let _env_guard = RECV_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 服务端落盘。
     let recv_dir = tmp_dir("recv");
     std::env::set_var(RECEIVED_EVENT_DIR_ENV, &recv_dir);
     let srv = start_real_server("redact");
-    let resp = ureq::post(&format!("http://{srv}/v1/events"))
+    let resp = ureq::post(&format!("{srv}/v1/events"))
         .set("X-App-Token", DEFAULT_TOKEN)
         .set("Content-Type", "application/json")
         .send_string(&payload)
@@ -234,20 +351,26 @@ fn upload_payload_and_server_file_contain_no_raw_pii() {
     assert_eq!(resp.status(), 200);
     let v: serde_json::Value = resp.into_json().expect("响应应为 JSON");
     assert_eq!(v["code"], 0, "{v}");
-    assert_eq!(v["data"]["accepted"], 2, "{v}");
+    assert_eq!(v["data"]["accepted"], 4, "{v}");
 
     let path = recv_dir.join("received-events.jsonl");
     let persisted = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("读不到服务端落盘 {}：{e}", path.display()));
+    eprintln!("--- 服务端落盘 {} ---", path.display());
+    for line in persisted.lines().filter(|l| !l.trim().is_empty()) {
+        eprintln!("{line}");
+    }
     assert_eq!(
         persisted.lines().filter(|l| !l.trim().is_empty()).count(),
-        2,
+        4,
         "落盘行数不对：{persisted}"
     );
-    assert_no_raw("服务端落盘文件", &persisted);
-    for ph in ["[phone]", "[id_card]", "[geo]", "[secret]"] {
-        assert!(persisted.contains(ph), "落盘文件缺少占位符 {ph}：{persisted}");
-    }
+    assert_no_raw("服务端落盘 received-events.jsonl", &persisted);
+    assert_placeholders("服务端落盘 received-events.jsonl", &persisted);
 
     std::env::remove_var(RECEIVED_EVENT_DIR_ENV);
+
+    eprintln!(
+        "脱敏反证通过：本地 events-*.jsonl 与服务端 received-events.jsonl 均无原文，占位符齐全"
+    );
 }

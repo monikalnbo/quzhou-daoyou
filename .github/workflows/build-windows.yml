@@ -122,7 +122,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -198,12 +198,12 @@ jobs:
           }
           Write-Host "漏斗指标测试通过：$n 个"
 
-      # 脱敏**反证**（用户第 3 条）：构造含手机号 / 身份证 / 经纬度 / 密钥 /
-      # 长十六进制串的事件，走真实 `send_batch` 发包到一个假的接收端，断言
-      # **真正发出去的请求体**里搜不到任何原文、且有 [phone]/[id_card]/[geo]/[secret]
-      # 占位符；再把这份真实 payload 投给**真服务**，断言服务端落盘的
-      # received-events.jsonl 里同样搜不到原文。
-      - name: Redaction counter-proof (upload payload + server file)
+      # 脱敏**反证**（用户第 1 条）：构造含手机号 / 身份证 / 经纬度 / 密钥 /
+      # 长十六进制串的真实事件，**两处落盘文件**都必须搜不到原文：
+      # 1. 客户端本地 events-*.jsonl（真 telemetry init → track → sink）；
+      # 2. 服务端 received-events.jsonl（真 send_batch 打到真 router）。
+      # 测试会先证明「脱敏前」确实带原文（6 条全命中），再逐个原文打印命中数 0。
+      - name: Redaction counter-proof (local events file + server file)
         timeout-minutes: 20
         shell: pwsh
         run: |
@@ -214,8 +214,65 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 1) { throw "脱敏反证测试只跑了 $n 个" }
-          Write-Host "脱敏反证测试通过：$n 个"
+          if ($n -lt 2) { throw "脱敏反证测试只跑了 $n 个（应为本地落盘 + 服务端落盘两个）" }
+          # 反证必须是「实际搜过的输出」，不能只看断言通过。
+          foreach ($need in @(
+            "脱敏前事件(内存)",
+            "grep 13812345678 本地落盘 events-*.jsonl → 0 命中",
+            "grep 330802199001011234 本地落盘 events-*.jsonl → 0 命中",
+            "grep 28.941234 本地落盘 events-*.jsonl → 0 命中",
+            "grep 118.872145 本地落盘 events-*.jsonl → 0 命中",
+            "grep sk-live-abcdef123456 本地落盘 events-*.jsonl → 0 命中",
+            "grep 0123456789abcdef0123456789abcdef 本地落盘 events-*.jsonl → 0 命中",
+            "grep 13812345678 服务端落盘 received-events.jsonl → 0 命中",
+            "grep 330802199001011234 服务端落盘 received-events.jsonl → 0 命中",
+            "grep 28.941234 服务端落盘 received-events.jsonl → 0 命中",
+            "grep 118.872145 服务端落盘 received-events.jsonl → 0 命中",
+            "grep sk-live-abcdef123456 服务端落盘 received-events.jsonl → 0 命中",
+            "grep 0123456789abcdef0123456789abcdef 服务端落盘 received-events.jsonl → 0 命中"
+          )) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "反证日志里没看到：$need" }
+          }
+          Write-Host "脱敏反证测试通过：$n 个（两处落盘文件各 6 条原文均 0 命中）"
+
+      # 路由集合 == 契约（用户第 4 条）：运行时解析 docs/api-contract.md 第 3 节
+      # 的端点表（单源），再枚举 router() 真正注册的 (路径, 方法)，缺一条或多一条
+      # 都失败。非空/数量自检：75 条路径 / 87 个方法对。
+      - name: Routes == contract doc (enumerated from Router)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test routes_contract --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "路由契约测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "路由契约测试只跑了 $n 个" }
+          if ($txt -notmatch [regex]::Escape("路由契约一致：75 条路径 / 87 个方法对")) {
+            throw "路由契约日志里没看到预期的一致结论"
+          }
+          Write-Host "路由契约测试通过：$n 个"
+
+      # 端口三条断言（用户第 6 条）：默认 8642 生效、SANGUAI_PORT 覆盖生效
+      # （含非法值回退）、端口被占用给中文可读错误且不 panic（先占住端口确定性构造）。
+      - name: Port config (default / override / busy error)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test port_config --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "端口配置测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "端口配置测试只跑了 $n 个" }
+          foreach ($need in @("默认端口：SERVER_PORT=8642", "覆盖端口：SANGUAI_PORT=18642", "端口占用错误原文：")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "端口日志里没看到：$need" }
+          }
+          Write-Host "端口配置测试通过：$n 个"
 
       # 真实运行自检：从分发包里各启动一次四个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。

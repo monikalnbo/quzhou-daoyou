@@ -219,19 +219,23 @@ impl Telemetry {
     }
 
     /// 记一条事件：落本地 + （开关打开时）进上报缓冲。永不 panic。
+    ///
+    /// 本地文件与上报缓冲写的是**同一份脱敏后**的事件：脱敏在这里完成，
+    /// 不只在上传前做，因此 `events-*.jsonl` 里同样不会有明文手机号 /
+    /// 身份证 / 坐标 / 密钥（反证测试见 `tests/redact_counter.rs`）。
     pub fn track(&self, props: EventProps) {
         self.track_in_session(props, &self.session_id, now_ms());
     }
 
     /// 记一条事件，但顶层 `session_id` / `ts` 用调用方给的值（漏斗串联用）。
     pub fn track_in_session(&self, props: EventProps, session_id: &str, ts: i64) {
-        let ev = TelemetryEvent::build(
+        let ev = redact::redact_event(&TelemetryEvent::build(
             &props,
             ts,
             session_id,
             &self.pseudo_id,
             &self.app_version,
-        );
+        ));
         if let Ok(line) = serde_json::to_string(&ev) {
             self.sink.try_write(line);
         }

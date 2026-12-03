@@ -399,6 +399,24 @@ impl SupportStore {
         visitor_pseudo: &str,
         summary: &str,
     ) -> Result<SupportSessionView, ApiError> {
+        // 生产路径：排队时刻用真实时钟。
+        self.request_human_at(session_id, shop_id, visitor_pseudo, summary, now_ms())
+    }
+
+    /// 同 [`Self::request_human`]，但把「进入 waiting_human 的时刻」显式给定。
+    ///
+    /// 待接待列表按等待时长倒序，等待时长来自 `queued_ms`。线上用真实时钟即可，
+    /// 但测试要断言**精确顺序**时不能靠 `sleep` 拉开毫秒差——一是慢，二是机器
+    /// 负载下可能落到同一毫秒，顺序就不确定了。这里让测试能直接写死排队时刻，
+    /// 把排序规则本身钉死。
+    pub fn request_human_at(
+        &self,
+        session_id: &str,
+        shop_id: &str,
+        visitor_pseudo: &str,
+        summary: &str,
+        queued_ms: i64,
+    ) -> Result<SupportSessionView, ApiError> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return Err(ApiError::bad_request(
@@ -444,7 +462,7 @@ impl SupportStore {
             }
             s.state = SessionState::WaitingHuman;
             s.assigned_to = None;
-            s.queued_ms = now;
+            s.queued_ms = queued_ms;
             s.updated_ms = now;
         }
         let view = g
@@ -501,8 +519,15 @@ impl SupportStore {
                 created_ms: s.created_ms,
             })
             .collect();
-        // 等得久的在前；同等待时长按创建时间兜底，保证顺序稳定。
-        items.sort_by(|a, b| b.wait_ms.cmp(&a.wait_ms).then(a.created_ms.cmp(&b.created_ms)));
+        // 等得久的在前（`wait_ms` 大 = 排队早）；等待时长相同再比创建时刻，
+        // 最后用 `session_id` 兜底 —— 三个键合起来是**全序**，同一批会话在
+        // 任何机器、任何系统时钟精度下顺序都完全一样（不依赖 HashMap 迭代顺序）。
+        items.sort_by(|a, b| {
+            b.wait_ms
+                .cmp(&a.wait_ms)
+                .then(a.created_ms.cmp(&b.created_ms))
+                .then(a.session_id.cmp(&b.session_id))
+        });
         Ok(items)
     }
 
@@ -1191,6 +1216,63 @@ mod tests {
         assert_eq!(items[0].session_id, "old", "等最久的排第一");
         assert!(items[0].wait_ms >= items[1].wait_ms);
         assert_eq!(items[0].last_message_summary, "第一条");
+    }
+
+    /// 待接待列表的**精确顺序**：不靠 sleep，直接给定排队时刻，把全序钉死。
+    ///
+    /// 覆盖三种键：等待时长倒序 → 创建时刻正序 → session_id 字典序。
+    /// 反复取 20 次，每次结果必须一模一样（不依赖 HashMap 迭代顺序）。
+    #[test]
+    fn pending_order_is_exact_and_repeatable() {
+        let store = SupportStore::demo();
+        let now = now_ms();
+        let queued = |ago_ms: i64| now - ago_ms;
+        // 排队先后：a(最久) / b / c / d / e / f
+        store
+            .request_human_at("sess-a", "shop-1", "p", "a", queued(6000))
+            .unwrap();
+        store
+            .request_human_at("sess-b", "shop-1", "p", "b", queued(5000))
+            .unwrap();
+        store
+            .request_human_at("sess-c", "shop-1", "p", "c", queued(4000))
+            .unwrap();
+        store
+            .request_human_at("sess-d", "shop-1", "p", "d", queued(2000))
+            .unwrap();
+        store
+            .request_human_at("sess-e", "shop-1", "p", "e", queued(2000))
+            .unwrap();
+        store
+            .request_human_at("sess-f", "shop-1", "p", "f", queued(2000))
+            .unwrap();
+        // 已接单的不该出现在待接待列表里。
+        store.request_human("sess-claimed", "shop-1", "p", "x").unwrap();
+        store.claim("sess-claimed", "kefu-a").unwrap();
+
+        let mut first: Option<Vec<String>> = None;
+        for round in 0..20 {
+            let items = store.pending(&HashMap::new()).unwrap();
+            let ids: Vec<String> = items.iter().map(|i| i.session_id.clone()).collect();
+            assert_eq!(
+                ids,
+                vec!["sess-a", "sess-b", "sess-c", "sess-d", "sess-e", "sess-f"],
+                "第 {round} 次取待接待列表顺序不对：{ids:?}"
+            );
+            // 等待时长必须严格递减（同排队时刻的 d/e/f 用后两个键分先后）。
+            let waits: Vec<i64> = items.iter().map(|i| i.wait_ms).collect();
+            for w in waits.windows(2) {
+                assert!(w[0] >= w[1], "等待时长必须不增：{waits:?}");
+            }
+            match &first {
+                None => first = Some(ids),
+                Some(f) => assert_eq!(f, &ids, "同一批会话两次取列表顺序不一致"),
+            }
+        }
+        // 等待时长的绝对值也对得上（允许取列表时时钟走 ~几十毫秒）。
+        let items = store.pending(&HashMap::new()).unwrap();
+        let delta = (items[0].wait_ms - 6000).abs();
+        assert!(delta < 2000, "最久的那条等待时长应约为 6000ms，实际 {}", items[0].wait_ms);
     }
 
     #[test]
