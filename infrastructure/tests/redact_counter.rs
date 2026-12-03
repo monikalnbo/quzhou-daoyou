@@ -226,7 +226,10 @@ fn local_event_file_contains_no_raw_pii() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let evt_dir = tmp_dir("local_events");
     let cfg_dir = tmp_dir("local_cfg");
-    std::env::set_var(telemetry::sink::DIR_ENV, &evt_dir);
+    // 事件目录必须在 `telemetry::init` **之前**定下来（`init` 是全局一次性的）。
+    // 用进程内覆盖而不是环境变量：别的用例（如 port_config）也会改 env，
+    // Windows 上并发改 env 有竞态（run 47177975740 就是这么啃到真实用户目录的）。
+    telemetry::sink::override_dir(&evt_dir);
     std::env::set_var("SANXIAOYAO_CONFIG_DIR", &cfg_dir);
 
     let props = dirty_props();
@@ -300,11 +303,12 @@ fn local_event_file_contains_no_raw_pii() {
     );
     assert_no_raw("本地落盘 events-*.jsonl", &local_text);
     assert_placeholders("本地落盘 events-*.jsonl", &local_text);
-    // 非隐私字段不能误伤；顶层 session_id 里的原文明文也要被抹掉。
-    assert!(local_text.contains("pseudo-1"), "{local_text}");
+    // 非隐私字段不能误伤（匿名标识原样保留）；顶层 session_id 里的原文明文要被抹掉。
+    let pseudo = t.pseudo_id().to_string();
+    assert_eq!(pseudo.len(), 36, "匿名标识应为 36 字符 UUID：{pseudo}");
+    assert!(local_text.contains(&pseudo), "匿名标识被误伤：{local_text}");
     assert!(local_text.contains("sess-[phone]"), "{local_text}");
 
-    std::env::remove_var(telemetry::sink::DIR_ENV);
     std::env::remove_var("SANXIAOYAO_CONFIG_DIR");
 }
 

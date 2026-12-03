@@ -122,7 +122,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -589,6 +589,59 @@ jobs:
           if ($leftover) { throw "目录里残留临时文件" }
           Write-Host "==== 配置路径：$path ===="
           Remove-Item Env:SANXIAOYAO_CONFIG_DIR
+
+      # 真跨进程三端链路（用户第 3 条）：三个**独立进程**，只有 HTTP 一条通路。
+      # 编译期已经把 three_process_chain 测试目标编好了（见上面 fail-fast 步骤），
+      # 这里再单独编一个验收探针 chain_probe.exe（游客侧 / 客服侧各跑一次），
+      # 和 prefs_probe 一样摆进临时目录（带 dll），不污染 dist。
+      - name: Three-process chain (server + visitor probe + support probe)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build -p sanguai-infrastructure --release --bin chain_probe
+          if ($LASTEXITCODE -ne 0) { throw "chain_probe 编译失败（退出码 $LASTEXITCODE）" }
+
+          $rundir = Join-Path $env:RUNNER_TEMP "chain-run"
+          New-Item -ItemType Directory -Force $rundir | Out-Null
+          Copy-Item "target/release/chain_probe.exe" (Join-Path $rundir "chain_probe.exe") -Force
+          Copy-Item "dist/support/*.dll" $rundir -Force
+          $probeExe = (Resolve-Path (Join-Path $rundir "chain_probe.exe")).Path
+          $serverExe = (Resolve-Path "dist/server/sanguai-server.exe").Path
+          Write-Host "chain_probe=$probeExe"
+          Write-Host "server=$serverExe"
+
+          # 事件目录指到 RUNNER_TEMP：三进程这次真会在 server 端落漏斗事件，
+          # 不碰 dist、也不碰别的小节。
+          $env:SANXIAOYAO_RECEIVED_EVENT_DIR = Join-Path $env:RUNNER_TEMP "chain-received"
+          $env:SANGUAI_CHAIN_SERVER_EXE = $serverExe
+          $env:SANGUAI_CHAIN_PROBE_EXE = $probeExe
+
+          $out = cargo test -p sanguai-infrastructure --test three_process_chain --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          Remove-Item Env:SANGUAI_CHAIN_SERVER_EXE, Env:SANGUAI_CHAIN_PROBE_EXE, Env:SANXIAOYAO_RECEIVED_EVENT_DIR -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0) { throw "三进程链路测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "三进程链路只跑了 $n 个用例（检查是否被跳过：没设 exe 路径会 exit 0）" }
+          # 必须真的出现三个进程各自的日志，而不是测试自己空转。
+          foreach ($need in @(
+            "[进程 1 server] /healthz 就绪",
+            "[进程 2 visitor stderr]",
+            "[进程 2 visitor] 已转人工",
+            "[进程 2 visitor] 收到客服回复",
+            "[进程 3 support stderr]",
+            "[进程 3 support] 待接待列表看见会话",
+            "[进程 3 support] 已接单",
+            "[进程 3 support] 已回复",
+            "三进程链路通过：游客转人工 → 客服看见"
+          )) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "三进程链路日志里没看到：$need" }
+          }
+          Write-Host "==== 三进程链路通过（server + 游客 probe + 客服 probe 三个独立进程） ===="
+          Remove-Item -Recurse -Force $rundir -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP "chain-received") -ErrorAction SilentlyContinue
 
       # 资源随包：动画帧已 include_bytes! 编进 exe，这里再附带源视频、
       # 帧图目录、抽帧脚本，便于复现和核对，并生成 sha256 资源清单。

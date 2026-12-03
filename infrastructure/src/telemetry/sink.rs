@@ -65,8 +65,25 @@ pub struct EventSink {
     dir: PathBuf,
 }
 
-/// 事件目录：环境变量优先，否则 `%APPDATA%\SanXiaoYao\logs`。
+/// 进程内的事件目录覆盖（只给测试用：`init` 是全局一次的，测试必须在自己
+/// 调 `init` 之前指定目录，改环境变量则要跨线程同步，Windows 上还和别处并发
+/// 改 env 有竞态。这里用进程内状态，`init` 时当场取走）。
+static DIR_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// 测试用：把事件目录固定到 `dir`（必须在 `telemetry::init` 之前调用）。
+pub fn override_dir(dir: impl Into<std::path::PathBuf>) {
+    if let Ok(mut g) = DIR_OVERRIDE.lock() {
+        *g = Some(dir.into());
+    }
+}
+
+/// 事件目录：进程内覆盖 → 环境变量 → `%APPDATA%\SanXiaoYao\logs`。
 pub fn default_dir() -> PathBuf {
+    if let Ok(g) = DIR_OVERRIDE.lock() {
+        if let Some(d) = g.as_ref() {
+            return d.clone();
+        }
+    }
     if let Some(d) = std::env::var_os(DIR_ENV) {
         if !d.is_empty() {
             return PathBuf::from(d);
