@@ -25,7 +25,7 @@
 
 ## 第 3 步：确认目录里该有哪些文件
 
-解压后打开的文件夹里，会看到**三个子文件夹**，三个端一分为三：
+解压后打开的文件夹里，会看到**四个子文件夹**，四个端一分为四：
 
 ```
 SanXiaoYao-Windows\
@@ -42,6 +42,9 @@ SanXiaoYao-Windows\
 ├── server\         后台
 │   ├── sanguai-server.exe         ← 双击这个
 │   ├── （同样三个 dll + std dll + 怎么运行.txt）
+├── support\        客服端
+│   ├── sanguai-support.exe        ← 双击这个
+│   ├── （同样三个 dll + std dll + 怎么运行.txt）
 ├── assets\         （资源，复现用，不影响运行）
 ├── scripts\
 ├── resource-manifest.txt          （资源清单，带 sha256）
@@ -53,7 +56,7 @@ SanXiaoYao-Windows\
 只拷 exe 出去是打不开的；要单独拷走某一端，请把**整个子文件夹**（例如整个
 `visitor\`）一起拷。
 
-## 第 4 步：先开后台，再开游客端 / 商家端
+## 第 4 步：先开后台，再开游客端 / 商家端 / 客服端
 
 1. 进 `server\` 文件夹，双击 `sanguai-server.exe`。
    - 会弹出一个「三小妖上岗 · 后台」窗口，同时在本机开 HTTP 服务，端口 **8642**。
@@ -61,7 +64,8 @@ SanXiaoYao-Windows\
    - 第一次运行时如果弹出 Windows 防火墙提示，见第 5 步。
 2. 进 `visitor\` 文件夹，双击 `sanguai-visitor.exe` 打开游客端。
 3. 进 `merchant\` 文件夹，双击 `sanguai-merchant.exe` 打开商家端。
-4. 三个窗口可以同时开着；后台必须始终开着，两端才连得上。
+4. 进 `support\` 文件夹，双击 `sanguai-support.exe` 打开客服端（演示账号 `kefu` / `sanxiao123`）。
+5. 四个窗口可以同时开着；后台必须始终开着，各端才连得上。
 
 > 只想让后台在后台跑、不显示窗口：在 `server\` 文件夹的地址栏输入 `cmd` 回车，
 > 再执行 `sanguai-server.exe --headless`。这个黑色窗口同样不要关。
@@ -119,9 +123,9 @@ SanXiaoYao-Windows\
 
 ## 第 7 步：怎么彻底卸载
 
-1. 关闭三个窗口（后台、游客端、商家端）。
+1. 关闭四个窗口（后台、游客端、商家端、客服端）。
 2. 打开任务管理器（`Ctrl + Shift + Esc`），在「详细信息」里结束所有
-   `sanguai-server.exe`、`sanguai-visitor.exe`、`sanguai-merchant.exe`。
+   `sanguai-server.exe`、`sanguai-visitor.exe`、`sanguai-merchant.exe`、`sanguai-support.exe`。
 3. 数据文件夹建在**程序所在的那个子文件夹里**（第一次运行后才会有）：
    `server\sanguai_db`、`visitor\sanguai_visitor_db`、`merchant\sanguai_merchant_db`，
    聊天记录、店铺都在这里。
@@ -129,8 +133,8 @@ SanXiaoYao-Windows\
    而是写在 Windows 用户配置目录：
    `%APPDATA%\SanXiaoYao\visitor.json`（Win + R 粘贴 `%APPDATA%\SanXiaoYao` 回车即可看到）。
    这样程序放在只读目录、U 盘里也能正常记住设置，也不会污染安装目录。
-4. **直接删除整个解压出来的 `SanXiaoYao-Windows` 文件夹**，三个子文件夹与聊天数据一并删干净。
-   （如果当初把数据目录改到了别处，请手动删除那三个文件夹。）
+4. **直接删除整个解压出来的 `SanXiaoYao-Windows` 文件夹**，四个子文件夹与聊天数据一并删干净。
+   （如果当初把数据目录改到了别处，请手动删除那几个文件夹。）
    想连「记住的小妖 / 音量」也一起清掉，再删 `%APPDATA%\SanXiaoYao\visitor.json` 即可
    （删掉后下次打开会回到默认，并重新走一次「先选一只小妖」的引导）。
 5. 删除下载的 `SanXiaoYao-Windows.zip`。
