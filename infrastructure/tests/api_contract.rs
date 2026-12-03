@@ -1,0 +1,242 @@
+//! 真实跑一遍 HTTP 契约集成测试：起真服务、发真请求、看真响应。
+//!
+//! 覆盖要求第 14 条：
+//! * 统一外壳 `{code,message,data,request_id}` 与 `X-Request-Id` 响应头；
+//! * 集中定义的错误码（401 → 40101，404 → 40401）；
+//! * `/v1` 新前缀与 `/api` 旧别名同时可用（旧客户端不回归）；
+//! * `/healthz` 不鉴权可探活；
+//! * 转人工闭环（下单 → 列表 → 接受）与埋点批次接收。
+#![cfg(feature = "http-server")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sanguai_application::SanGuaiServices;
+use sanguai_domain::ConfigRepository;
+use sanguai_infrastructure::api_contract::code;
+use sanguai_infrastructure::http_server::{bind_error_text, router};
+use sanguai_infrastructure::openai::OpenAiGateway;
+use sanguai_infrastructure::sled_store::SledPlatformStore;
+
+const TOKEN: &str = sanguai_infrastructure::DEFAULT_TOKEN;
+
+/// 测试服务：后台线程跑自己的 tokio 运行时，进程退出时自然结束
+/// （不 join，避免测试卡在永不返回的 `axum::serve` 上）。
+struct TestServer {
+    addr: String,
+}
+
+fn tmp_db(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "sanguai_api_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn make_services(tag: &str) -> Arc<SanGuaiServices> {
+    let store = SledPlatformStore::open(tmp_db(tag));
+    let config: Arc<dyn ConfigRepository> = store.clone();
+    let ai = OpenAiGateway::new(config.clone());
+    Arc::new(SanGuaiServices::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        config,
+        ai,
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+    ))
+}
+
+fn start_server(tag: &str) -> TestServer {
+    let services = make_services(tag);
+    // 先占一个空闲端口再放掉：能在 CI 上稳定拿到可用端口。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let addr = format!("127.0.0.1:{port}");
+    let listen = addr.clone();
+    // 在独立线程里跑一个自己的运行时，避免测试线程被 block_on 卡住。
+    std::thread::spawn(move || {
+        let room = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = room.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(&listen).await?;
+            axum::serve(listener, router(services)).await
+        });
+    });
+    let srv = TestServer { addr };
+    // 等服务起来（最多 10 秒）。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if ureq::get(&format!("http://{}/healthz", srv.addr))
+            .timeout(Duration::from_millis(500))
+            .call()
+            .is_ok()
+        {
+            return srv;
+        }
+        if Instant::now() > deadline {
+            panic!("服务在 10 秒内没起来：{}", srv.addr);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn get(addr: &str, path: &str) -> (u16, serde_json::Value, Option<String>) {
+    let resp = ureq::get(&format!("http://{addr}{path}"))
+        .set("X-App-Token", TOKEN)
+        .call();
+    read(resp)
+}
+
+fn post(addr: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value, Option<String>) {
+    let resp = ureq::post(&format!("http://{addr}{path}"))
+        .set("X-App-Token", TOKEN)
+        .send_json(body);
+    read(resp)
+}
+
+fn read(resp: Result<ureq::Response, ureq::Error>) -> (u16, serde_json::Value, Option<String>) {
+    let (status, text, rid) = match resp {
+        Ok(r) => {
+            let rid = r.header("x-request-id").map(|s| s.to_string());
+            (r.status(), r.into_string().unwrap(), rid)
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let rid = r.header("x-request-id").map(|s| s.to_string());
+            (code, r.into_string().unwrap_or_default(), rid)
+        }
+        Err(e) => panic!("传输错误：{e}"),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| panic!("响应不是 JSON（HTTP {status}）：{text}"));
+    (status, v, rid)
+}
+
+#[test]
+fn healthz_is_open_and_enveloped() {
+    let srv = start_server("health");
+    let (status, v, rid) = read(ureq::get(&format!("http://{}/healthz", srv.addr)).call());
+    assert_eq!(status, 200);
+    assert_eq!(v["code"], 0, "健康检查也必须走统一外壳：{v}");
+    assert_eq!(v["message"], "ok");
+    assert!(v["data"]["ok"].as_bool().unwrap_or(false), "{v}");
+    assert!(rid.as_deref().map(|s| s.starts_with("req-")).unwrap_or(false), "缺 X-Request-Id：{rid:?}");
+    assert_eq!(v["request_id"].as_str(), rid.as_deref(), "body 与响应头的 request_id 必须一致");
+    assert!(v["data"]["version"].as_str().unwrap_or("").starts_with('v'), "{v}");
+}
+
+#[test]
+fn v1_and_legacy_api_prefixes_both_work() {
+    let srv = start_server("prefix");
+    let (s1, v1, id1) = get(&srv.addr, "/v1/ping");
+    assert_eq!(s1, 200);
+    assert_eq!(v1["code"], 0);
+    assert_eq!(v1["data"]["ok"], true);
+
+    let (s2, v2, _) = get(&srv.addr, "/api/ping");
+    assert_eq!(s2, 200, "旧 /api 前缀必须还能用（不能回归旧客户端）");
+    assert_eq!(v2["code"], 0);
+    assert_eq!(v2["data"]["ok"], true);
+
+    let (_, _, id2) = get(&srv.addr, "/v1/ping");
+    assert_ne!(id1, id2, "每个请求都应生成新的 request_id");
+}
+
+#[test]
+fn auth_failure_uses_central_code() {
+    let srv = start_server("auth");
+    let resp = ureq::get(&format!("http://{}/v1/ping", srv.addr))
+        .set("X-App-Token", "wrong")
+        .call();
+    let (status, v, rid) = read(resp);
+    assert_eq!(status, 401);
+    assert_eq!(v["code"], code::UNAUTHORIZED, "401 必须映射到统一错误码：{v}");
+    assert!(v["message"].as_str().unwrap_or("").contains("X-App-Token"), "{v}");
+    assert!(rid.is_some(), "失败响应也要带 request_id");
+    assert!(!v["request_id"].as_str().unwrap_or("").is_empty(), "{v}");
+    assert!(v["data"].is_null(), "失败时 data 必须是 null：{v}");
+}
+
+#[test]
+fn not_found_uses_central_code() {
+    let srv = start_server("notfound");
+    let (status, v, _) = get(&srv.addr, "/v1/shops/no-such-shop");
+    assert_eq!(status, 404);
+    assert_eq!(v["code"], code::NOT_FOUND, "{v}");
+    assert!(v["message"].as_str().unwrap_or("").contains("不存在"), "{v}");
+}
+
+#[test]
+fn handoff_roundtrip_and_events_ingest() {
+    let srv = start_server("handoff");
+    let (s, t, _) = post(
+        &srv.addr,
+        "/v1/handoffs",
+        serde_json::json!({
+            "session_id": "sess-1",
+            "shop_id": "shop-1",
+            "channel": "visitor",
+            "reason": "user_request"
+        }),
+    );
+    assert_eq!(s, 200, "{t}");
+    assert_eq!(t["code"], 0);
+    let ticket_id = t["data"]["ticket_id"].as_str().unwrap().to_string();
+    assert_eq!(t["data"]["status"], "pending");
+
+    let (_, list, _) = get(&srv.addr, "/v1/handoffs?shop_id=shop-1");
+    assert_eq!(list["data"].as_array().unwrap().len(), 1, "{list}");
+
+    let (_, acc, _) = post(
+        &srv.addr,
+        "/v1/handoffs/accept",
+        serde_json::json!({ "ticket_id": ticket_id }),
+    );
+    assert_eq!(acc["data"]["status"], "accepted", "{acc}");
+
+    // 缺参数 → 400 + 集中错误码
+    let (s2, bad, _) = post(&srv.addr, "/v1/handoffs", serde_json::json!({}));
+    assert_eq!(s2, 400);
+    assert_eq!(bad["code"], code::BAD_REQUEST, "{bad}");
+
+    // 埋点批次
+    let (s3, ev, _) = post(
+        &srv.addr,
+        "/v1/events",
+        serde_json::json!({ "events": [ {"event":"app_start"}, {"event":"chat_send"} ] }),
+    );
+    assert_eq!(s3, 200);
+    assert_eq!(ev["code"], 0);
+    assert_eq!(ev["data"]["accepted"], 2, "{ev}");
+}
+
+#[test]
+fn busy_port_error_is_readable_not_panicking() {
+    // 占住一个端口，再让服务往同一端口绑定：错误必须是中文可读提示。
+    let hold = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hold.local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt.block_on(async {
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(bind_error_text(&addr, &e)),
+        }
+    });
+    let msg = res.unwrap_err();
+    assert!(msg.contains("端口已被占用"), "{msg}");
+    assert!(msg.contains("SANGUAI_PORT"), "错误里要告诉用户怎么换端口：{msg}");
+}

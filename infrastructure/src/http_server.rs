@@ -1,24 +1,38 @@
 //! 后台 HTTP 服务端（基础设施层传输实现，feature = "http-server"）。
 //! 只做协议适配：鉴权、JSON 编解码、把请求翻译成应用层用例调用。
-//! 所有 /api 请求校验请求头 X-App-Token（值由平台配置仓储提供）。
+//!
+//! 契约（唯一代码真源见 [`crate::api_contract`]）：
+//! * 所有业务路由同时挂在 `/v1/...`（新版）与 `/api/...`（旧版别名）下，
+//!   旧客户端不改一行也能继续用。
+//! * 除 `/healthz` 外的请求校验 `X-App-Token`。
+//! * 每个响应都由中间件包成 `{code,message,data,request_id}`，
+//!   `request_id` 同时写进响应头 `X-Request-Id` 和后台日志。
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{Request, StatusCode},
+    http::{header, HeaderValue, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use sanguai_application::*;
 use sanguai_domain::{
     AggregateQuery, ConsultationQuery, DeviceRegistration, SchemaInfo, SessionStart,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::api_contract::{
+    envelope_bytes, new_request_id, AcceptHandoff, EventBatch, HandoffRequest, HandoffTicket,
+};
 
 #[derive(Clone)]
 pub struct ServerState {
     pub services: Arc<SanGuaiServices>,
+    /// 转人工工单（内存队列：满足「转人工 → 商家接受」事件链路，不落库、
+    /// 不改动既有业务仓储）。
+    pub handoffs: Arc<Mutex<Vec<HandoffTicket>>>,
 }
 
 /// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
@@ -45,6 +59,136 @@ async fn auth(State(st): State<ServerState>, req: Request<axum::body::Body>, nex
         return (StatusCode::UNAUTHORIZED, "invalid X-App-Token").into_response();
     }
     next.run(req).await
+}
+
+/// 统一外壳 + 请求 id：每个响应带 `X-Request-Id` 头，响应体包成
+/// `{code,message,data,request_id}`，并写一行访问日志（便于与埋点关联）。
+async fn envelope(req: Request<axum::body::Body>, next: Next) -> Response {
+    let rid = new_request_id();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    let status = resp.status();
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let body = envelope_bytes(status.as_u16(), &rid, &bytes);
+    if let Ok(v) = HeaderValue::from_str(&rid) {
+        parts.headers.insert("x-request-id", v);
+    }
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    crate::applog::info(
+        "接口",
+        format!(
+            "{method} {path} -> {} request_id={rid}",
+            status.as_u16()
+        ),
+    );
+    Response::from_parts(parts, axum::body::Body::from(body))
+}
+
+/// 不做鉴权的探活端点（反向代理 / 桌面端「在线」指示灯用）。
+async fn healthz(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "sanguai-server",
+        "version": crate::api_contract::API_VERSION,
+        "shops": st.services.list_public_shops().len(),
+    }))
+}
+
+/// 访客请求转人工：进内存队列，返回工单。
+async fn request_handoff(
+    State(st): State<ServerState>,
+    Json(req): Json<HandoffRequest>,
+) -> Result<Json<HandoffTicket>, (StatusCode, String)> {
+    let session_id = req.session_id.unwrap_or_default();
+    let shop_id = req.shop_id.unwrap_or_default();
+    if session_id.trim().is_empty() || shop_id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "转人工需要 session_id 和 shop_id".to_string(),
+        ));
+    }
+    let ticket = HandoffTicket {
+        ticket_id: format!("t-{}", now_ms()),
+        status: "pending".to_string(),
+        shop_id,
+        session_id,
+        channel: req.channel.unwrap_or_else(|| "visitor".to_string()),
+        reason: req.reason.unwrap_or_else(|| "user_request".to_string()),
+        created_ms: now_ms(),
+    };
+    if let Ok(mut q) = st.handoffs.lock() {
+        q.push(ticket.clone());
+        if q.len() > 500 {
+            q.remove(0);
+        }
+    }
+    crate::applog::info(
+        "转人工",
+        format!("新工单 {} 店铺={}", ticket.ticket_id, ticket.shop_id),
+    );
+    Ok(Json(ticket))
+}
+
+/// 商家待处理工单（按店铺过滤）。
+async fn list_handoffs(
+    State(st): State<ServerState>,
+    Query(q): Query<HandoffQuery>,
+) -> Json<Vec<HandoffTicket>> {
+    let items = st
+        .handoffs
+        .lock()
+        .map(|g| {
+            g.iter()
+                .filter(|t| q.shop_id.as_deref().map(|s| s == t.shop_id).unwrap_or(true))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Json(items)
+}
+
+/// 商家接受工单。
+async fn accept_handoff(
+    State(st): State<ServerState>,
+    Json(req): Json<AcceptHandoff>,
+) -> Result<Json<HandoffTicket>, (StatusCode, String)> {
+    let mut g = st
+        .handoffs
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "工单队列锁失败".to_string()))?;
+    let t = g
+        .iter_mut()
+        .find(|t| t.ticket_id == req.ticket_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("工单不存在：{}", req.ticket_id)))?;
+    t.status = "accepted".to_string();
+    let out = t.clone();
+    crate::applog::info("转人工", format!("工单已接受 {}", out.ticket_id));
+    Ok(Json(out))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct HandoffQuery {
+    shop_id: Option<String>,
+}
+
+/// 接收上报批次：计数后落「事件」日志（不保存聊天原文，隐私详见 docs/privacy）。
+async fn ingest_events(
+    State(_st): State<ServerState>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // 鉴权已由中间件完成；这里只做计数 + 落一行日志。
+    let batch: EventBatch = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("上报体解析失败：{e}")))?;
+    let n = batch.events.len();
+    crate::applog::info("埋点", format!("收到事件批次 {n} 条"));
+    Ok(Json(serde_json::json!({ "accepted": n })))
 }
 
 fn err_status(msg: String) -> (StatusCode, String) {
@@ -407,32 +551,50 @@ async fn storage_info(
     st.services.schema_info().map(Json).map_err(store_status)
 }
 
-pub fn router(services: Arc<SanGuaiServices>) -> Router {
-    let state = ServerState { services };
+/// 业务路由（相对路径）：同一份路由同时挂 `/v1` 与 `/api` 两个前缀。
+fn business_routes() -> Router<ServerState> {
     Router::new()
-        .route("/api/ping", get(ping))
-        .route("/api/chat", axum::routing::post(chat))
-        .route("/api/shops", get(list_shops).post(register_shop))
-        .route("/api/shops/:id", get(get_shop))
-        .route("/api/shops/:id/qa", axum::routing::post(add_qa))
+        .route("/ping", get(ping))
+        .route("/chat", post(chat))
+        .route("/shops", get(list_shops).post(register_shop))
+        .route("/shops/:id", get(get_shop))
+        .route("/shops/:id/qa", post(add_qa))
+        .route("/shops/:id/qa/:idx", axum::routing::put(update_qa).delete(delete_qa))
+        .route("/report/weekly", get(weekly))
+        .route("/report/aggregate", get(weekly_aggregate))
+        .route("/stats/today", get(stats))
+        .route("/logs/today", get(logs_today))
+        .route("/logs/query", get(logs_query))
+        .route("/sessions", get(list_sessions).post(start_session))
         .route(
-            "/api/shops/:id/qa/:idx",
-            axum::routing::put(update_qa).delete(delete_qa),
-        )
-        .route("/api/report/weekly", get(weekly))
-        .route("/api/report/aggregate", get(weekly_aggregate))
-        .route("/api/stats/today", get(stats))
-        .route("/api/logs/today", get(logs_today))
-        .route("/api/logs/query", get(logs_query))
-        .route("/api/sessions", get(list_sessions).post(start_session))
-        .route(
-            "/api/sessions/:id",
+            "/sessions/:id",
             get(get_session).delete(delete_session_router_close),
         )
-        .route("/api/devices", get(list_devices).post(register_device))
-        .route("/api/discovery/info", get(discovery_info))
-        .route("/api/storage/info", get(storage_info))
-        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .route("/devices", get(list_devices).post(register_device))
+        .route("/discovery/info", get(discovery_info))
+        .route("/storage/info", get(storage_info))
+        .route("/handoffs", get(list_handoffs).post(request_handoff))
+        .route("/handoffs/accept", post(accept_handoff))
+        .route("/events", post(ingest_events))
+}
+
+pub fn router(services: Arc<SanGuaiServices>) -> Router {
+    router_with_state(ServerState {
+        services,
+        handoffs: Arc::new(Mutex::new(Vec::new())),
+    })
+}
+
+/// 用调用方给定的状态建路由（测试 / 已有状态复用）。
+pub fn router_with_state(state: ServerState) -> Router {
+    let protected = Router::new()
+        .nest("/v1", business_routes())
+        .nest("/api", business_routes())
+        .layer(middleware::from_fn_with_state(state.clone(), auth));
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(protected)
+        .layer(middleware::from_fn(envelope))
         .with_state(state)
 }
 
@@ -444,11 +606,41 @@ async fn delete_session_router_close(
     close_session(state, path).await
 }
 
+/// 端口配置（唯一默认值来源）：默认端口见 [`crate::SERVER_PORT`]，
+/// 可用环境变量 `SANGUAI_PORT` 覆盖（纯数字才认）。所有「默认地址」都从这里算，
+/// 不在界面 / 文档里再写死一份。
+pub fn resolve_port() -> u16 {
+    std::env::var("SANGUAI_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(crate::SERVER_PORT)
+}
+
+/// 监听地址：`0.0.0.0:<resolve_port()>`。
+pub fn resolve_addr() -> String {
+    format!("0.0.0.0:{}", resolve_port())
+}
+
 pub async fn serve(
     services: Arc<SanGuaiServices>,
     addr: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     serve_with_shutdown_hook(services, addr, Arc::new(NoopShutdown)).await
+}
+
+/// 端口被占用等绑定失败时，返回一句人能看懂的中文错误（而不是 panic / 裸 io 错误）。
+pub fn bind_error_text(addr: &str, err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::AddrInUse => format!(
+            "端口已被占用：{addr} 已经有程序在监听。请关掉占用者，或设环境变量 SANGUAI_PORT 换一个端口。"
+        ),
+        ErrorKind::PermissionDenied => format!(
+            "没有权限绑定 {addr}（1024 以下端口通常需要管理员权限）。请改用 SANGUAI_PORT 指定高端口。"
+        ),
+        _ => format!("无法在 {addr} 上启动服务：{err}"),
+    }
 }
 
 /// 带停机收尾钩子的 HTTP 服务：收到 SIGTERM / SIGINT 后先停止接受新连接
@@ -459,8 +651,10 @@ pub async fn serve_with_shutdown_hook(
     addr: &str,
     hook: Arc<dyn ShutdownHook>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("sanguai-server 监听 {addr}");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { bind_error_text(addr, &e).into() })?;
+    println!("sanguai-server 监听 {addr}（健康检查 http://{addr}/healthz）");
     axum::serve(listener, router(services))
         .with_graceful_shutdown(shutdown_signal())
         .await?;

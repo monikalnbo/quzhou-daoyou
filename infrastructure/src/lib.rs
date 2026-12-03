@@ -4,6 +4,7 @@
 //! sled 仓储、内嵌知识仓储、OpenAI 协议网关、HTTP 客户端 / 服务端传输。
 //! 接口层（三个 app）只通过本层与应用层工作，不直接碰 sled / HTTP 细节。
 
+pub mod api_contract;
 pub mod applog;
 pub mod data_keys;
 pub mod embedded;
@@ -13,6 +14,7 @@ pub mod http_server;
 pub mod openai;
 pub mod prefs;
 pub mod sled_store;
+pub mod telemetry;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -33,6 +35,11 @@ pub fn load_seed() -> KbSeed {
 
 // ---------------- 常量 ----------------
 pub const DEFAULT_TOKEN: &str = "sanguai-demo";
+/// 后台默认端口（**唯一默认值来源**）。
+/// 运行时用 `SANGUAI_PORT` 覆盖；监听地址由
+/// `http_server::resolve_addr()` 统一算出，界面 / 文档不得再各自写死。
+pub const SERVER_PORT: u16 = 8642;
+/// 默认监听地址（仅做「默认值」用途，实际监听请用 `http_server::resolve_addr()`）。
 pub const SERVER_ADDR: &str = "0.0.0.0:8642";
 
 /// 客户端连接配置（值对象）：后台地址 + 应用 token。

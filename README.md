@@ -33,9 +33,14 @@
 
 ### API 清单（后台，全部校验请求头 `X-App-Token`，不对返回 401）
 
+> **统一契约文档：[docs/api-contract.md](docs/api-contract.md)**（唯一真源）。
+> 业务接口统一 `/v1/...` 前缀，`/api/...` 作为旧版兼容别名同时保留；
+> 所有响应都是 `{code,message,data,request_id}` 外壳，错误码集中定义。
+> 端口默认 `8642`，可用 `SANGUAI_PORT` 覆盖；`GET /healthz` 免鉴权探活。
+
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/ping` | 连通性检查 |
+| `GET /v1/ping`（旧 `/api/ping`） | 连通性检查 |
 | `POST /api/chat` | `{context: visitor\|shop, shop_id?, monster, message}` → `{answer, source: local\|ai, suggestions}`。逻辑与单机版一致：本地匹配 → 有 AI 配置则 OpenAI 协议增强 → 失败回退本地；回复简短约束保留在人设里 |
 | `GET /api/shops` | 店铺公开列表（只给摘要） |
 | `GET /api/shops/{id}` | 一家店的完整数据（商家端维护本店问答用） |
@@ -44,6 +49,24 @@
 | `GET /api/report/weekly` | 周报十件事 |
 | `GET /api/stats/today?shop_id=` | 今日统计（带 shop_id 返回该店口径） |
 | `GET /api/logs/today` | 今日咨询记录 |
+
+### 隐私与埋点（采集什么 / 存哪里 / 怎么关）
+
+详细说明见 **[docs/telemetry.md](docs/telemetry.md)**，这里只说结论：
+
+- **采集**：启动 / 退出、选小妖、发消息条数与字数、AI 或本地来源、回复耗时、
+  转人工、商家回复、会话结束、接口与程序错误。**不采集**聊天原文、手机号、
+  身份证、姓名、精确位置、IP、token、密钥。
+- **匿名身份**：本机生成的随机 UUID（`%APPDATA%\SanXiaoYao\pseudo_id.txt`），
+  和账号 / 手机号无关，删掉即重新匿名。
+- **存哪里**：`%APPDATA%\SanXiaoYao\logs\events-YYYYMMDD.jsonl`，按天滚动、
+  单文件 5 MB 切片、最多留 30 个文件。
+- **怎么关**：**默认就是关的**。设置抽屉 →「隐私与日志」→ 取消勾选「允许上报匿名事件」。
+  关闭时只写本地文件，**不发任何网络请求**；设置文件损坏或无权限时自动回退为「关」。
+- **怎么导出**：设置抽屉 →「隐私与日志」→「导出」，复制到桌面
+  `三小妖事件日志-<时间戳>\`。
+- 埋点在后台线程 + 有界队列里跑，队列满丢弃并计数、写失败静默降级，
+  **绝不影响聊天主流程**。
 
 ## DDD 分层说明
 

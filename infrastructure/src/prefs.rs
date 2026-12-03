@@ -36,6 +36,10 @@ pub struct Prefs {
     pub anim: bool,
     /// 首次启动引导是否已经走完（只引导一次）。
     pub guide_done: bool,
+    /// 埋点事件是否允许**上报**到后台。默认 `false`（只落本地）。
+    /// 关闭时事件只写本机 JSONL，不发任何网络请求。
+    #[serde(default)]
+    pub telemetry_enabled: bool,
 }
 
 pub const DEFAULT_MONSTER: &str = "dujiao";
@@ -48,6 +52,7 @@ impl Default for Prefs {
             volume: 0.8,
             anim: true,
             guide_done: false,
+            telemetry_enabled: false,
         }
     }
 }
@@ -168,6 +173,13 @@ pub fn parse_str(text: &str) -> (Prefs, Vec<String>) {
         }
         None => {}
     }
+    match read_field::<bool>(&root, "telemetry_enabled") {
+        Some(v) => out.telemetry_enabled = v,
+        None if root.get("telemetry_enabled").is_some() => {
+            notes.push("telemetry_enabled 字段类型不对，用默认值（关闭）".to_string())
+        }
+        None => {}
+    }
 
     // 值域收敛（妖精 id 不认识 / 音量越界）：不算错误，但要记一笔。
     let before = out.clone();
@@ -269,13 +281,15 @@ mod tests {
         // volume 是字符串（类型不对），monster/anim/guide_done 都是好的：
         // 只有 volume 回退，其余字段照常保留——这就是「字段级回退」。
         let (p, notes) = parse_str(
-            r#"{"version":1,"monster":"baibu","volume":"loud","anim":false,"guide_done":true}"#,
+            r#"{"version":1,"monster":"baibu","volume":"loud","anim":false,"guide_done":true,"telemetry_enabled":"yes"}"#,
         );
         assert_eq!(p.monster, "baibu", "好字段不能被坏字段连累");
         assert_eq!(p.volume, 0.8, "坏掉的 volume 用默认值");
         assert!(!p.anim);
         assert!(p.guide_done);
+        assert!(!p.telemetry_enabled, "坏掉的开关必须回退为关闭");
         assert!(notes.iter().any(|n| n.contains("volume")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("telemetry_enabled")), "{notes:?}");
     }
 
     #[test]
@@ -283,6 +297,17 @@ mod tests {
         let (p, _) = parse_str(r#"{"monster":"yaguai","volume":0.25,"future":123}"#);
         assert_eq!(p.monster, "yaguai");
         assert!((p.volume - 0.25).abs() < 1e-6);
+    }
+
+    /// 老版本设置文件里没有这个字段：必须按「关闭」处理，不能因为缺字段就不写或报错。
+    #[test]
+    fn telemetry_switch_defaults_to_off_for_old_files() {
+        let (p, notes) = parse_str(r#"{"version":1,"monster":"dujiao","volume":0.5}"#);
+        assert!(!p.telemetry_enabled, "缺字段必须默认关闭上报");
+        assert!(notes.is_empty(), "缺字段不算错误：{notes:?}");
+
+        let (on, _) = parse_str(r#"{"telemetry_enabled":true}"#);
+        assert!(on.telemetry_enabled, "显式打开要生效");
     }
 
     #[test]
@@ -306,6 +331,7 @@ mod tests {
         want.volume = 0.42;
         want.anim = false;
         want.guide_done = true;
+        want.telemetry_enabled = true;
         save_to(&path, &want).unwrap();
 
         // 目录里只应剩下正式文件：临时文件必须已经被 rename 走了。

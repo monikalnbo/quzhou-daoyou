@@ -89,6 +89,38 @@ jobs:
       - name: Unit tests (drawer tab focus ring)
         run: cargo test -p sanguai-ui --lib tab_tests
 
+      # 埋点：事件字典（11 个事件名齐全 / snake_case / 字段完整 / 匿名 id 形状）、
+      # 有界队列满丢弃计数、写盘失败静默降级、默认关闭只落本地、上传前脱敏规则。
+      # 用 pwsh 额外断言「真的跑了且数量够」，防止过滤器写错时 0 个测试也算绿。
+      - name: "Unit tests (telemetry - event dict / drop / degrade / redact)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --lib telemetry 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "telemetry 单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 8) { throw "telemetry 测试只跑了 $n 个，少于预期的 8 个" }
+          Write-Host "telemetry 单测通过：$n 个"
+
+      # API 契约集成测试：真起 axum 服务、绑真实本地端口、发真 HTTP 请求，
+      # 验证统一外壳 / 集中错误码 / v1 与 api 双前缀 / healthz / 转人工 / 事件上报 /
+      # 端口占用不 panic。feature = http-server。
+      - name: Integration tests (API contract, real HTTP server)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test api_contract --features http-server 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "API 契约集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 6) { throw "契约测试只跑了 $n 个，少于预期的 6 个" }
+          Write-Host "API 契约集成测试通过：$n 个"
+
       # 真实运行自检：从分发包里各启动一次三个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。
       # SANXIAOYAO_NO_DIALOG=1：panic 自检不要弹系统框。
@@ -146,6 +178,87 @@ jobs:
             Remove-Item -Recurse -Force (Join-Path $_.FullName "logs") -ErrorAction SilentlyContinue
           }
           Write-Host "==== 日志自检通过，dist 下的 logs 已清理 ===="
+
+      # 埋点真跑一遍：用分发包里的游客端真实启动（SANXIAOYAO_EVENT_SELFTEST=1），
+      # 走「有界队列 → 后台线程 → JSONL 落盘」，然后逐行解析落盘文件做硬断言。
+      # 事件目录指到 RUNNER_TEMP，不碰真实 APPDATA，也不会污染 dist。
+      - name: Runtime telemetry check (real process, events-*.jsonl)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $evt = Join-Path $env:RUNNER_TEMP "events-ci"
+          New-Item -ItemType Directory -Force $evt | Out-Null
+          $env:SANXIAOYAO_EVENT_DIR = $evt
+          $env:SANXIAOYAO_EVENT_SELFTEST = "1"
+          $env:SANXIAOYAO_NO_DIALOG = "1"
+          Write-Host "==== 真实启动 sanguai-visitor.exe（埋点自检） ===="
+          Push-Location dist/visitor
+          $p = Start-Process -FilePath ".\sanguai-visitor.exe" -PassThru -NoNewWindow
+          $ok = $p.WaitForExit(20000)
+          $code = $p.ExitCode
+          if (-not $ok) { $p.Kill() }
+          Pop-Location
+          Remove-Item Env:SANXIAOYAO_EVENT_SELFTEST
+          Write-Host "退出码：$code"
+          if (-not $ok) { throw "埋点自检超时" }
+          if ($code -ne 0) { throw "埋点自检退出码非 0" }
+
+          $files = Get-ChildItem $evt -Filter "events-*.jsonl" -ErrorAction SilentlyContinue
+          if (-not $files) { throw "没有写出 events-*.jsonl（目录：$evt）" }
+          $files | ForEach-Object { Write-Host ("  事件文件 {0}  {1} 字节" -f $_.Name, $_.Length) }
+
+          Write-Host "==== 事件文件真实内容 ===="
+          $files | ForEach-Object { Get-Content $_.FullName | Write-Host }
+
+          $lines = @()
+          $files | ForEach-Object { $lines += Get-Content $_.FullName | Where-Object { $_.Trim() } }
+          $events = @()
+          foreach ($ln in $lines) {
+            try { $events += ($ln | ConvertFrom-Json) } catch { throw "某行不是合法 JSON：$ln" }
+          }
+          if ($events.Count -lt 5) { throw "事件行数太少：$($events.Count)" }
+
+          # 统一字段每行都要有，且类型/形状正确。
+          foreach ($e in $events) {
+            foreach ($k in @("event", "ts", "session_id", "user_pseudo_id", "app_version", "platform", "props")) {
+              if ($null -eq $e.$k) { throw "事件缺统一字段 $k：$($e.event)" }
+            }
+            if ($e.user_pseudo_id.Length -ne 36) { throw "user_pseudo_id 不是 36 字符：$($e.user_pseudo_id)" }
+            if ($e.platform -ne "windows") { throw "platform 应为 windows，实际 $($e.platform)" }
+            if ($e.ts -lt 1600000000000) { throw "ts 不像 UTC 毫秒：$($e.ts)" }
+          }
+
+          # 这次自检固定发这 5 个事件，一个都不能少。
+          $got = $events | ForEach-Object { $_.event }
+          foreach ($need in @("app_start", "role_select", "chat_send", "chat_reply_received", "app_exit")) {
+            if ($got -notcontains $need) { throw "事件字典里的 $need 没有真的落盘" }
+          }
+          $start = $events | Where-Object { $_.event -eq "app_start" } | Select-Object -First 1
+          if ($start.props.site -ne "visitor") { throw "app_start.props.site 不对" }
+          $send = $events | Where-Object { $_.event -eq "chat_send" } | Select-Object -First 1
+          foreach ($k in @("role", "channel", "length", "offline")) {
+            if ($null -eq $send.props.$k) { throw "chat_send.props 缺 $k" }
+          }
+
+          # 隐私硬断言：事件里不得出现明文密钥 / 手机号 / 聊天原文。
+          $all = $lines -join "`n"
+          if ($all -match "sk-[A-Za-z0-9]") { throw "事件日志里出现明文 sk- 密钥" }
+          if ($all -match "1[3-9]\d{9}") { throw "事件日志里出现手机号" }
+          foreach ($bad in @('"message"', '"content"')) {
+            if ($all -match [regex]::Escape($bad)) { throw "事件日志里出现聊天原文类字段 $bad" }
+          }
+
+          # 匿名标识单独落盘，重开要复用（同目录再读一次，形状与文件内容一致）。
+          $pid1 = Join-Path $evt "pseudo_id.txt"
+          if (-not (Test-Path $pid1)) { throw "没有生成 pseudo_id.txt" }
+          $id = (Get-Content $pid1 -Raw).Trim()
+          if ($id.Length -ne 36) { throw "pseudo_id.txt 内容不是 36 字符：$id" }
+          if ($events[0].user_pseudo_id -ne $id) { throw "事件里的匿名标识和 pseudo_id.txt 不一致" }
+
+          # 默认上报关闭：自检不该产生待补发文件（没有任何网络请求）。
+          if (Test-Path (Join-Path $evt "pending-events.jsonl")) { throw "默认关闭却产生了待上报队列" }
+
+          Write-Host "==== 埋点真跑通过：$($events.Count) 条事件，匿名标识 $id ===="
 
       # Windows 上真实走一遍「改值 → 关闭 → 重开仍是新值」：用产品同一套 prefs::load / save_to。
       # 断言文件落在用户配置目录（%APPDATA%\SanXiaoYao），而不是 exe 同目录。
@@ -221,6 +334,9 @@ jobs:
           done
           mkdir -p dist/scripts
           cp scripts/extract_frames.sh scripts/gen_resource_manifest.sh dist/scripts/
+          # 契约与隐私说明随包（README 里指向这两个文件）
+          mkdir -p dist/docs
+          cp docs/api-contract.md docs/telemetry.md dist/docs/
           cp README.md dist/
           # 小白安装说明随包（阶段 3 验收要求：Windows 包里必须带这份文件）
           cp "README-WINDOWS-快速开始.md" dist/
@@ -247,6 +363,9 @@ jobs:
               printf '     %%LOCALAPPDATA%%\\SanXiaoYao\\logs\\\n'
               printf '   出问题时，把 logs 文件夹里「最新那个 .log」原样发出来就行，纯文本，记事本能直接打开。\n'
               printf '   双击启动不会弹黑色命令行窗口，这是正常的；日志就在上面那个文件里。\n\n'
+              printf '6. 隐私：程序会在 %%APPDATA%%\\SanXiaoYao\\logs\\events-YYYYMMDD.jsonl 记匿名事件日志\n'
+              printf '   （不含聊天原文 / 手机号 / 身份证 / 位置）。默认只存本地、不上报；\n'
+              printf '   设置页「隐私与日志」可关上报、可导出日志。详见 docs/telemetry.md。\n\n'
               printf '%s\n\n' "$body"
               printf '全部三个端：visitor（游客端）、merchant（商家端）、server（后台）。\n'
             } > "dist/$dir/怎么运行.txt"
@@ -269,6 +388,8 @@ jobs:
             ls "dist/$d"/std-*.dll >/dev/null 2>&1 || { echo "MISSING dist/$d/std-*.dll"; fail=1; }
           done
           [ -s dist/resource-manifest.txt ] || { echo "MISSING dist/resource-manifest.txt"; fail=1; }
+          [ -s dist/docs/api-contract.md ] || { echo "MISSING dist/docs/api-contract.md"; fail=1; }
+          [ -s dist/docs/telemetry.md ] || { echo "MISSING dist/docs/telemetry.md"; fail=1; }
           [ -s "dist/README-WINDOWS-快速开始.md" ] || { echo "MISSING dist/README-WINDOWS-快速开始.md"; fail=1; }
           [ "$fail" = "0" ] || { echo "分发自检失败"; exit 1; }
           # 日志目录绝对不能进包：运行日志是用户机器上的东西，不该跟着分发。

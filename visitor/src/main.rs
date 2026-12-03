@@ -21,6 +21,8 @@ use sanguai_domain::*;
 use sanguai_infrastructure::embedded::OfflineStore;
 use sanguai_infrastructure::http_client::HttpBackendClient;
 use sanguai_infrastructure::prefs::{self, Prefs};
+use sanguai_infrastructure::telemetry::event::*;
+use sanguai_infrastructure::telemetry;
 use sanguai_infrastructure::{applog, load_seed, ConnConfig, LocalStore};
 use sanguai_ui as kit;
 use std::collections::HashMap;
@@ -87,6 +89,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     applog::init("visitor", env!("CARGO_PKG_VERSION"));
     applog::install_panic_hook("游客端");
     applog::log_startup("visitor", env!("CARGO_PKG_VERSION"));
+    // 埋点（旁路）：本地事件日志永远可用；是否上报由设置文件决定（默认关）。
+    let tel = telemetry::init("visitor", env!("CARGO_PKG_VERSION"));
+    let (tel_prefs, tel_path) = prefs::load("visitor");
+    let tel_conn: ConnConfig = LocalStore::open("sanguai_visitor_db")
+        .get("conn")
+        .unwrap_or_default();
+    tel.set_upload(tel_prefs.telemetry_enabled, &tel_conn.base_url, &tel_conn.token);
+    applog::info(
+        "埋点",
+        format!(
+            "事件日志目录={} 上报={} 匿名标识={}",
+            telemetry::sink::default_dir().display(),
+            if tel_prefs.telemetry_enabled { "开" } else { "关（只落本地）" },
+            tel.pseudo_id()
+        ),
+    );
+    telemetry::track(EventProps::AppStart(AppStartProps {
+        site: "visitor".to_string(),
+    }));
+    // 埋点自检（CI 用）：真走一遍有界队列 + 后台写盘，再落 a_exit 后退出。
+    // 用 SANXIAOYAO_EVENT_DIR 指到临时目录，不碰真实用户 APPDATA。
+    if std::env::var("SANXIAOYAO_EVENT_SELFTEST").as_deref() == Ok("1") {
+        telemetry::track(EventProps::RoleSelect(RoleSelectProps {
+            role: "baibu".to_string(),
+            previous: "dujiao".to_string(),
+        }));
+        telemetry::track(EventProps::ChatSend(ChatSendProps {
+            role: "visitor".to_string(),
+            channel: "visitor".to_string(),
+            length: 12,
+            offline: false,
+        }));
+        telemetry::track(EventProps::ChatReplyReceived(ChatReplyReceivedProps {
+            role: "visitor".to_string(),
+            source: "ai".to_string(),
+            length: 64,
+            latency_ms: 120,
+            offline: false,
+        }));
+        if let Some(t) = telemetry::global() {
+            let c = t.counters();
+            telemetry::track(EventProps::AppExit(AppExitProps {
+                site: "visitor".to_string(),
+                uptime_ms: t.uptime_ms(),
+            }));
+            telemetry::shutdown();
+            // GUI 子系统进程可能没有控制台，写 stdout 失败也不能 panic。
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stdout(),
+                "埋点自检 目录={} 写入={} 丢弃={} 写失败={} 匿名标识={}",
+                telemetry::sink::default_dir().display(),
+                c.written,
+                c.dropped,
+                c.write_fails,
+                t.pseudo_id()
+            );
+        }
+        std::process::exit(0);
+    }
     if std::env::var("SANXIAOYAO_SELFTEST").map(|v| v == "1").unwrap_or(false) {
         selftest(false);
     }
@@ -111,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_title("三小妖上岗 · 游客端"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "三小妖上岗 · 游客端",
         options,
         Box::new(move |cc| {
@@ -130,14 +192,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(Box::new(app))
         }),
-    )
-    .map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
+    );
+    // 窗口正常关闭（含 run_demo 的 process::exit 之外的路径）：记 app_exit 并刷盘。
+    let tel = telemetry::global();
+    if let Some(t) = tel {
+        telemetry::track(EventProps::AppExit(AppExitProps {
+            site: "visitor".to_string(),
+            uptime_ms: t.uptime_ms(),
+        }));
+    }
+    telemetry::shutdown();
+    result.map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
 }
 
 struct Pending {
     resp: ChatResponse,
     offline: bool,
     sess: String,
+    /// 从发出到收到答案的耗时（毫秒），只用于埋点。
+    latency_ms: u64,
+    /// 后台请求失败的原因；有值说明这一轮是离线兜底。
+    err: Option<String>,
 }
 
 /// 会话元信息：id（`sess-<秒>`）决定排序与「新对话在上」，monster 决定头像。
@@ -198,9 +273,12 @@ struct VisitorApp {
     base_url: String,
     token: String,
     conn_status: String,
+    /// 「隐私与日志」里导出结果的一行提示。
+    log_status: String,
     /// 上次落盘的偏好值，避免每帧写文件。
     last_anim_on: bool,
     last_volume: f32,
+    last_telemetry: bool,
 
     // ── 本轮新增：文件配置 / 历史列表交互 / 键盘 / 离线 / 首次引导 ──────────
     /// 设置项（小妖 / 音量 / 动画 / 是否已完成首次引导），落本地配置文件。
@@ -377,8 +455,10 @@ impl VisitorApp {
             base_url: conn.base_url,
             token: conn.token,
             conn_status: String::new(),
+            log_status: String::new(),
             last_anim_on: pf.anim,
             last_volume: pf.volume,
+            last_telemetry: pf.telemetry_enabled,
             prefs: pf,
             prefs_path: pf_path,
             hist_ui: kit::HistoryUi::default(),
@@ -405,18 +485,25 @@ impl VisitorApp {
             Ok(path) => applog::info(
                 "配置",
                 format!(
-                    "设置已保存 {}：小妖={} 音量={:.2} 动画={} 引导完成={}",
+                    "设置已保存 {}：小妖={} 音量={:.2} 动画={} 引导完成={} 埋点上报={}",
                     path.display(),
                     p.monster,
                     p.volume,
                     p.anim,
-                    p.guide_done
+                    p.guide_done,
+                    p.telemetry_enabled
                 ),
             ),
             Err(e) => applog::warn("配置", format!("设置保存失败：{e}")),
         }
+        // 开关一变就同步到埋点门面（关闭时立即不再发网络请求）。
+        let conn = self.conn();
+        if let Some(t) = telemetry::global() {
+            t.set_upload(self.prefs.telemetry_enabled, &conn.base_url, &conn.token);
+        }
         self.last_anim_on = self.anim_on;
         self.last_volume = self.volume;
+        self.last_telemetry = self.prefs.telemetry_enabled;
     }
 
     fn conn(&self) -> ConnConfig {
@@ -471,11 +558,12 @@ impl VisitorApp {
             },
         );
         self.cur_sess = id.clone();
-        self.cur = monster;
+        let previous = std::mem::replace(&mut self.cur, monster.clone());
         self.switch_t = now_secs();
         self.thinking = false;
         self.save_chat(&id);
         self.persist_history();
+        self.track_role(&monster, &previous);
     }
 
     /// 演示 / 截图用：造 4 条历史会话。标题刻意长短不一，用来核对列表行只占
@@ -519,11 +607,13 @@ impl VisitorApp {
         if monster == self.cur {
             return;
         }
+        self.track_session_end("role_switch");
         if let Some(meta) = self.history.iter().find(|m| m.monster == monster).cloned() {
             self.cur_sess = meta.id;
-            self.cur = monster;
+            let previous = std::mem::replace(&mut self.cur, monster.clone());
             self.switch_t = now_secs();
             self.thinking = false;
+            self.track_role(&monster, &previous);
         } else {
             self.new_session(monster);
         }
@@ -531,9 +621,33 @@ impl VisitorApp {
         self.save_prefs();
     }
 
+    /// 埋点：换小妖时记一条 role_select（同一只不重复记）。
+    fn track_role(&self, role: &str, previous: &str) {
+        if role == previous {
+            return;
+        }
+        telemetry::track(EventProps::RoleSelect(RoleSelectProps {
+            role: role.to_string(),
+            previous: previous.to_string(),
+        }));
+    }
+
+    /// 埋点：一段对话结束（清空 / 换小妖 / 删会话 / 退出窗口）。
+    fn track_session_end(&self, reason: &str) {
+        let (rounds, duration_ms) = telemetry::global()
+            .map(|t| (t.rounds(), t.uptime_ms()))
+            .unwrap_or((0, 0));
+        telemetry::track(EventProps::SessionEnd(SessionEndProps {
+            reason: reason.to_string(),
+            rounds,
+            duration_ms,
+        }));
+    }
+
     fn clear_current(&mut self) {
         let sess = self.cur_sess.clone();
         let monster = self.cur.clone();
+        self.track_session_end("user_clear");
         if let Some(st) = self.chats.get_mut(&sess) {
             st.msgs = vec![ChatMessage {
                 role: Role::Bot,
@@ -549,6 +663,11 @@ impl VisitorApp {
     }
 
     fn clear_all(&mut self) {
+        telemetry::track(EventProps::SessionEnd(SessionEndProps {
+            reason: "user_clear".to_string(),
+            rounds: telemetry::global().map(|t| t.rounds()).unwrap_or(0),
+            duration_ms: telemetry::global().map(|t| t.uptime_ms()).unwrap_or(0),
+        }));
         for meta in &self.history {
             self.store.put(&format!("chat:visitor:{}", meta.id), &Vec::<ChatMessage>::new());
         }
@@ -577,6 +696,12 @@ impl VisitorApp {
             st.suggestions.clear();
         }
         self.save_chat(&sess);
+        telemetry::track(EventProps::ChatSend(ChatSendProps {
+            role: "visitor".to_string(),
+            channel: "visitor".to_string(),
+            length: text.chars().count() as u64,
+            offline: false,
+        }));
         self.thinking = true;
         let conn = self.conn();
         let services = self.services.clone();
@@ -621,7 +746,13 @@ impl VisitorApp {
                             t0.elapsed().as_millis()
                         ),
                     );
-                    Pending { resp, offline: false, sess }
+                    Pending {
+                        resp,
+                        offline: false,
+                        sess,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        err: None,
+                    }
                 }
                 Err(e) => {
                     applog::warn(
@@ -632,6 +763,8 @@ impl VisitorApp {
                         resp: services.ask_visitor(&mid, &text),
                         offline: true,
                         sess,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        err: Some(e),
                     }
                 }
             };
@@ -644,6 +777,29 @@ impl VisitorApp {
             self.thinking = false;
             self.offline_now = p.offline;
             let sess = p.sess;
+            let source = if p.offline {
+                "local"
+            } else if p.resp.source == "ai" {
+                "ai"
+            } else {
+                "local"
+            };
+            telemetry::track(EventProps::ChatReplyReceived(ChatReplyReceivedProps {
+                role: "visitor".to_string(),
+                source: source.to_string(),
+                length: p.resp.answer.chars().count() as u64,
+                latency_ms: p.latency_ms,
+                offline: p.offline,
+            }));
+            // 后台请求失败：记 api_error（不含任何提问 / 回答原文）。
+            if p.err.is_some() {
+                telemetry::track(EventProps::ApiError(ApiErrorProps {
+                    endpoint: "chat".to_string(),
+                    method: "POST".to_string(),
+                    status: 0,
+                    code: 0,
+                }));
+            }
             // 记住服务端分配的会话 id，下一轮提问带上它延续同一段会话。
             if let Some(sid) = p.resp.session_id.as_deref().filter(|s| !s.is_empty()) {
                 self.store
@@ -904,6 +1060,9 @@ impl VisitorApp {
     /// 删除一条历史：盘上消息、内存会话、元信息三处一起清。
     /// 删的是当前会话时，自动落到剩余最新的一条（没有就新建一个）。
     fn delete_session(&mut self, id: &str) {
+        if self.cur_sess == id {
+            self.track_session_end("user_clear");
+        }
         self.store.put(&format!("chat:visitor:{id}"), &Vec::<ChatMessage>::new());
         self.store.put(&format!("session:visitor:{id}"), &String::new());
         self.chats.remove(id);
@@ -1260,6 +1419,59 @@ impl VisitorApp {
                         }
                     };
                 }
+                // ── ④ 隐私与日志：埋点上报开关（默认关） + 导出事件日志 ─────
+                ui.add_space(kit::SP5);
+                kit::hline(ui);
+                ui.add_space(kit::SP1);
+                kit::setting_group(ui, "隐私与日志", true);
+                let mut tel_id = None;
+                kit::setting_row(ui, "上传使用数据", |ui| {
+                    tel_id = Some(
+                        ui.checkbox(&mut self.prefs.telemetry_enabled, "")
+                            .on_hover_text("匿名使用数据，留言内容不会上传")
+                            .id,
+                    );
+                });
+                if let Some(id) = tel_id {
+                    self.tab_stop(id);
+                }
+                ui.label(
+                    RichText::new(
+                        "默认关闭。开启后只上传匿名计数（使用次数、耗时、报错类别），\
+                         不含聊天原文、手机号、身份证和精确位置。",
+                    )
+                    .size(kit::T_AUX)
+                    .color(kit::C_GREY),
+                );
+                ui.add_space(kit::SP3);
+                let mut exp_id = None;
+                kit::setting_row(ui, "事件日志", |ui| {
+                    let r = kit::mini_button(ui, "导出");
+                    exp_id = Some(r.id);
+                    if r.clicked() {
+                        self.log_status = match telemetry::export_copy() {
+                            Ok(p) => format!("已导出到 {}", p.display()),
+                            Err(e) => format!("导出失败：{e}"),
+                        };
+                        applog::info("埋点", &self.log_status);
+                    }
+                });
+                if let Some(id) = exp_id {
+                    self.tab_stop(id);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "事件日志目录：{}",
+                        telemetry::sink::default_dir().display()
+                    ))
+                    .size(kit::T_AUX)
+                    .color(kit::C_GREY),
+                );
+                if !self.log_status.is_empty() {
+                    ui.label(
+                        RichText::new(&self.log_status).size(kit::T_AUX).color(kit::C_GREY),
+                    );
+                }
                 ui.add_space(kit::SP5);
                 kit::hline(ui);
                 ui.add_space(kit::SP3);
@@ -1308,7 +1520,10 @@ impl eframe::App for VisitorApp {
             if self.drawer_open { 0.18 } else { 0.14 },
         );
         // 通用设置改动 → 当场写配置文件（同值不重复写）。
-        if self.anim_on != self.last_anim_on || (self.volume - self.last_volume).abs() > f32::EPSILON {
+        if self.anim_on != self.last_anim_on
+            || (self.volume - self.last_volume).abs() > f32::EPSILON
+            || self.prefs.telemetry_enabled != self.last_telemetry
+        {
             self.save_prefs();
         }
 

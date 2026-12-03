@@ -12,6 +12,9 @@ use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
 use sanguai_domain::*;
 use sanguai_infrastructure::http_client::HttpBackendClient;
+use sanguai_infrastructure::prefs::{self, Prefs};
+use sanguai_infrastructure::telemetry;
+use sanguai_infrastructure::telemetry::event::*;
 use sanguai_infrastructure::{applog, ConnConfig, LocalStore};
 use sanguai_ui as kit;
 use std::sync::mpsc::{Receiver, Sender};
@@ -26,6 +29,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     applog::init("merchant", env!("CARGO_PKG_VERSION"));
     applog::install_panic_hook("商家端");
     applog::log_startup("merchant", env!("CARGO_PKG_VERSION"));
+    // 埋点（旁路）：本地事件日志永远可用；是否上报由设置文件决定（默认关）。
+    let tel = telemetry::init("merchant", env!("CARGO_PKG_VERSION"));
+    let (tel_prefs, _) = prefs::load("merchant");
+    let tel_conn: ConnConfig = LocalStore::open("sanguai_merchant_db")
+        .get("conn")
+        .unwrap_or_default();
+    tel.set_upload(tel_prefs.telemetry_enabled, &tel_conn.base_url, &tel_conn.token);
+    applog::info(
+        "埋点",
+        format!(
+            "事件日志目录={} 上报={} 匿名标识={}",
+            telemetry::sink::default_dir().display(),
+            if tel_prefs.telemetry_enabled { "开" } else { "关（只落本地）" },
+            tel.pseudo_id()
+        ),
+    );
+    telemetry::track(EventProps::AppStart(AppStartProps {
+        site: "merchant".to_string(),
+    }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 800.0])
@@ -33,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_title("三小妖上岗 · 商家端"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "三小妖上岗 · 商家端",
         options,
         Box::new(move |cc| {
@@ -41,8 +63,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kit::setup_style(&cc.egui_ctx);
             Ok(Box::new(MerchantApp::new(&cc.egui_ctx)))
         }),
-    )
-    .map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
+    );
+    if let Some(t) = telemetry::global() {
+        telemetry::track(EventProps::AppExit(AppExitProps {
+            site: "merchant".to_string(),
+            uptime_ms: t.uptime_ms(),
+        }));
+    }
+    telemetry::shutdown();
+    result.map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -95,6 +124,8 @@ struct MerchantApp {
     stats_status: String,
     /// 契约 §8：按店铺/时间窗/主题三合一聚合（GET /api/report/aggregate）
     weekly: Option<WeeklyAggregate>,
+    /// 埋点上报开关（默认关，落在用户配置目录）。
+    prefs: Prefs,
 }
 
 impl MerchantApp {
@@ -116,6 +147,7 @@ impl MerchantApp {
             chat.msgs = store.get(&format!("chat:shop:{id}")).unwrap_or_default();
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let (pf, _) = prefs::load("merchant");
         Self {
             assets: kit::Assets::load(ctx),
             store,
@@ -148,6 +180,7 @@ impl MerchantApp {
             stats: None,
             stats_status: String::new(),
             weekly: None,
+            prefs: pf,
         }
     }
 
@@ -242,6 +275,12 @@ impl MerchantApp {
         self.chat.input.clear();
         self.chat.suggestions.clear();
         self.save_chat();
+        telemetry::track(EventProps::ChatSend(ChatSendProps {
+            role: "shop".to_string(),
+            channel: "shop".to_string(),
+            length: text.chars().count() as u64,
+            offline: false,
+        }));
         self.thinking = true;
         let client = self.client();
         let monster = self
@@ -276,10 +315,23 @@ impl MerchantApp {
                             t0.elapsed().as_millis()
                         ),
                     );
+                    telemetry::track(EventProps::ChatReplyReceived(ChatReplyReceivedProps {
+                        role: "shop".to_string(),
+                        source: if r.source == "ai" { "ai".to_string() } else { "local".to_string() },
+                        length: r.answer.chars().count() as u64,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        offline: false,
+                    }));
                     r
                 })
                 .unwrap_or_else(|e| {
                     applog::warn("对话", format!("后台请求失败：{e}"));
+                    telemetry::track(EventProps::ApiError(ApiErrorProps {
+                        endpoint: "chat".to_string(),
+                        method: "POST".to_string(),
+                        status: 0,
+                        code: 0,
+                    }));
                     ChatResponse {
                         answer: format!("暂时答不了：{e}"),
                         source: "local".to_string(),
@@ -770,6 +822,43 @@ impl MerchantApp {
             // 连接变了，本店数据要重取
             self.shop_loaded_for = None;
             self.shop_full = None;
+        }
+        ui.add_space(16.0);
+        // 隐私与日志：埋点上报开关（默认关）。改了当场落设置文件并同步给埋点门面。
+        let mut tel = self.prefs.telemetry_enabled;
+        let mut changed = false;
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("隐私与日志").size(16.0).strong());
+            ui.add_space(8.0);
+            if ui
+                .checkbox(&mut tel, "上传匿名使用数据（默认关闭）")
+                .on_hover_text("只上传次数 / 耗时 / 报错类别，不含聊天原文和手机号")
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label(
+                RichText::new(format!(
+                    "事件日志目录：{}",
+                    telemetry::sink::default_dir().display()
+                ))
+                .size(12.0),
+            );
+        });
+        if changed {
+            self.prefs.telemetry_enabled = tel;
+            let conn = ConnConfig {
+                base_url: self.base_url.trim().to_string(),
+                token: self.token.trim().to_string(),
+            };
+            match prefs::save("merchant", &self.prefs) {
+                Ok(p) => applog::info("配置", format!("设置已保存 {}", p.display())),
+                Err(e) => applog::warn("配置", format!("设置保存失败：{e}")),
+            }
+            if let Some(t) = telemetry::global() {
+                t.set_upload(tel, &conn.base_url, &conn.token);
+            }
         }
         ui.add_space(16.0);
         if let Some(id) = self.bound.clone() {

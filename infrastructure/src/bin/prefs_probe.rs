@@ -2,7 +2,7 @@
 //!
 //! `prefs_probe show`        打印当前配置文件路径 + 读到的字段值
 //! `prefs_probe set <k> <v>` 用产品同一套 `prefs::save` 改一个字段（monster /
-//!                           volume / anim / guide_done），验证「改值 → 关闭 → 重开是
+//!                           volume / anim / guide_done / telemetry_enabled），验证「改值 → 关闭 → 重开是
 //!                           新值」。
 use sanguai_infrastructure::prefs;
 
@@ -18,6 +18,7 @@ fn main() {
             println!("volume={:.3}", p.volume);
             println!("anim={}", p.anim);
             println!("guide_done={}", p.guide_done);
+            println!("telemetry_enabled={}", p.telemetry_enabled);
         }
         Some("set") if args.len() >= 3 => {
             let (mut p, path) = prefs::load("visitor");
@@ -26,6 +27,7 @@ fn main() {
                 "volume" => p.volume = args[2].parse().expect("volume 要个数字"),
                 "anim" => p.anim = args[2] == "true",
                 "guide_done" => p.guide_done = args[2] == "true",
+                "telemetry_enabled" => p.telemetry_enabled = args[2] == "true",
                 other => {
                     eprintln!("未知字段 {other}");
                     std::process::exit(2);

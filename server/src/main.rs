@@ -16,7 +16,9 @@ use sanguai_application::SanGuaiServices;
 use sanguai_domain::*;
 use sanguai_infrastructure::openai::{call_chat_completion, OpenAiGateway};
 use sanguai_infrastructure::sled_store::SledPlatformStore;
-use sanguai_infrastructure::{applog, db_path, SERVER_ADDR};
+use sanguai_infrastructure::telemetry;
+use sanguai_infrastructure::telemetry::event::*;
+use sanguai_infrastructure::{applog, db_path};
 use sanguai_ui as kit;
 use std::sync::Arc;
 
@@ -48,7 +50,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     applog::init("server", env!("CARGO_PKG_VERSION"));
     applog::install_panic_hook("后台");
     applog::log_startup("server", env!("CARGO_PKG_VERSION"));
-    applog::info("启动", format!("监听地址：{SERVER_ADDR}"));
+    // 端口只在基础设施层解析（默认值唯一来源：SERVER_PORT / SANGUAI_PORT）。
+    let addr = sanguai_infrastructure::http_server::resolve_addr();
+    applog::info("启动", format!("监听地址：{addr}"));
+    // 埋点（旁路）：后台自己只落本地，不做上报（默认关，保持零外呼）。
+    telemetry::init("server", env!("CARGO_PKG_VERSION"));
+    telemetry::track(EventProps::AppStart(AppStartProps {
+        site: "server".to_string(),
+    }));
     let (services, store) = build_services();
 
     let headless = std::env::args().any(|a| a == "--headless")
@@ -60,9 +69,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook(
             services,
-            SERVER_ADDR,
+            &addr,
             shutdown_hook,
         ))?;
+        telemetry::shutdown();
         return Ok(());
     }
 
@@ -70,12 +80,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let services = services.clone();
         applog::info("启动", "API 服务在后台线程启动，管理窗口在主线程");
+        let api_addr = addr.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
             if let Err(e) = rt.block_on(
                 sanguai_infrastructure::http_server::serve_with_shutdown_hook(
                     services,
-                    SERVER_ADDR,
+                    &api_addr,
                     shutdown_hook,
                 ),
             ) {
@@ -92,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let app_services = services.clone();
-    eframe::run_native(
+    let result = eframe::run_native(
         "三小妖上岗 · 后台",
         options,
         Box::new(move |cc| {
@@ -100,8 +111,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kit::setup_style(&cc.egui_ctx);
             Ok(Box::new(AdminApp::new(&cc.egui_ctx, app_services, store)))
         }),
-    )
-    .map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
+    );
+    if let Some(t) = telemetry::global() {
+        telemetry::track(EventProps::AppExit(AppExitProps {
+            site: "server".to_string(),
+            uptime_ms: t.uptime_ms(),
+        }));
+    }
+    telemetry::shutdown();
+    result.map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -127,6 +145,8 @@ struct AdminApp {
     api_key: String,
     model: String,
     status: String,
+    /// 实际监听地址（由 `http_server::resolve_addr()` 算出，界面只显示不写死）。
+    api_addr: String,
 }
 
 impl AdminApp {
@@ -144,6 +164,7 @@ impl AdminApp {
             assets: kit::Assets::load(ctx),
             view: View::Overview,
             status: String::new(),
+            api_addr: sanguai_infrastructure::http_server::resolve_addr(),
         }
     }
 
@@ -231,9 +252,12 @@ impl eframe::App for AdminApp {
                 }
                 ui.add_space(16.0);
                 ui.label(
-                    RichText::new("API 已监听 0.0.0.0:8642\n游客端 / 商家端经\nTailscale 组网接入")
-                        .size(12.0)
-                        .color(kit::C_GREY),
+                    RichText::new(format!(
+                        "API 已监听 {}\n游客端 / 商家端经\nTailscale 组网接入",
+                        self.api_addr
+                    ))
+                    .size(12.0)
+                    .color(kit::C_GREY),
                 );
             });
 
@@ -260,7 +284,10 @@ impl AdminApp {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("服务状态").size(19.0).strong().color(kit::C_TEAL));
             ui.add_space(8.0);
-            ui.label("● API 服务运行中：监听 0.0.0.0:8642，所有 /api 请求校验 X-App-Token。");
+            ui.label(format!(
+                "● API 服务运行中：监听 {}，业务接口统一 /v1 前缀（旧 /api 兼容），校验 X-App-Token；/healthz 无需鉴权。",
+                self.api_addr
+            ));
             ui.label(format!("今日咨询总量：{} 次", stats.total));
             for mc in &stats.by_monster {
                 ui.label(format!("· {}：{} 次", monster_name(&mc.monster), mc.count));
