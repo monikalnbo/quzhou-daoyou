@@ -114,7 +114,7 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 8) { throw "telemetry 测试只跑了 $n 个，少于预期的 8 个" }
+          if ($n -lt 9) { throw "telemetry 测试只跑了 $n 个，少于预期的 9 个" }
           Write-Host "telemetry 单测通过：$n 个"
 
       # API 契约集成测试：真起 axum 服务、绑真实本地端口、发真 HTTP 请求，

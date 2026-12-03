@@ -103,16 +103,19 @@ pub fn send_batch(cfg: &UploadConfig, batch: &[TelemetryEvent]) -> Result<(), St
     }
 }
 
-/// 带指数退避的重试（`sleep` 可注入，测试里传空实现）。
-pub fn send_with_retry(
-    cfg: &UploadConfig,
-    batch: &[TelemetryEvent],
+/// 重试的实际流程：`send` 负责发一次、`sleep` 负责退避等待，
+/// 两者都可注入 —— 生产用 [`send_with_retry`]，测试可以换掉 `send`，
+/// 不依赖真实端口，避免 Windows 上 TCP backlog / 端口复用的时序抖动。
+fn retry_loop(
+    mut send: impl FnMut() -> Result<(), String>,
     mut sleep: impl FnMut(Duration),
-) -> Result<(), String> {
+) -> (Result<(), String>, usize) {
     let mut last = String::new();
+    let mut attempts = 0usize;
     for attempt in 0..MAX_ATTEMPTS {
-        match send_batch(cfg, batch) {
-            Ok(()) => return Ok(()),
+        attempts += 1;
+        match send() {
+            Ok(()) => return (Ok(()), attempts),
             Err(e) => {
                 last = e;
                 if attempt + 1 < MAX_ATTEMPTS {
@@ -121,7 +124,16 @@ pub fn send_with_retry(
             }
         }
     }
-    Err(last)
+    (Err(last), attempts)
+}
+
+/// 带指数退避的重试（`sleep` 可注入，测试里传空实现）。
+pub fn send_with_retry(
+    cfg: &UploadConfig,
+    batch: &[TelemetryEvent],
+    sleep: impl FnMut(Duration),
+) -> Result<(), String> {
+    retry_loop(|| send_batch(cfg, batch), sleep).0
 }
 
 /// 待补发队列（JSONL，一行一条；写失败只返回错误，不 panic）。
@@ -277,76 +289,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 真起一个本地 TCP 服务：第一次返回 500，第二次返回 200。
-    /// 验证「失败 → 退避 → 重试成功」，不依赖任何测试框架的 HTTP 工具。
+    /// 重试节奏：前两次失败、第三次成功。`retry_loop` 的 `send` / `sleep`
+    /// 都可注入，这里完全不碰网络 —— 上一版真起 TCP 服务，在 Windows 上
+    /// 偶发 `WSAECONNREFUSED`（run 47139589067），是测试写法问题，不是产品问题。
     #[test]
     fn retries_after_server_error_then_succeeds() {
-        use std::io::{Read, Write as IoWrite};
-        use std::net::TcpListener;
-
-        // 服务端**只监听一个端口**，用一个小状态机决定每次连接回什么：
-        // 第 1 次 500（模拟后台故障），之后都是 200（模拟恢复）。
-        //
-        // 踩过的坑（run 47136976406）：Windows 上连续两笔立刻重连时，偶尔会吃到
-        // `WSAECONNREFUSED`（目标机器主动拒绝）。那条是**产品代码里真实会遇到的**
-        // 传输层失败，`send_with_retry` 本来就会重试，所以这里让服务端多接几笔，
-        // 断言的是「重试之后最终成功」而不是「第二笔一定连得上」。
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut hits = 0;
-            // 上限比 MAX_ATTEMPTS 多 2，保证客户端重试用完了这边还在听。
-            while hits < 7 {
-                let Ok((mut s, _peer)) = listener.accept() else {
-                    break;
-                };
-                // 读到请求头结束即可（body 不重要）。
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                hits += 1;
-                let (status, body) = if hits == 1 {
-                    (
-                        "500 Internal Server Error",
-                        r#"{"code":50001,"message":"boom","data":null,"request_id":"r1"}"#,
-                    )
-                } else {
-                    (
-                        "200 OK",
-                        r#"{"code":0,"message":"ok","data":{"accepted":1},"request_id":"r2"}"#,
-                    )
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.flush();
-                // 回完 200 就收摊，否则 join 会一直等 accept。
-                if hits > 1 {
-                    break;
-                }
-            }
-            hits
-        });
-
-        let cfg = UploadConfig::from_parts(true, &format!("http://{addr}"), "tok");
+        let mut calls = 0;
         let mut slept = Vec::new();
-        let r = send_with_retry(&cfg, &[ev(1)], |d| slept.push(d));
-        assert!(r.is_ok(), "服务端恢复后应成功：{r:?}");
+        let (r, attempts) = retry_loop(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(format!("上报返回 HTTP 500（第 {} 次）", calls))
+                } else {
+                    Ok(())
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert!(r.is_ok(), "第三次应成功：{r:?}");
+        assert_eq!(attempts, 3, "应重试到第三次成功");
+        assert_eq!(calls, 3, "send 实际被调用 3 次，实际 {calls}");
         assert_eq!(
-            slept.first().copied(),
-            Some(Duration::from_secs(1)),
-            "第一次收到 500 后应按指数退避，首档 1 秒；实际 slept={slept:?}"
+            slept,
+            vec![Duration::from_secs(1), Duration::from_secs(2)],
+            "每次失败后按 1s、2s 退避；实际 slept={slept:?}"
         );
-        assert!(
-            slept.iter().all(|d| *d <= Duration::from_secs(8)),
-            "重试间隔不应超过 8 秒：{slept:?}"
+    }
+
+    /// 五次都失败：返回最后一次错误，且正好试满 `MAX_ATTEMPTS` 次。
+    #[test]
+    fn retries_give_up_after_max_attempts() {
+        let mut calls = 0;
+        let mut slept = Vec::new();
+        let (r, attempts) = retry_loop(
+            || {
+                calls += 1;
+                Err(format!("第 {} 次失败", calls))
+            },
+            |d| slept.push(d),
         );
-        assert!(slept.len() <= 3, "最多重试几次就够，实际 slept={slept:?}");
-        let hits = handle.join().unwrap();
+        assert!(r.is_err(), "全失败应返回错误");
+        assert_eq!(attempts as u32, MAX_ATTEMPTS);
+        assert_eq!(calls as u32, MAX_ATTEMPTS);
+        assert_eq!(slept.len() as u32, MAX_ATTEMPTS - 1, "最后一次失败后不再等待");
         assert!(
-            hits >= 2,
-            "服务端至少应收到 1 次失败请求 + 1 次成功请求，实际 {hits}"
+            r.unwrap_err().ends_with(&format!("第 {MAX_ATTEMPTS} 次失败")),
+            "应返回最后一次的错误"
         );
     }
 }
