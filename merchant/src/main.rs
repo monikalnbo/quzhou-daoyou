@@ -424,6 +424,7 @@ impl MerchantApp {
             &self.assets,
             &monster,
             self.thinking,
+            true,
             -1.0,
             Some(&format!("{} · 值班中", shop.name)),
         );

@@ -726,7 +726,7 @@ pub fn avatar_stage(
     busy: bool,
     extra_status: Option<&str>,
 ) {
-    avatar_stage2(ui, assets, monster, busy, -1.0, extra_status);
+    avatar_stage2(ui, assets, monster, busy, true, -1.0, extra_status);
 }
 
 /// 头像台：**只有一个圆框，角色在圆里**，挂在页面顶部。
@@ -744,12 +744,14 @@ pub fn avatar_stage2(
     assets: &Assets,
     monster: &Monster,
     busy: bool,
+    anim_on: bool,
     switch_t: f64,
     extra_status: Option<&str>,
 ) {
     let time = ui.input(|i| i.time);
     let switching = switch_t >= 0.0 && time - switch_t < 0.45;
-    let animating = busy || switching;
+    // 通用设置里关掉动画时：不放帧，只显示静态立绘；状态仍是「回复中…」。
+    let animating = (busy && anim_on) || switching;
     // 动画/切换时 60ms 一帧；空闲只做轻微浮动，90ms 足够，省电。
     ui.ctx()
         .request_repaint_after(Duration::from_millis(if animating { 60 } else { 90 }));
@@ -815,19 +817,20 @@ pub fn avatar_stage2(
         egui::FontId::new(20.0, egui::FontFamily::Proportional),
         C_TEAL,
     );
-    let status = if animating {
-        "上场中…".to_string()
+    // 状态：在线 / 回复中… / 离开，只用黛青与灰，不闪。
+    let (status, status_color) = if busy {
+        ("回复中…", C_TEAL)
     } else if let Some(s) = extra_status {
-        s.to_string()
+        (s, C_GREY)
     } else {
-        format!("{} · 在线", monster.role)
+        ("在线", C_TEAL)
     };
     painter.text(
         egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + 44.0),
         egui::Align2::CENTER_CENTER,
         status,
         egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
-        C_GREY,
+        status_color,
     );
 
     // 右上角：动画状态角标（帧计数 / 静态 / 占位）。文字，不铺底。
@@ -835,7 +838,7 @@ pub fn avatar_stage2(
     let (badge, color) = if frames == 0 {
         ("静态立绘".to_string(), C_GREY)
     } else if animating {
-        (format!("动画 {frames} 帧 · 播放中"), C_GOLD)
+        (format!("动画 {frames} 帧 · 播放中"), C_GREY)
     } else {
         (format!("动画 {frames} 帧 · 待机"), C_GREY)
     };
@@ -1242,4 +1245,246 @@ fn input_row(ui: &mut egui::Ui, state: &mut ChatState, action: &mut Option<ChatA
     if submit && !state.input.trim().is_empty() {
         *action = Some(ChatAction::Send(state.input.clone()));
     }
+}
+
+// ---------------- 首页信息架构（访客端重构） ----------------
+//
+// 首页只放两样：对话区（顶部头像台 + 消息流 + 输入框）和左侧对话历史。
+// 「选择小妖」「找小妖问问」全部挪进右下角齿轮打开的侧边抽屉（见 visitor/src/main.rs）。
+
+/// 把一张立绘圆形裁进 `c/r` 里（设置抽屉的小妖头像用）。
+pub fn circle_image(painter: &egui::Painter, tex: &TextureHandle, c: egui::Pos2, r: f32) {
+    avatar_in_circle(
+        painter,
+        tex.id(),
+        egui::Rect::from_center_size(c, egui::vec2(r * 2.0, r * 2.0)),
+        c,
+        r - 0.5,
+        Color32::WHITE,
+    );
+}
+
+/// 对局状态：在线 / 回复中 / 离开。只用黛青与灰，不做闪烁。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Online,
+    Replying,
+    Away,
+}
+
+impl Presence {
+    pub fn text(self) -> &'static str {
+        match self {
+            Presence::Online => "在线",
+            Presence::Replying => "回复中…",
+            Presence::Away => "离开",
+        }
+    }
+    pub fn color(self) -> Color32 {
+        match self {
+            Presence::Online | Presence::Replying => C_TEAL,
+            Presence::Away => C_GREY,
+        }
+    }
+}
+
+/// 首页空态：还没开始聊时，中央放大当前小妖 + 一句引导语 + 2~3 个建议问题。
+/// 不画大片空白面板，圆圈与文字直接落在米白上。返回用户点中的建议问题。
+pub fn empty_state(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    presence: Presence,
+    questions: &[String],
+) -> Option<String> {
+    let mut picked = None;
+    let h = ui.available_height();
+    let top = (h * 0.16).max(16.0);
+    ui.add_space(top);
+
+    // 放大圆头像：比顶部头像台大一圈（R=110），复用同一套圆形裁剪与金线描边。
+    let r = 110.0;
+    let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), r * 2.0 + 8.0), egui::Sense::hover());
+    let painter = ui.painter_at(area);
+    let c = egui::pos2(area.center().x, area.top() + r + 4.0);
+    let t = ui.input(|i| i.time);
+    let bob = (t * 1.2).sin() as f32 * 4.0;
+    let img_c = egui::pos2(c.x, c.y + bob);
+    let side = r * 1.6;
+    match assets.avatar(monster.id) {
+        Some(tx) => avatar_in_circle(
+            &painter,
+            tx.id(),
+            egui::Rect::from_center_size(img_c, egui::vec2(side, side)),
+            c,
+            r - 0.5,
+            Color32::WHITE,
+        ),
+        None => {
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                monster.name.chars().next().unwrap_or('妖'),
+                egui::FontId::new(r * 0.9, egui::FontFamily::Proportional),
+                C_TEAL,
+            );
+        }
+    }
+    painter.circle_stroke(
+        c,
+        r,
+        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 170)),
+    );
+
+    ui.add_space(10.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(monster.name).size(22.0).color(C_TEAL));
+        ui.add_space(2.0);
+        ui.label(RichText::new(presence.text()).size(FS_SUB).color(presence.color()));
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(format!("我是{}，{}的活儿归我。想先问点什么？", monster.name, monster.role))
+                .size(FS_BODY)
+                .color(C_INK),
+        );
+    });
+    ui.add_space(18.0);
+    if !questions.is_empty() {
+        ui.vertical_centered(|ui| {
+            for q in questions.iter().take(3) {
+                let resp = ui.add_sized(
+                    [ui.available_width().min(380.0), 40.0],
+                    egui::Button::new(RichText::new(q).size(14.5).color(C_TEAL))
+                        .fill(C_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+                        .rounding(egui::Rounding::same(20.0)),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    picked = Some(q.clone());
+                }
+                ui.add_space(8.0);
+            }
+        });
+    }
+    picked
+}
+
+/// 左侧对话历史列表（可折叠）。新对话在上、当前项高亮、点即切换。
+/// 返回被点中的对话 id。宽度由调用方固定，不挤压对话区。
+pub fn history_list(
+    ui: &mut egui::Ui,
+    items: &[(String, String, String)], // (id, 标题, 小妖)
+    cur: &str,
+    now: f64,
+) -> Option<String> {
+    let mut picked = None;
+    egui::ScrollArea::vertical()
+        .id_salt("history-list-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (id, title, monster) in items {
+                let selected = id.as_str() == cur;
+                let is_new = (now - id_ts(id)) < 180.0;
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 58.0),
+                    egui::Sense::click(),
+                );
+                if selected {
+                    ui.painter().rect_filled(rect, 10.0, C_TEAL_SOFT);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                        2.0,
+                        C_TEAL,
+                    );
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 10.0, Color32::from_rgb(0xFD, 0xFB, 0xF6));
+                }
+                ui.painter().text(
+                    egui::pos2(rect.left() + 14.0, rect.top() + 16.0),
+                    egui::Align2::LEFT_CENTER,
+                    title,
+                    egui::FontId::new(14.0, egui::FontFamily::Proportional),
+                    if selected { C_TEAL } else { C_INK },
+                );
+                let sub = if is_new {
+                    format!("{monster} · 刚刚")
+                } else {
+                    format!("{monster} · {:.0} 分钟前", (now - id_ts(id)) / 60.0)
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 14.0, rect.top() + 38.0),
+                    egui::Align2::LEFT_CENTER,
+                    sub,
+                    egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                    C_GREY,
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    picked = Some(id.clone());
+                }
+                ui.add_space(2.0);
+            }
+        });
+    picked
+}
+
+/// 会话 id 里带了创建时刻（`sess-<秒>`），解析失败当 0（显示为很久以前）。
+fn id_ts(id: &str) -> f64 {
+    // 会话 id 形如 `sess-<秒>` 或 `sess-<秒>-<n>`：取「sess-」后的第一段秒数。
+    id.strip_prefix("sess-")
+        .unwrap_or(id)
+        .split('-')
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+/// 设置抽屉里的分组标题：大留白 + 细分割线，不用色块。
+pub fn setting_group(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(18.0);
+    hline(ui);
+    ui.label(RichText::new(title).size(FS_SUB).strong().color(C_GREY));
+    ui.add_space(8.0);
+}
+
+/// 右下角常驻设置按钮（圆角小方块 + 三横图标），返回是否被点。
+pub fn settings_fab(ui: &mut egui::Ui, open: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let fill = if open || hovered { C_TEAL } else { C_CARD };
+    let ink = if open || hovered { Color32::WHITE } else { C_TEAL };
+    ui.painter().rect(rect, 14.0, fill, egui::Stroke::new(1.0_f32, C_LINE));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let cx = rect.center().x;
+    for k in 0..3 {
+        let y = rect.center().y - 6.0 + k as f32 * 6.0;
+        ui.painter().line_segment(
+            [egui::pos2(cx - 8.0, y), egui::pos2(cx + 8.0, y)],
+            egui::Stroke::new(1.6_f32, ink),
+        );
+    }
+    resp.clicked()
+}
+
+/// 危险操作按钮：朱砂描边、白底。点一次只置 `armed`（进入「再点一次确认」）。
+pub fn danger_button(ui: &mut egui::Ui, text: &str, armed: bool) -> bool {
+    let label = if armed { format!("{text}？再点一次确认") } else { text.to_string() };
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(13.5).color(C_RED))
+            .fill(if armed { Color32::from_rgb(0xFB, 0xEE, 0xEB) } else { C_CARD })
+            .stroke(egui::Stroke::new(1.0_f32, C_RED))
+            .rounding(egui::Rounding::same(10.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }
