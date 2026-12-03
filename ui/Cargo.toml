@@ -8,3 +8,4 @@ description = "三小妖上岗 — 共享 egui 设计系统与聊天组件（接
 eframe = "0.29"
 image = { version = "0.25", default-features = false, features = ["png"] }
 sanguai-domain = { path = "../domain" }
+sanguai-infrastructure = { path = "../infrastructure" }

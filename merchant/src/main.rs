@@ -8,11 +8,20 @@ use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
 use sanguai_domain::*;
 use sanguai_infrastructure::http_client::HttpBackendClient;
-use sanguai_infrastructure::{ConnConfig, LocalStore};
+use sanguai_infrastructure::{applog, ConnConfig, LocalStore};
 use sanguai_ui as kit;
 use std::sync::mpsc::{Receiver, Sender};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 日志自检（CI 用）：只落文件，不开窗口。
+    if std::env::var("SANXIAOYAO_LOG_SELFTEST").as_deref() == Ok("1") {
+        applog::init("merchant", env!("CARGO_PKG_VERSION"));
+        applog::log_startup("merchant", env!("CARGO_PKG_VERSION"));
+        applog::self_test();
+    }
+    applog::init("merchant", env!("CARGO_PKG_VERSION"));
+    applog::install_panic_hook("商家端");
+    applog::log_startup("merchant", env!("CARGO_PKG_VERSION"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 800.0])
@@ -87,7 +96,16 @@ struct MerchantApp {
 impl MerchantApp {
     fn new(ctx: &egui::Context) -> Self {
         let store = LocalStore::open("sanguai_merchant_db");
+        applog::info("配置", "本地存储已打开：sanguai_merchant_db");
         let conn: ConnConfig = store.get("conn").unwrap_or_default();
+        applog::info(
+            "配置",
+            format!(
+                "连接配置：后台 {}，token {}",
+                conn.base_url,
+                applog::mask(&conn.token)
+            ),
+        );
         let bound: Option<String> = store.get("bound_shop");
         let mut chat = kit::ChatState::default();
         if let Some(id) = &bound {
@@ -228,7 +246,12 @@ impl MerchantApp {
             .map(|s| s.monster.clone())
             .unwrap_or_else(|| "baibu".to_string());
         let tx = self.tx.clone();
+        applog::info(
+            "对话",
+            format!("发起提问（商家端）字数={} 内容={}", text.chars().count(), text),
+        );
         std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
             let resp = client
                 .chat(&ChatRequest {
                     context: "shop".to_string(),
@@ -239,12 +262,27 @@ impl MerchantApp {
                     device_name: None,
                     session_id: None,
                 })
-                .unwrap_or_else(|e| ChatResponse {
-                    answer: format!("暂时答不了：{e}"),
-                    source: "local".to_string(),
-                    suggestions: Vec::new(),
-                    session_id: None,
-                    topic: None,
+                .map(|r| {
+                    applog::info(
+                        "对话",
+                        format!(
+                            "后台回答返回 字数={} 来源={} 用时={}ms",
+                            r.answer.chars().count(),
+                            r.source,
+                            t0.elapsed().as_millis()
+                        ),
+                    );
+                    r
+                })
+                .unwrap_or_else(|e| {
+                    applog::warn("对话", format!("后台请求失败：{e}"));
+                    ChatResponse {
+                        answer: format!("暂时答不了：{e}"),
+                        source: "local".to_string(),
+                        suggestions: Vec::new(),
+                        session_id: None,
+                        topic: None,
+                    }
                 });
             let _ = tx.send(resp);
         });
@@ -711,9 +749,19 @@ impl MerchantApp {
                 token: self.token.trim().to_string(),
             };
             self.store.put("conn", &conn);
+            applog::info(
+                "配置",
+                format!("保存连接配置：{}，token {}", conn.base_url, applog::mask(&conn.token)),
+            );
             self.conn_status = match HttpBackendClient::new(&conn).ping() {
-                Ok(()) => "连接成功：后台在线。".to_string(),
-                Err(e) => format!("已保存，但暂时连不上：{e}"),
+                Ok(()) => {
+                    applog::info("连接", "后台连接成功");
+                    "连接成功：后台在线。".to_string()
+                }
+                Err(e) => {
+                    applog::warn("连接", format!("后台连接失败：{e}"));
+                    format!("已保存，但暂时连不上：{e}")
+                }
             };
             // 连接变了，本店数据要重取
             self.shop_loaded_for = None;

@@ -74,6 +74,18 @@ async fn chat(
         return Err((StatusCode::BAD_REQUEST, "message 不能为空".to_string()));
     }
     let services = st.services.clone();
+    // 服务端也记一条：上下文 / 角色 / 字数 / 原话（不记设备 id 等标识）。
+    crate::applog::info(
+        "对话",
+        format!(
+            "收到提问 上下文={} 角色={} 字数={} 内容={}",
+            req.context,
+            req.monster,
+            message.chars().count(),
+            message
+        ),
+    );
+    let t0 = std::time::Instant::now();
     let resp = tokio::task::spawn_blocking(move || -> Result<ChatResponse, (StatusCode, String)> {
         // 阶段 2：带设备 / 会话标识的请求走会话用例（自动开始或恢复会话）；
         // 不带时保持阶段 1 行为（只记咨询，不建会话），旧客户端零改动。
@@ -137,8 +149,27 @@ async fn chat(
         }
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败：{e}")))??;
-    Ok(Json(resp))
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败：{e}")))
+    .and_then(|r| r)
+    .inspect(|r| {
+        crate::applog::info(
+            "对话",
+            format!(
+                "回答返回 字数={} 来源={} 用时={}ms",
+                r.answer.chars().count(),
+                r.source,
+                t0.elapsed().as_millis()
+            ),
+        );
+    })
+    .inspect_err(|(code, msg)| {
+        crate::applog::error(
+            "对话",
+            format!("回答失败 HTTP {}：{}（{}ms）", code.as_u16(), msg, t0.elapsed().as_millis()),
+        );
+    })
+    .map(Json);
+    resp
 }
 
 async fn list_shops(State(st): State<ServerState>) -> Json<Vec<sanguai_domain::ShopSummary>> {

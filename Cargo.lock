@@ -2950,6 +2950,7 @@ dependencies = [
  "eframe",
  "image",
  "sanguai-domain",
+ "sanguai-infrastructure",
 ]
 
 [[package]]

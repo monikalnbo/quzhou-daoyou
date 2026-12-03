@@ -73,6 +73,64 @@ jobs:
             Write-Host "OK $path -> $want"
           }
 
+      # 单元自检：日志模块的脱敏 / 5MB 滚动 / 保留数量 / 可读行格式。
+      - name: Unit tests (log module)
+        run: cargo test -p sanguai-infrastructure -- applog
+
+      # 真实运行自检：从分发包里各启动一次三个端（单进程、各自退出），
+      # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。
+      # SANXIAOYAO_NO_DIALOG=1：panic 自检不要弹系统框。
+      - name: Runtime log check (three apps, real execution)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:SANXIAOYAO_LOG_SELFTEST = "1"
+          $env:SANXIAOYAO_NO_DIALOG = "1"
+          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server")) {
+            $d = $t.Split(':')[0]; $app = $t.Split(':')[1]
+            Write-Host "==== 启动 dist/$d/$app.exe ===="
+            Push-Location "dist/$d"
+            $p = Start-Process -FilePath ".\$app.exe" -PassThru -NoNewWindow
+            $ok = $p.WaitForExit(20000)
+            $code = $p.ExitCode
+            if (-not $ok) { $p.Kill() }
+            Pop-Location
+            Write-Host "$app 退出码：$code"
+            if (-not $ok) { throw "$app 自检超时" }
+            if ($code -ne 0) { throw "$app 自检退出码非 0" }
+            $logs = Get-ChildItem "dist/$d/logs" -Filter *.log -ErrorAction SilentlyContinue
+            if (-not $logs) { throw "$d 没有写出日志文件" }
+            $logs | ForEach-Object { Write-Host ("  {0}  {1} 字节" -f $_.Name, $_.Length) }
+          }
+          Remove-Item Env:SANXIAOYAO_LOG_SELFTEST
+
+          Write-Host "==== visitor 最新日志内容 ===="
+          $latest = Get-ChildItem dist/visitor/logs -Filter *.log | Sort-Object LastWriteTime | Select-Object -Last 1
+          Get-Content $latest.FullName
+          $text = Get-Content $latest.FullName -Raw
+          foreach ($need in @("日志文件：", "程序路径：", "工作目录：", "发起提问", "回答返回", "素材", "token ******")) {
+            if ($text -notmatch [regex]::Escape($need)) { throw "日志缺少必要内容：$need" }
+          }
+          if ($text -match "sanguai-demo") { throw "日志里出现了明文 token" }
+
+          Write-Host "==== panic hook 自检（故意崩溃，验证堆栈落盘） ===="
+          $env:SANXIAOYAO_LOG_PANIC = "1"
+          Push-Location dist/visitor
+          $p = Start-Process -FilePath ".\sanguai-visitor.exe" -PassThru -NoNewWindow
+          $null = $p.WaitForExit(20000)
+          Pop-Location
+          Remove-Item Env:SANXIAOYAO_LOG_PANIC
+          $l2 = Get-ChildItem dist/visitor/logs -Filter *.log | Sort-Object LastWriteTime | Select-Object -Last 1
+          $t2 = Get-Content $l2.FullName -Raw
+          if ($t2 -notmatch "程序异常退出" -or $t2 -notmatch "出错位置") { throw "panic 没有写进日志" }
+          Write-Host "panic 日志已写入：$($l2.Name)"
+
+          # 自检产生的 logs 不能进包。
+          Get-ChildItem dist -Directory | ForEach-Object {
+            Remove-Item -Recurse -Force (Join-Path $_.FullName "logs") -ErrorAction SilentlyContinue
+          }
+          Write-Host "==== 日志自检通过，dist 下的 logs 已清理 ===="
+
       # 资源随包：动画帧已 include_bytes! 编进 exe，这里再附带源视频、
       # 帧图目录、抽帧脚本，便于复现和核对，并生成 sha256 资源清单。
       - name: Stage resources + manifest
@@ -106,6 +164,11 @@ jobs:
               printf '   需要拷给别人时，整个 %s/ 文件夹一起拷。\n' "$dir"
               printf '3. 首次运行若被 SmartScreen 拦截，点「更多信息 -> 仍要运行」。\n'
               printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
+              printf '5. 运行日志（出问题时看这里）\n'
+              printf '   默认写在 exe 同目录的 logs\\ 文件夹里，例如 logs\\%s-20261203-081500.log\n' "$dir"
+              printf '   如果程序被放在只读位置（写不进去），会自动改存到：\n'
+              printf '     %%LOCALAPPDATA%%\\SanXiaoYao\\logs\\\n'
+              printf '   出问题时，把 logs 文件夹里「最新那个 .log」原样发出来就行，纯文本，记事本能直接打开。\n\n'
               printf '%s\n\n' "$body"
               printf '全部三个端：visitor（游客端）、merchant（商家端）、server（后台）。\n'
             } > "dist/$dir/怎么运行.txt"
@@ -120,6 +183,8 @@ jobs:
             d="${t%%:*}"; exe="${t##*:}.exe"
             [ -s "dist/$d/$exe" ] || { echo "MISSING dist/$d/$exe"; fail=1; }
             [ -s "dist/$d/怎么运行.txt" ] || { echo "MISSING dist/$d/怎么运行.txt"; fail=1; }
+            grep -q "logs" "dist/$d/怎么运行.txt" || { echo "dist/$d/怎么运行.txt 没写日志位置"; fail=1; }
+            grep -q "LOCALAPPDATA" "dist/$d/怎么运行.txt" || { echo "dist/$d/怎么运行.txt 没写回退路径"; fail=1; }
             for dll in sanguai_domain.dll sanguai_application.dll sanguai_infrastructure.dll; do
               [ -s "dist/$d/$dll" ] || { echo "MISSING dist/$d/$dll"; fail=1; }
             done
@@ -128,6 +193,11 @@ jobs:
           [ -s dist/resource-manifest.txt ] || { echo "MISSING dist/resource-manifest.txt"; fail=1; }
           [ -s "dist/README-WINDOWS-快速开始.md" ] || { echo "MISSING dist/README-WINDOWS-快速开始.md"; fail=1; }
           [ "$fail" = "0" ] || { echo "分发自检失败"; exit 1; }
+          # 日志目录绝对不能进包：运行日志是用户机器上的东西，不该跟着分发。
+          if find dist -maxdepth 3 \( -name "*.log" -o -name "logs" \) | grep -q .; then
+            echo "dist 里混进了 logs/ 或 *.log，必须排除"
+            exit 1
+          fi
           echo "---- dist ----"
           find dist -maxdepth 2 -type f | sort
           echo "---- 顶层 ----"

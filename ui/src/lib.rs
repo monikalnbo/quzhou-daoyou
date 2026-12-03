@@ -162,7 +162,7 @@ pub fn load_texture(
 
 /// 三只小妖的静态图 + 动画帧纹理。
 ///
-/// 加载策略：任何一张图/一帧坏了都只跳过它，记录一条 eprintln 日志；
+/// 加载策略：任何一张图/一帧坏了都只跳过它，记录一条日志（写进运行日志文件）；
 /// `tex` 与 `frames_tex` 都可能是空的，渲染方必须能处理“没有纹理”的情况。
 #[derive(Default)]
 pub struct Assets {
@@ -177,7 +177,10 @@ impl Assets {
     pub fn load(ctx: &egui::Context) -> Self {
         // 取证钩子：模拟“动画帧/立绘文件缺失”，界面必须降级为占位而不是崩溃。
         if std::env::var("SANXIAOYAO_HIDE_ASSETS").as_deref() == Ok("1") {
-            eprintln!("[assets] 模拟资源缺失（SANXIAOYAO_HIDE_ASSETS=1）：全部走占位降级");
+            sanguai_infrastructure::applog::warn(
+                "素材",
+                "模拟资源缺失（SANXIAOYAO_HIDE_ASSETS=1）：全部走占位降级",
+            );
             return Self::default();
         }
         let mut tex = HashMap::new();
@@ -190,13 +193,19 @@ impl Assets {
                 Some(t) => {
                     tex.insert(id.to_string(), t);
                 }
-                None => eprintln!("[assets] 静态立绘解码失败：{id}（{label}），将使用占位"),
+                None => sanguai_infrastructure::applog::warn(
+                    "素材",
+                    format!("静态立绘解码失败：{id}（{label}），界面用占位圆代替"),
+                ),
             }
         }
         if let Some(t) = load_texture(ctx, "group", IMG_GROUP, 980) {
             tex.insert("group".to_string(), t);
         } else {
-            eprintln!("[assets] 组图 group 解码失败，后台侧栏将不显示群像");
+            sanguai_infrastructure::applog::warn(
+                "素材",
+                "组图 group 解码失败，后台侧栏不显示群像",
+            );
         }
 
         let mut frames_tex: HashMap<String, Vec<TextureHandle>> = HashMap::new();
@@ -215,13 +224,19 @@ impl Assets {
                 }
             }
             if bad > 0 {
-                eprintln!("[assets] {mid} 有 {bad}/{} 帧解码失败，已跳过（播放不会崩）", frames.len());
+                sanguai_infrastructure::applog::warn(
+                    "素材",
+                    format!("{mid} 有 {bad}/{} 帧解码失败，已跳过（播放不会崩）", frames.len()),
+                );
             }
-            eprintln!(
-                "[assets] {mid}: 静态立绘 {}，动画帧 {}/{}",
-                if tex.contains_key(mid) { "已加载" } else { "缺失" },
-                vec.len(),
-                frames.len(),
+            sanguai_infrastructure::applog::info(
+                "素材",
+                format!(
+                    "{mid}: 静态立绘 {}，动画帧 {}/{}",
+                    if tex.contains_key(mid) { "已加载" } else { "缺失（用占位）" },
+                    vec.len(),
+                    frames.len()
+                ),
             );
             frames_tex.insert(mid.to_string(), vec);
         }
@@ -235,6 +250,18 @@ impl Assets {
         ] {
             frames_raw.insert(mid.to_string(), frames.len());
         }
+        let ok_avatars = ["dujiao", "baibu", "yaguai"]
+            .iter()
+            .filter(|id| tex.contains_key(**id))
+            .count();
+        let ok_frames = ["dujiao", "baibu", "yaguai"]
+            .iter()
+            .filter(|id| frames_tex.get(**id).map(|v| !v.is_empty()).unwrap_or(false))
+            .count();
+        sanguai_infrastructure::applog::info(
+            "素材",
+            format!("头像加载完成：立绘 {ok_avatars}/3，动画 {ok_frames}/3 组"),
+        );
         Self {
             tex,
             frames_tex,

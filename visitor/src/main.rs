@@ -16,7 +16,7 @@ use sanguai_application::{ChatRequest, ChatResponse, SanGuaiServices, Unavailabl
 use sanguai_domain::*;
 use sanguai_infrastructure::embedded::OfflineStore;
 use sanguai_infrastructure::http_client::HttpBackendClient;
-use sanguai_infrastructure::{load_seed, ConnConfig, LocalStore};
+use sanguai_infrastructure::{applog, load_seed, ConnConfig, LocalStore};
 use sanguai_ui as kit;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
@@ -66,6 +66,21 @@ fn selftest(offline: bool) -> ! {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 日志自检（CI 用）：写样例 / 故意崩溃，只落文件不弹窗。
+    if std::env::var("SANXIAOYAO_LOG_SELFTEST").as_deref() == Ok("1") {
+        applog::init("visitor", env!("CARGO_PKG_VERSION"));
+        applog::log_startup("visitor", env!("CARGO_PKG_VERSION"));
+        applog::self_test();
+    }
+    if std::env::var("SANXIAOYAO_LOG_PANIC").as_deref() == Ok("1") {
+        applog::init("visitor", env!("CARGO_PKG_VERSION"));
+        applog::log_startup("visitor", env!("CARGO_PKG_VERSION"));
+        applog::panic_self_test();
+    }
+    // 正常启动：先开日志、装 panic hook，再开窗口。
+    applog::init("visitor", env!("CARGO_PKG_VERSION"));
+    applog::install_panic_hook("游客端");
+    applog::log_startup("visitor", env!("CARGO_PKG_VERSION"));
     if std::env::var("SANXIAOYAO_SELFTEST").map(|v| v == "1").unwrap_or(false) {
         selftest(false);
     }
@@ -164,7 +179,16 @@ fn now_secs() -> f64 {
 impl VisitorApp {
     fn new(ctx: &egui::Context) -> Self {
         let store = LocalStore::open("sanguai_visitor_db");
+        applog::info("配置", "本地存储已打开：sanguai_visitor_db");
         let conn: ConnConfig = store.get("conn").unwrap_or_default();
+        applog::info(
+            "配置",
+            format!(
+                "连接配置：后台 {}，token {}",
+                conn.base_url,
+                applog::mask(&conn.token)
+            ),
+        );
         let seed = load_seed();
 
         // 旧版按小妖存了一份聊天（chat:visitor:<monster>），首次升级时导入成会话。
@@ -410,13 +434,40 @@ impl VisitorApp {
                 device_name: Some(device_name),
                 session_id,
             };
+            applog::info(
+                "对话",
+                format!(
+                    "发起提问 角色={} 字数={} 内容={}",
+                    mid,
+                    text.chars().count(),
+                    text
+                ),
+            );
+            let t0 = std::time::Instant::now();
             let pending = match client.chat(&req) {
-                Ok(resp) => Pending { resp, offline: false, sess },
-                Err(_) => Pending {
-                    resp: services.ask_visitor(&mid, &text),
-                    offline: true,
-                    sess,
-                },
+                Ok(resp) => {
+                    applog::info(
+                        "对话",
+                        format!(
+                            "后台回答返回 字数={} 来源={} 用时={}ms",
+                            resp.answer.chars().count(),
+                            resp.source,
+                            t0.elapsed().as_millis()
+                        ),
+                    );
+                    Pending { resp, offline: false, sess }
+                }
+                Err(e) => {
+                    applog::warn(
+                        "对话",
+                        format!("后台请求失败：{e}（{}ms），改用离线知识库", t0.elapsed().as_millis()),
+                    );
+                    Pending {
+                        resp: services.ask_visitor(&mid, &text),
+                        offline: true,
+                        sess,
+                    }
+                }
             };
             let _ = tx.send(pending);
         });
@@ -725,12 +776,20 @@ impl VisitorApp {
                         token: self.token.trim().to_string(),
                     };
                     self.store.put("conn", &conn);
+                    applog::info(
+                        "配置",
+                        format!("保存连接配置：{}，token {}", conn.base_url, applog::mask(&conn.token)),
+                    );
                     self.conn_status = match HttpBackendClient::new(&conn).ping() {
                         Ok(()) => {
                             self.offline_now = false;
+                            applog::info("连接", "后台连接成功");
                             "连接成功：后台在线，聊天将走后台。".to_string()
                         }
-                        Err(e) => format!("已保存，但暂时连不上：{e}（聊天时会自动切离线模式）"),
+                        Err(e) => {
+                            applog::warn("连接", format!("后台连接失败：{e}（将用离线模式）"));
+                            format!("已保存，但暂时连不上：{e}（聊天时会自动切离线模式）")
+                        }
                     };
                 }
                 ui.add_space(16.0);

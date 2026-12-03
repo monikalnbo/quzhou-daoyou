@@ -12,7 +12,7 @@ use sanguai_application::SanGuaiServices;
 use sanguai_domain::*;
 use sanguai_infrastructure::openai::{call_chat_completion, OpenAiGateway};
 use sanguai_infrastructure::sled_store::SledPlatformStore;
-use sanguai_infrastructure::{db_path, SERVER_ADDR};
+use sanguai_infrastructure::{applog, db_path, SERVER_ADDR};
 use sanguai_ui as kit;
 use std::sync::Arc;
 
@@ -35,6 +35,16 @@ fn build_services() -> (Arc<SanGuaiServices>, Arc<SledPlatformStore>) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 日志自检（CI 用）：只落文件，不开窗口。
+    if std::env::var("SANXIAOYAO_LOG_SELFTEST").as_deref() == Ok("1") {
+        applog::init("server", env!("CARGO_PKG_VERSION"));
+        applog::log_startup("server", env!("CARGO_PKG_VERSION"));
+        applog::self_test();
+    }
+    applog::init("server", env!("CARGO_PKG_VERSION"));
+    applog::install_panic_hook("后台");
+    applog::log_startup("server", env!("CARGO_PKG_VERSION"));
+    applog::info("启动", format!("监听地址：{SERVER_ADDR}"));
     let (services, store) = build_services();
 
     let headless = std::env::args().any(|a| a == "--headless")
@@ -42,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 停机收尾钩子：SIGTERM / SIGINT 触发优雅停机后，由 store 显式 flush 数据库。
     let shutdown_hook: Arc<dyn sanguai_infrastructure::http_server::ShutdownHook> = store.clone();
     if headless {
+        applog::info("启动", "无窗口模式（--headless / SANGUAI_HEADLESS=1）：只跑 API");
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook(
             services,
@@ -54,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // API 在后台线程跑，管理窗口在主线程
     {
         let services = services.clone();
+        applog::info("启动", "API 服务在后台线程启动，管理窗口在主线程");
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
             if let Err(e) = rt.block_on(
@@ -63,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shutdown_hook,
                 ),
             ) {
-                eprintln!("API 服务退出：{e}");
+                applog::error("服务", format!("API 服务退出：{e}"));
             }
         });
     }
