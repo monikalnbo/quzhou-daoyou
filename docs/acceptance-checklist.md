@@ -98,9 +98,9 @@ sanguai-visitor.exe
 
 ## 四、artifacts 真实目录树
 
-来自 run **47149424418**（提交 `02d9ca7`，结论 **success**，24 个步骤全绿，含上传 artifact）的
+来自 run **47151770782**（提交 `7e956e8`，结论 **success**，24 个步骤全绿，含上传 artifact）的
 `SanXiaoYao-Windows` artifact，解压后逐项 `find`/`ls` 的**真实结果**（本地证据文件：
-`evidence/artifact-tree-47149424418.txt`、`evidence/run-47149424418-full.log`；
+`evidence/artifact-tree-47151770782.txt`、`evidence/run-47151770782-full.log`；
 更早一次同结构全绿运行的完整列表见 `evidence/artifact-tree-47147918844.txt`）。
 
 ```
@@ -123,13 +123,13 @@ SanXiaoYao-Windows/
 - 四个 exe 的 PE `subsystem=2`（GUI，双击不弹黑窗），PE machine=`0x8664`（x86-64）。
 - 每个子文件夹里各自带 **3 个业务 dll + 1 个 `std-<hash>.dll`**，且 exe 导入表点名的
   那份 std dll 名字对得上（工作流 `Stage distribution files` 硬校验）。
-- 共 **94 个文件**、解压后约 **188 MB**（run 47149424418 实测）。
+- 共 **94 个文件**、解压后约 **188 MB**（run 47151770782 实测）。
 - **分发包已无 CI 运行残留**：这份包里 `visitor/` 下**没有** `logs/`、`*.log`、
   `sanguai_*_db`（本地 `find` 命中 0 条）。早期 run 47147918844 的包曾混进
   自检产生的 `sanguai_visitor_db/`，提交 `02d9ca7` 新增 `Strip CI run state from dist`
-  步骤显式删除并列入自检黑名单；run 47149424418 第 18 步输出
+  步骤显式删除并列入自检黑名单；run 47151770782 第 18 步输出
   `dist/visitor/sanguai_visitor_db` → `==== dist 已清理：无 logs / *.log / sanguai_*_db ====`，
-  整次运行 `completed success`。**明天演示请下载 47149424418 这一包。**
+  整次运行 `completed success`。**明天演示请下载 47151770782 这一包。**
 
 ---
 
@@ -138,7 +138,7 @@ SanXiaoYao-Windows/
 ### 1. 下载安装包
 
 1. 浏览器打开 `https://github.com/monikalnbo/quzhou-daoyou/actions`。
-2. 点最新一次带绿色对勾的 `Build Windows`（**run 47149424418**，提交 `02d9ca7`，`completed success`）。
+2. 点最新一次带绿色对勾的 `Build Windows`（**run 47151770782**，提交 `7e956e8`，`completed success`）。
 3. 页面拉到最下面 **Artifacts** → 点 **SanXiaoYao-Windows** 下载。
 4. 解压到全英文无空格路径，例如 `D:\sanxiaoyao`（必须整个压缩包解压，不要只拖 exe）。
 
@@ -221,5 +221,6 @@ sanguai-visitor.exe
 | 47146336297 / 47146418993 / 47146937330 | 913797e / 2e7033d / 3194c11 | ⏹ 中途取消（已由后续提交取代） |
 | 47147176251 | 2023231 | ❌ 第 19 步：业务 dll 检查找错位置（查到 dist 根目录） |
 | 47147918844 | c001226 | ✅ success：20 个步骤全绿，产出 artifact（该包 `visitor/` 里混了 `sanguai_visitor_db/`，已由 02d9ca7 修掉） |
-| **47149424418** | **02d9ca7** | ✅ **success：24 个步骤全绿（`completed success`），第 18 步 `Strip CI run state from dist` 通过，artifact 94 个文件、无 logs/*.log/sanguai_*_db。本文第四节即此包，明天演示用它** |
+| 47149424418 | 02d9ca7 | ✅ success：24 个步骤全绿，第 18 步 `Strip CI run state from dist` 通过，artifact 94 文件、无残留 |
+| **47151770782** | **7e956e8** | ✅ **success：24 个步骤全绿（`completed success`），非绿步骤 0 个；telemetry 单测 25（含 `queue_full_drops_and_counts ... ok`）、契约 6（含 `busy_port_error_is_readable_not_panicking`）、客服/计费 11；四个 exe 均 subsystem=2；artifact 94 文件、无 logs/*.log/sanguai_*_db。本文第四节即此包，明天演示用它** |
 | 47138055625 / 47139589067 / 47140742182 / 47142730657 / 47143844145 / 47144696080 | — | ❌ 失败，逐条原因见验收报告「六、运行记录」 |
