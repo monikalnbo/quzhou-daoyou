@@ -99,6 +99,8 @@ enum View {
 struct Pending {
     resp: ChatResponse,
     offline: bool,
+    /// 这次提问实际发给后台的小妖；后台回复按它归档，避免等待期间切小妖导致错位。
+    monster: String,
 }
 
 struct VisitorApp {
@@ -231,6 +233,13 @@ impl VisitorApp {
         // 设备标识 + 会话 id 随请求上报：后台据此复用同一段会话并累计轮数。
         let device_id = self.device_id.clone();
         let session_id: Option<String> = self.store.get(&format!("session:visitor:{mid}"));
+        // 方案 B（客户端侧修复）：后台复用会话的键是 设备 + 渠道 + 店铺 + 当天，不含 monster，
+        // 命中后还会把旧会话的 monster 覆写成这一次的小妖。表现为：切了小妖，回复里的会话尾号不变，
+        // 旧会话里的小妖也被换掉。这里记住“上次提问用的小妖 + 会话 id”，若这次换了一只小妖，
+        // 先把旧会话关掉（DELETE /api/sessions/:id），后台下一次提问就会自然新建一段会话。
+        // 关闭只影响会话边界，不改后台复用键、不改统计口径：每轮咨询照常计一次。
+        let active_session: Option<(String, String)> = self.store.get("session:visitor:active");
+        let stale_session = active_session.filter(|(m, sid)| m != &mid && !sid.trim().is_empty());
         let tail: String = device_id
             .chars()
             .skip(device_id.chars().count().saturating_sub(4))
@@ -238,6 +247,11 @@ impl VisitorApp {
         let device_name = format!("游客设备 {tail}");
         std::thread::spawn(move || {
             let client = HttpBackendClient::new(&conn);
+            let req_monster = mid.clone();
+            if let Some((_, stale_sid)) = stale_session {
+                // 失败也不影响本次提问：后台仍会按原逻辑复用，只是缺陷依旧，降级为旧行为。
+                let _ = client.close_session(&stale_sid);
+            }
             let req = ChatRequest {
                 context: "visitor".to_string(),
                 shop_id: None,
@@ -248,10 +262,15 @@ impl VisitorApp {
                 session_id,
             };
             let pending = match client.chat(&req) {
-                Ok(resp) => Pending { resp, offline: false },
+                Ok(resp) => Pending {
+                    resp,
+                    offline: false,
+                    monster: req_monster.clone(),
+                },
                 Err(_) => Pending {
-                    resp: services.ask_visitor(&mid, &text),
+                    resp: services.ask_visitor(&req_monster, &text),
                     offline: true,
+                    monster: req_monster.clone(),
                 },
             };
             let _ = tx.send(pending);
@@ -262,11 +281,15 @@ impl VisitorApp {
         while let Ok(p) = self.rx.try_recv() {
             self.thinking = false;
             self.offline_now = p.offline;
-            let mid = self.cur.clone();
-            // 记住服务端分配的会话 id，下一轮提问带上它延续同一段会话。
+            // 回复归属发问时的小妖，而不是“现在正停在哪个小妖”。
+            let mid = p.monster.clone();
+            // 记住服务端分配的会话 id，下一轮提问带上它延续同一段会话；
+            // 同时记下“这段会话属于哪只小妖”，切换小妖时据此关闭旧会话（方案 B）。
             if let Some(sid) = p.resp.session_id.as_deref().filter(|s| !s.is_empty()) {
                 self.store
                     .put(&format!("session:visitor:{mid}"), &sid.to_string());
+                self.store
+                    .put("session:visitor:active", &(mid.clone(), sid.to_string()));
             }
             let tag = if p.offline {
                 "离线模式"
