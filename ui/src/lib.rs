@@ -767,6 +767,10 @@ pub fn avatar_stage2(
     let cx = area.center().x;
     let circle_c = egui::pos2(cx, area.top() + STAGE_CIRCLE_R + 6.0);
     let circle_r = STAGE_CIRCLE_R;
+    // 角色画面按圆径的 1.6 倍铺（R=76 → 边长约 122），而不是撑满 152。
+    // 立绘/动画帧自带留白，按 152 满铺时人物两侧会被圆切掉（实测动画帧最多
+    // 有 8.9% 像素落在圆外）；缩到 1.6R 后最坏也只有 0.3%，人物完整居中。
+    let art_side = circle_r * 1.6;
 
     // 切换瞬间：整体淡入（透明度过渡）。只作用于角色图，圆框始终可见。
     let fade = if switching {
@@ -780,10 +784,8 @@ pub fn avatar_stage2(
 
     match tex {
         Some(t) => {
-            // 角色画面比圆略大，人物撑满圆；用圆形网格逐顶点算距离剔除外圈，
-            // 实现圆形裁切（文字/人物不会溢出圆外）。
-            let side = circle_r * 2.0 + 2.0;
-            let rect = egui::Rect::from_center_size(img_c, egui::vec2(side, side));
+            // 圆形网格裁切：只保留圆内像素，圆外一个像素都不画。
+            let rect = egui::Rect::from_center_size(img_c, egui::vec2(art_side, art_side));
             avatar_in_circle(&painter, t.id(), rect, circle_c, circle_r - 0.5, tint);
         }
         None => {
@@ -1021,6 +1023,63 @@ pub enum ChatAction {
     Route,
 }
 
+/// 只渲染「消息流 + 思考中」的滚动区，供顶部固定头像台的页面单独塞进 CentralPanel。
+///
+/// 头像台在 `TopBottomPanel::top` 里固定不滚动，聊天消息在这里自己滚动；
+/// 推荐 chips、快捷 chips、输入行用 [`chat_compose`] 渲染在滚动区下方。
+pub fn chat_history(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    state: &ChatState,
+    avatar: Option<&TextureHandle>,
+    thinking: bool,
+    reserve_bottom: f32,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt(format!("scroll-{id_salt}"))
+        .stick_to_bottom(true)
+        .max_height((ui.available_height() - reserve_bottom).max(120.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_space(4.0);
+            for msg in &state.msgs {
+                msg_row(ui, avatar, msg);
+            }
+            if thinking {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("小妖正在思考").size(FS_SUB).color(C_GREY));
+                    let t = ui.input(|i| i.time);
+                    for k in 0..3 {
+                        let on = ((t * 2.0) as i64 % 3) == k;
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 2.5, if on { C_TEAL } else { C_LINE });
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+}
+
+/// 推荐 chips + 快捷 chips + 输入行（不滚动，固定在聊天页底部）。
+pub fn chat_compose(
+    ui: &mut egui::Ui,
+    state: &mut ChatState,
+    chips_qa: &[QaEntry],
+    show_tools: bool,
+) -> Option<ChatAction> {
+    let mut action: Option<ChatAction> = None;
+    if let Some((topic, sid)) = &state.last_meta {
+        let (t, s) = (topic.clone(), sid.clone());
+        reply_meta_line(ui, t.as_deref(), s.as_deref());
+        ui.add_space(4.0);
+    }
+    ui.add_space(8.0);
+    chip_rows(ui, state, chips_qa, show_tools, &mut action);
+    input_row(ui, state, &mut action);
+    action
+}
+
 fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage) {
     let max_w = (ui.available_width() * 0.60).max(220.0);
     let bubble_shadow = egui::epaint::Shadow {
@@ -1113,47 +1172,23 @@ pub fn chat_panel(
     show_tools: bool,
     thinking: bool,
 ) -> Option<ChatAction> {
-    let mut action: Option<ChatAction> = None;
     let bottom_h = if state.suggestions.is_empty() {
         116.0
     } else {
         152.0
     };
-    egui::ScrollArea::vertical()
-        .id_salt(format!("scroll-{id_salt}"))
-        .stick_to_bottom(true)
-        .max_height((ui.available_height() - bottom_h).max(140.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add_space(4.0);
-            for msg in &state.msgs {
-                msg_row(ui, avatar, msg);
-            }
-            if thinking {
-                ui.horizontal(|ui| {
-                    // 思考中三点示意
-                    ui.label(RichText::new("小妖正在思考").size(FS_SUB).color(C_GREY));
-                    let t = ui.input(|i| i.time);
-                    for k in 0..3 {
-                        let on = ((t * 2.0) as i64 % 3) == k;
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            r.center(),
-                            2.5,
-                            if on { C_TEAL } else { C_LINE },
-                        );
-                    }
-                });
-                ui.add_space(8.0);
-            }
-        });
+    chat_history(ui, id_salt, state, avatar, thinking, bottom_h);
+    chat_compose(ui, state, chips_qa, show_tools)
+}
 
-    if let Some((topic, sid)) = &state.last_meta {
-        let (t, s) = (topic.clone(), sid.clone());
-        reply_meta_line(ui, t.as_deref(), s.as_deref());
-        ui.add_space(4.0);
-    }
-    ui.add_space(8.0);
+/// 推荐 chips + 快捷 chips 两行。
+fn chip_rows(
+    ui: &mut egui::Ui,
+    state: &ChatState,
+    chips_qa: &[QaEntry],
+    show_tools: bool,
+    action: &mut Option<ChatAction>,
+) {
     if !state.suggestions.is_empty() {
         let suggestions = state.suggestions.clone();
         ui.horizontal_wrapped(|ui| {
@@ -1183,7 +1218,10 @@ pub fn chat_panel(
         }
     });
     ui.add_space(8.0);
+}
 
+/// 输入行：回车或点「发送」提交，输入为空不提交。
+fn input_row(ui: &mut egui::Ui, state: &mut ChatState, action: &mut Option<ChatAction>) {
     let mut submit = false;
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 92.0).max(160.0);
@@ -1202,7 +1240,6 @@ pub fn chat_panel(
         }
     });
     if submit && !state.input.trim().is_empty() {
-        action = Some(ChatAction::Send(state.input.clone()));
+        *action = Some(ChatAction::Send(state.input.clone()));
     }
-    action
 }

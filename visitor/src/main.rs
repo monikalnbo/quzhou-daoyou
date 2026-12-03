@@ -352,37 +352,72 @@ impl eframe::App for VisitorApp {
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            kit::header(
-                ui,
-                "三小妖上岗",
-                "衢州的客服，是“小妖”",
-                "游客端 · 导览上下文",
-            );
-            ui.horizontal(|ui| {
-                for (view, label) in [(View::Chat, "找小妖问问"), (View::Settings, "设置")] {
-                    let selected = self.view == view;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(14.5)
-                            .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
-                    )
-                    .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
-                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                    .rounding(egui::Rounding::same(10.0));
-                    if ui.add(btn).clicked() {
-                        self.view = view;
+        let chat = self.view == View::Chat;
+
+        // ① 顶部固定区：页眉 / 页签 / 小妖选择卡 / 头像台。
+        //    高度只由内容决定，不随聊天消息增长；窗口再矮也不会被消息挤走。
+        egui::TopBottomPanel::top("visitor-top")
+            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 12.0)))
+            .show(ctx, |ui| {
+                kit::header(
+                    ui,
+                    "三小妖上岗",
+                    "衢州的客服，是“小妖”",
+                    "游客端 · 导览上下文",
+                );
+                ui.horizontal(|ui| {
+                    for (view, label) in [(View::Chat, "找小妖问问"), (View::Settings, "设置")] {
+                        let selected = self.view == view;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(14.5)
+                                .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
+                        )
+                        .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
+                        .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                        .rounding(egui::Rounding::same(10.0));
+                        if ui.add(btn).clicked() {
+                            self.view = view;
+                        }
                     }
-                }
-                if self.offline_now {
-                    ui.label(RichText::new("当前为离线模式（后台连不上，用本地知识库回答）").size(12.5).color(kit::C_RED));
+                    if self.offline_now {
+                        ui.label(RichText::new("当前为离线模式（后台连不上，用本地知识库回答）").size(12.5).color(kit::C_RED));
+                    }
+                });
+                ui.add_space(12.0);
+                kit::hline(ui);
+
+                if chat {
+                    let ms = monsters();
+                    if let Some(picked) = kit::monster_cards(ui, &self.assets, &ms, &self.cur) {
+                        if picked != self.cur {
+                            // 切换小妖：记录时刻，头像台做淡入过渡，并清掉上一只的推荐问
+                            self.switch_t = ui.input(|i| i.time);
+                            if let Some(st) = self.chats.get_mut(&picked) {
+                                st.suggestions.clear();
+                            }
+                            self.thinking = false;
+                        }
+                        self.cur = picked;
+                    }
+                    ui.add_space(8.0);
+                    let monster = monster_by_id(&self.cur);
+                    // 头像台直接落在页面米白上：只有一个圆框，外面没有卡片/底板。
+                    kit::avatar_stage2(
+                        ui,
+                        &self.assets,
+                        &monster,
+                        self.thinking,
+                        self.switch_t,
+                        if self.offline_now { Some("离线模式") } else { None },
+                    );
                 }
             });
-            ui.add_space(12.0);
-            kit::hline(ui);
 
-            match self.view {
-                View::Settings => {
+        if !chat {
+            // ② 设置页：单独一块滚动区，不涉及头像台。
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
                     if kit::conn_form(ui, &mut self.base_url, &mut self.token, &self.conn_status) {
                         let conn = ConnConfig {
                             base_url: self.base_url.trim().to_string(),
@@ -397,57 +432,45 @@ impl eframe::App for VisitorApp {
                             Err(e) => format!("已保存，但暂时连不上：{e}（聊天时会自动切离线模式）"),
                         };
                     }
+                });
+            });
+            return;
+        }
+
+        // ③ 底部固定区：推荐/快捷 chips + 输入行。先于 CentralPanel 声明，
+        //    这样中间的消息区吃掉剩余高度。
+        let cur = self.cur.clone();
+        let avatar = self.assets.avatar(&cur).cloned();
+        let mut action = None;
+        egui::TopBottomPanel::bottom("visitor-compose")
+            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 10.0)))
+            .show(ctx, |ui| {
+                if let Some(st) = self.chats.get_mut(&cur) {
+                    action = kit::chat_compose(ui, st, &self.seed_visitor, true);
                 }
-                View::Chat => {
-                    let ms = monsters();
-                    if let Some(picked) = kit::monster_cards(ui, &self.assets, &ms, &self.cur) {
-                        if picked != self.cur {
-                            // 切换小妖：记录时刻，头像台做淡入过渡，并清掉上一只的推荐问
-                            self.switch_t = ui.input(|i| i.time);
-                            if let Some(st) = self.chats.get_mut(&picked) {
-                                st.suggestions.clear();
-                            }
-                            self.thinking = false;
-                        }
-                        self.cur = picked;
-                    }
-                    ui.add_space(16.0);
-                    let monster = monster_by_id(&self.cur);
-                    // 头像台直接落在页面米白上：只有一个圆框，外面没有卡片/底板。
-                    kit::avatar_stage2(
+            });
+        match action {
+            Some(kit::ChatAction::Send(t)) => self.do_send(t),
+            Some(kit::ChatAction::Story) => self.do_story(),
+            Some(kit::ChatAction::Route) => self.do_route(),
+            None => {}
+        }
+
+        // ④ 中间：聊天消息区，自己滚动，头像台始终固定在上面。
+        egui::CentralPanel::default().show(ctx, |ui| {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(st) = self.chats.get_mut(&cur) {
+                    kit::chat_history(
                         ui,
-                        &self.assets,
-                        &monster,
+                        &format!("visitor-{}", cur),
+                        st,
+                        avatar.as_ref(),
                         self.thinking,
-                        self.switch_t,
-                        if self.offline_now { Some("离线模式") } else { None },
+                        12.0,
                     );
-                    ui.add_space(12.0);
-                    // 对话区仍是白色卡片（与头像台分开，避免给头像台垫底）。
-                    kit::card_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let avatar = self.assets.avatar(&self.cur).cloned();
-                        let mut action = None;
-                        if let Some(st) = self.chats.get_mut(&self.cur) {
-                            action = kit::chat_panel(
-                                ui,
-                                &format!("visitor-{}", self.cur),
-                                st,
-                                avatar.as_ref(),
-                                &self.seed_visitor,
-                                true,
-                                self.thinking,
-                            );
-                        }
-                        match action {
-                            Some(kit::ChatAction::Send(t)) => self.do_send(t),
-                            Some(kit::ChatAction::Story) => self.do_story(),
-                            Some(kit::ChatAction::Route) => self.do_route(),
-                            None => {}
-                        }
-                    });
                 }
-            }
+            });
         });
     }
 }

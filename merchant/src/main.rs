@@ -286,40 +286,76 @@ impl eframe::App for MerchantApp {
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
-            ui.horizontal(|ui| {
-                for (view, label) in [
-                    (View::Chat, "本店客服"),
-                    (View::Register, "雇小妖"),
-                    (View::Qa, "问答管理"),
-                    (View::Stats, "本店统计"),
-                    (View::Settings, "设置"),
-                ] {
-                    let selected = self.view == view;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(14.5)
-                            .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
-                    )
-                    .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
-                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                    .rounding(egui::Rounding::same(10.0));
-                    if ui.add(btn).clicked() {
-                        self.view = view;
+        let chat = self.view == View::Chat;
+
+        // ① 顶部固定区：页眉 / 页签（聊天页再加头像台），不随消息滚动。
+        egui::TopBottomPanel::top("merchant-top")
+            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 12.0)))
+            .show(ctx, |ui| {
+                kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
+                ui.horizontal(|ui| {
+                    for (view, label) in [
+                        (View::Chat, "本店客服"),
+                        (View::Register, "雇小妖"),
+                        (View::Qa, "问答管理"),
+                        (View::Stats, "本店统计"),
+                        (View::Settings, "设置"),
+                    ] {
+                        let selected = self.view == view;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(14.5)
+                                .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
+                        )
+                        .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
+                        .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                        .rounding(egui::Rounding::same(10.0));
+                        if ui.add(btn).clicked() {
+                            self.view = view;
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                kit::hline(ui);
+                if chat {
+                    // 头像台跟页眉一起固定在顶部
+                    self.view_chat(ui);
+                    // 本店数据没就绪时 view_chat 会画提示，此时不显示输入区
+                    if self.shop_full.is_none() {
+                        return;
                     }
                 }
             });
-            ui.add_space(12.0);
-            kit::hline(ui);
 
-            match self.view {
-                View::Settings => self.view_settings(ui),
-                View::Register => self.view_register(ui),
-                View::Chat => self.view_chat(ui),
-                View::Qa => self.view_qa(ui),
-                View::Stats => self.view_stats(ui),
-            }
+        if !chat {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    match self.view {
+                        View::Settings => self.view_settings(ui),
+                        View::Register => self.view_register(ui),
+                        View::Qa => self.view_qa(ui),
+                        View::Stats => self.view_stats(ui),
+                        View::Chat => {}
+                    }
+                });
+            });
+            return;
+        }
+
+        // shop 数据没加载好时，聊天页只画顶部提示，不铺输入区。
+        if self.shop_full.is_none() {
+            egui::CentralPanel::default().show(ctx, |_ui| {});
+            return;
+        }
+
+        // ② 底部固定区：快捷 chips + 输入行。
+        egui::TopBottomPanel::bottom("merchant-compose")
+            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 10.0)))
+            .show(ctx, |ui| self.view_chat_compose(ui));
+
+        // ③ 中间：消息区自己滚动，头像台始终固定在顶部。
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.view_chat_messages(ui);
         });
     }
 }
@@ -382,6 +418,7 @@ impl MerchantApp {
         };
         let monster = monster_by_id(&shop.monster);
         // 头像台直接落在页面米白上：只有一个圆框，外面没有卡片/底板。
+        // 它和上方页眉/页签一起在 TopBottomPanel::top 里固定，不随消息滚动。
         kit::avatar_stage2(
             ui,
             &self.assets,
@@ -390,24 +427,39 @@ impl MerchantApp {
             -1.0,
             Some(&format!("{} · 值班中", shop.name)),
         );
-        ui.add_space(12.0);
-        // 对话区仍是白色卡片（与头像台分开，避免给头像台垫底）。
+    }
+
+    /// 商家端聊天页的消息区（放在 CentralPanel 里自己滚动）。
+    fn view_chat_messages(&mut self, ui: &mut egui::Ui) {
+        let Some(shop) = self.shop_full.clone() else {
+            return;
+        };
+        self.ensure_shop_loaded();
+        // 头像台固定在顶部区；这里只负责消息流。
+        let avatar = self.assets.avatar(&shop.monster).cloned();
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let avatar = self.assets.avatar(&shop.monster).cloned();
-            let action = kit::chat_panel(
+            kit::chat_history(
                 ui,
                 &format!("shop-{}", shop.id),
-                &mut self.chat,
+                &self.chat,
                 avatar.as_ref(),
-                &shop.qa,
-                false,
                 self.thinking,
+                12.0,
             );
-            if let Some(kit::ChatAction::Send(t)) = action {
-                self.do_send(t);
-            }
         });
+    }
+
+    /// 商家端聊天页的输入区（放在底部固定面板里）。
+    fn view_chat_compose(&mut self, ui: &mut egui::Ui) {
+        let Some(shop) = self.shop_full.clone() else {
+            return;
+        };
+        if let Some(kit::ChatAction::Send(t)) =
+            kit::chat_compose(ui, &mut self.chat, &shop.qa, false)
+        {
+            self.do_send(t);
+        }
     }
 
     fn view_register(&mut self, ui: &mut egui::Ui) {

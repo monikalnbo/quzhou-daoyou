@@ -72,7 +72,46 @@
 
 DDD 每一层各是一个 Rust `dylib`：`sanguai_domain.dll`、`sanguai_application.dll`、
 `sanguai_infrastructure.dll`（Linux 下为 `libsanguai_*.so`）。三个 exe 链接这三个库，
-**分发形态 = 三个 exe + 若干 dll 放同一目录即可运行**，CI artifact 一起打包。
+**每个 exe 都要和这三个 dll 放在同一目录才能运行**，CI artifact 会为每个端各放一份。
+三个端的目录结构见下面「三端分发结构」。
+
+### 三端分发结构（从 Actions 下载的 artifact 长这样）
+
+artifact `SanXiaoYao-Windows` 解压后，**三个一级文件夹各装一个端**，每个文件夹都是
+「exe + 它运行所需的全部 dll + 一份怎么运行」的自包含组合：
+
+```
+SanXiaoYao-Windows/
+├── visitor/                     游客端
+│   ├── sanguai-visitor.exe
+│   ├── sanguai_domain.dll
+│   ├── sanguai_application.dll
+│   ├── sanguai_infrastructure.dll
+│   ├── std-<hash>.dll           ← Rust 标准库动态库（缺它起不来）
+│   └── 怎么运行.txt
+├── merchant/                    商家端
+│   ├── sanguai-merchant.exe
+│   ├── sanguai_domain.dll / sanguai_application.dll / sanguai_infrastructure.dll
+│   ├── std-<hash>.dll
+│   └── 怎么运行.txt
+├── server/                      后台
+│   ├── sanguai-server.exe
+│   ├── sanguai_domain.dll / sanguai_application.dll / sanguai_infrastructure.dll
+│   ├── std-<hash>.dll
+│   └── 怎么运行.txt
+├── assets/                      动画源视频 + 20 帧图（复现用）
+├── scripts/                     抽帧 / 资源清单脚本
+├── resource-manifest.txt        全部文件的 sha256 清单
+├── README.md
+└── README-WINDOWS-快速开始.md
+```
+
+- **每个文件夹都能单独拷走运行**：三份 dll 是同一批构建产物，内容一样，
+  只是为了让每个端各自目录自包含（`.cargo/config.toml` 的 `prefer-dynamic` +
+  `rpath $ORIGIN` 要求 dll 与 exe 同目录）。
+- **不要只拷 exe**：少了同目录的 dll 会弹「找不到 xxx.dll」。
+- 先启动 `server/sanguai-server.exe`，再按需打开 `visitor/` 或 `merchant/` 里的 exe；
+  游客端有离线兜底，不连后台也能用。
 
 注意：Rust 的 dylib 还会动态依赖工具链自带的 std 动态库
 （Windows `std-<hash>.dll` / Linux `libstd-<hash>.so`），分发时需一并放入同一目录
@@ -138,8 +177,10 @@ Windows 下把 `target/release` 里的三个 exe、三个 dll 与 `std-*.dll` �
 | 商家端 | `sanguai_merchant_db/`（连接配置、绑定店铺、本店聊天记录） |
 
 GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
-整 workspace 构建，并把三个 exe + 全部 dll（含 std dll）打成一个 artifact
-`SanXiaoYao-Windows` 上传。
+整 workspace 构建，把产物按端拆成 `visitor/`、`merchant/`、`server/` 三个一级文件夹
+（每个都带同一套 dll 与 std dll），连同资源与清单打成一个 artifact
+`SanXiaoYao-Windows` 上传。打包时会自检：任一端缺 exe / 三个业务 dll / std dll
+就直接让构建失败，不会上传残缺包。
 
 **Windows 用户不会命令行？** 先看 [`README-WINDOWS-快速开始.md`](README-WINDOWS-快速开始.md)：
 从 Actions 下载 artifact → 解压 → 双击哪个 exe → 防火墙放行 → 常见报错 → 彻底卸载，一步一句。
@@ -157,9 +198,12 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 
 ## 功能一览
 
-- **游客端**：三只小妖选聊（导览讲解 / 贴心答疑 / 夜班美食）；顶部头像台为深色舞台，
-  空闲时立绘轻微浮动、回复中按约 7fps 循环播放 20 帧动画、切换小妖有 0.45 秒淡入，
-  缺资源时自动降级为静态立绘或占位圆盘（不崩溃）；快捷提问 chips、无匹配时推荐问题、「讲个故事」、
+- **游客端**：三只小妖选聊（导览讲解 / 贴心答疑 / 夜班美食）；聊天页顶部固定一个
+  **圆形头像台**（直径 152、1px 金线描边、不填底，圆外直接是页面米白），
+  空闲时立绘轻微上下浮动、回复中在圆内按约 7fps 循环播放 20 帧动画、
+  切换小妖有 0.45 秒淡入，缺资源时圆内显示名字首字（不崩溃、不白屏；
+  `SANXIAOYAO_HIDE_ASSETS=1` 可复现）；消息区在头像台下方自己滚动，
+  窗口变矮时头像台不会被挤走；快捷提问 chips、无匹配时推荐问题、「讲个故事」、
   「三小妖打卡线」一键路线卡；离线模式自动兜底。
 - **商家端**：绑定本店后以本店知识答客；雇小妖注册（店名/类型/值班小妖/电话/老板五问，
   提交后自动绑定，问题生成占位答案）；问答管理增删改即时生效；本店今日咨询统计。

@@ -25,36 +25,46 @@
 
 ## 第 3 步：确认目录里该有哪些文件
 
-解压后打开的文件夹里，应该能看到这些东西（缺一个都先别运行）：
+解压后打开的文件夹里，会看到**三个子文件夹**，三个端一分为三：
 
-- 三个程序：
-  - `sanguai-server.exe`（后台，必须有）
-  - `sanguai-visitor.exe`（游客端）
-  - `sanguai-merchant.exe`（商家端）
-- 三个 DLL：`sanguai_domain.dll`、`sanguai_application.dll`、`sanguai_infrastructure.dll`
-- 一个工具链 DLL：`std-<一串字母数字>.dll`（名字不是固定的，有就行）
-- 资源与说明：
-  - `assets` 文件夹（里面是 `videos`、`frames-dujiao`、`frames-baibu`、`frames-yaguai`）
-  - `scripts` 文件夹
-  - `README.md`
-  - `README-WINDOWS-快速开始.md`（就是本文件）
-  - `resource-manifest.txt`（资源清单，带 sha256，可用来核对）
-- 可选：`vc_redist.x64.exe` 之类没有也不影响，缺运行库请按第 6 步处理。
+```
+SanXiaoYao-Windows\
+├── visitor\        游客端
+│   ├── sanguai-visitor.exe        ← 双击这个
+│   ├── sanguai_domain.dll
+│   ├── sanguai_application.dll
+│   ├── sanguai_infrastructure.dll
+│   ├── std-<一串字母数字>.dll       ← 工具链 dll，名字不固定，有就行
+│   └── 怎么运行.txt
+├── merchant\       商家端
+│   ├── sanguai-merchant.exe       ← 双击这个
+│   ├── （同样三个 dll + std dll + 怎么运行.txt）
+├── server\         后台
+│   ├── sanguai-server.exe         ← 双击这个
+│   ├── （同样三个 dll + std dll + 怎么运行.txt）
+├── assets\         （资源，复现用，不影响运行）
+├── scripts\
+├── resource-manifest.txt          （资源清单，带 sha256）
+├── README.md
+└── README-WINDOWS-快速开始.md      （就是本文件）
+```
 
-**关键：三个 exe 和所有 dll 必须在同一个文件夹里。**只拷 exe 出去是打不开的。
+**关键：每个文件夹里的 exe 只能配自己文件夹里的 dll。**
+只拷 exe 出去是打不开的；要单独拷走某一端，请把**整个子文件夹**（例如整个
+`visitor\`）一起拷。
 
 ## 第 4 步：先开后台，再开游客端 / 商家端
 
-1. 双击 `sanguai-server.exe`。
+1. 进 `server\` 文件夹，双击 `sanguai-server.exe`。
    - 会弹出一个「三小妖上岗 · 后台」窗口，同时在本机开 HTTP 服务，端口 **8642**。
    - **这个窗口不要关**，关了后台就停了。
    - 第一次运行时如果弹出 Windows 防火墙提示，见第 5 步。
-2. 再双击 `sanguai-visitor.exe` 打开游客端。
-3. 再双击 `sanguai-merchant.exe` 打开商家端。
+2. 进 `visitor\` 文件夹，双击 `sanguai-visitor.exe` 打开游客端。
+3. 进 `merchant\` 文件夹，双击 `sanguai-merchant.exe` 打开商家端。
 4. 三个窗口可以同时开着；后台必须始终开着，两端才连得上。
 
-> 只想让后台在后台跑、不显示窗口：在文件夹地址栏输入 `cmd` 回车，再执行
-> `sanguai-server.exe --headless`。这个黑色窗口同样不要关。
+> 只想让后台在后台跑、不显示窗口：在 `server\` 文件夹的地址栏输入 `cmd` 回车，
+> 再执行 `sanguai-server.exe --headless`。这个黑色窗口同样不要关。
 
 ## 第 5 步：放行 Windows 防火墙（局域网 / 手机访问才需要）
 
@@ -91,7 +101,9 @@
 ### 6.2 缺少 DLL（弹窗提示「找不到 xxx.dll」「由于找不到 std-xxx.dll」）
 
 1. 先确认你是**整个压缩包解压**的，不是只拖了 exe 出来。
-2. 确认 `sanguai_domain.dll`、`sanguai_application.dll`、`sanguai_infrastructure.dll`、`std-<一串字母数字>.dll` 都在 exe 旁边。
+2. 看报错的是哪个程序：是 `sanguai-server.exe` 就看 `server\`，其余类推。
+   确认这个子文件夹里 `sanguai_domain.dll`、`sanguai_application.dll`、
+   `sanguai_infrastructure.dll`、`std-<一串字母数字>.dll` 都和 exe 在一起。
 3. 如果提示缺 `VCRUNTIME140.dll` 或 `MSVCP140.dll`：到微软官网下载
    **Microsoft Visual C++ 2015-2022 Redistributable (x64)** 安装后重开。
 4. 仍然缺：删掉解压目录，重新解压一次（可能是解压不完整）。
@@ -110,9 +122,10 @@
 1. 关闭三个窗口（后台、游客端、商家端）。
 2. 打开任务管理器（`Ctrl + Shift + Esc`），在「详细信息」里结束所有
    `sanguai-server.exe`、`sanguai-visitor.exe`、`sanguai-merchant.exe`。
-3. 打开解压出来的文件夹，确认里面有 `sanguai_db`、`sanguai_visitor_db`、`sanguai_merchant_db`
-   三个数据文件夹（第一次运行后才会有）——聊天记录、店铺、配置都在这里。
-4. **直接删除整个程序文件夹**，数据一并删干净。
+3. 数据文件夹建在**程序所在的那个子文件夹里**（第一次运行后才会有）：
+   `server\sanguai_db`、`visitor\sanguai_visitor_db`、`merchant\sanguai_merchant_db`，
+   聊天记录、店铺、配置都在这里。
+4. **直接删除整个解压出来的 `SanXiaoYao-Windows` 文件夹**，三个子文件夹与数据一并删干净。
    （如果当初把数据目录改到了别处，请手动删除那三个文件夹。）
 5. 删除下载的 `SanXiaoYao-Windows.zip`。
 6. 如果第 5 步加过防火墙规则：按 `Win + R` 输入 `wf.msc` → 入站规则 →
@@ -122,12 +135,12 @@
 
 ---
 
-## 附：三端各自的数据目录（都在程序文件夹内）
+## 附：三端各自的数据目录（都在各自子文件夹内）
 
 | 程序 | 数据目录 | 删掉会怎样 |
 | --- | --- | --- |
-| 后台 | `sanguai_db` | 店铺、知识库、咨询记录、Token、AI 配置全部清空（恢复出厂） |
-| 游客端 | `sanguai_visitor_db` | 游客端连接设置、聊天记录清空 |
-| 商家端 | `sanguai_merchant_db` | 商家端连接设置、绑定店铺、本店聊天记录清空 |
+| 后台（`server\`） | `server\sanguai_db` | 店铺、知识库、咨询记录、Token、AI 配置全部清空（恢复出厂） |
+| 游客端（`visitor\`） | `visitor\sanguai_visitor_db` | 游客端连接设置、聊天记录清空 |
+| 商家端（`merchant\`） | `merchant\sanguai_merchant_db` | 商家端连接设置、绑定店铺、本店聊天记录清空 |
 
 只想「恢复出厂」不想卸载：关掉程序，删掉对应数据文件夹，再打开即可。

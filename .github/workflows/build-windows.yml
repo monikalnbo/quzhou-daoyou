@@ -22,20 +22,28 @@ jobs:
       - name: Build release (workspace)
         run: cargo build --release --workspace
 
-      # 分发形态：三个 exe + 若干 dll 放同一目录即可运行。
-      # 除三层库的 dll 外，Rust dylib 还依赖工具链的 std 动态库，
-      # 一并从工具链目录拷入（存在才拷）。
-      - name: Stage distribution files
+      # 分发形态：三个一级文件夹，每端自带 exe + 同一套 dll。
+      # 每个 exe 是独立入口，但都靠 prefer-dynamic + rpath $ORIGIN 加载同目录 dll，
+      # 所以 dll 必须与 exe 同目录；三份拷贝互不影响，任选一个文件夹拷走即可单独运行。
+      - name: Stage distribution files (three folders)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/sanguai-server.exe dist/
-          Copy-Item target/release/sanguai-visitor.exe dist/
-          Copy-Item target/release/sanguai-merchant.exe dist/
-          Copy-Item target/release/*.dll dist/ -ErrorAction SilentlyContinue
+          $ErrorActionPreference = "Stop"
+          foreach ($d in @("visitor", "merchant", "server")) {
+            New-Item -ItemType Directory -Force "dist/$d" | Out-Null
+          }
+          Copy-Item target/release/sanguai-visitor.exe   dist/visitor/
+          Copy-Item target/release/sanguai-merchant.exe  dist/merchant/
+          Copy-Item target/release/sanguai-server.exe    dist/server/
+
           $sysroot = rustc --print sysroot
           $stdDll = Get-ChildItem "$sysroot/lib/rustlib/*/lib/std-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($stdDll) { Copy-Item $stdDll.FullName dist/ }
+          if (-not $stdDll) { throw "找不到 Rust std 动态库 std-*.dll" }
+
+          foreach ($d in @("visitor", "merchant", "server")) {
+            Copy-Item target/release/*.dll "dist/$d/"
+            Copy-Item $stdDll.FullName "dist/$d/"
+          }
 
       # 资源随包：动画帧已 include_bytes! 编进 exe，这里再附带源视频、
       # 帧图目录、抽帧脚本，便于复现和核对，并生成 sha256 资源清单。
@@ -54,10 +62,48 @@ jobs:
           # 小白安装说明随包（阶段 3 验收要求：Windows 包里必须带这份文件）
           cp "README-WINDOWS-快速开始.md" dist/
           bash scripts/gen_resource_manifest.sh dist
+
+      # 每个文件夹里放一份「怎么运行」，并做一次硬性自检：
+      # 三个 exe、三个业务 dll、std dll 缺任何一个，构建直接失败。
+      - name: Per-folder run instructions + self-check
+        shell: bash
+        run: |
+          write_note() {
+            local dir="$1" app="$2" title="$3" body="$4"
+            {
+              printf '《三小妖上岗》%s\n' "$title"
+              printf '========================================\n\n'
+              printf '1. 双击 %s\n' "$app"
+              printf '2. 本文件夹里的 dll 必须和 %s 放在一起，不要单独拷走 exe。\n' "$app"
+              printf '   需要拷给别人时，整个 %s/ 文件夹一起拷。\n' "$dir"
+              printf '3. 首次运行若被 SmartScreen 拦截，点「更多信息 -> 仍要运行」。\n'
+              printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
+              printf '%s\n\n' "$body"
+              printf '全部三个端：visitor（游客端）、merchant（商家端）、server（后台）。\n'
+            } > "dist/$dir/怎么运行.txt"
+          }
+          write_note visitor  sanguai-visitor.exe  "游客端" $'给游客用的导览问答。可以离线用（后台连不上时自动用本地知识库）。\n不需要先启动后台也能打开。'
+          write_note merchant sanguai-merchant.exe "商家端" $'给小妖店主用的客服台。\n要先启动 server/ 里的后台，再绑定店铺；否则会提示连不上后台。'
+          write_note server   sanguai-server.exe   "后台（服务端）" $'先启动它，再打开游客端 / 商家端。\n默认监听 8642 端口；API 与数据都在这里。'
+
+          echo "==== 分发自检 ===="
+          fail=0
+          for t in visitor:sanguai-visitor merchant:sanguai-merchant server:sanguai-server; do
+            d="${t%%:*}"; exe="${t##*:}.exe"
+            [ -s "dist/$d/$exe" ] || { echo "MISSING dist/$d/$exe"; fail=1; }
+            [ -s "dist/$d/怎么运行.txt" ] || { echo "MISSING dist/$d/怎么运行.txt"; fail=1; }
+            for dll in sanguai_domain.dll sanguai_application.dll sanguai_infrastructure.dll; do
+              [ -s "dist/$d/$dll" ] || { echo "MISSING dist/$d/$dll"; fail=1; }
+            done
+            ls "dist/$d"/std-*.dll >/dev/null 2>&1 || { echo "MISSING dist/$d/std-*.dll"; fail=1; }
+          done
+          [ -s dist/resource-manifest.txt ] || { echo "MISSING dist/resource-manifest.txt"; fail=1; }
+          [ -s "dist/README-WINDOWS-快速开始.md" ] || { echo "MISSING dist/README-WINDOWS-快速开始.md"; fail=1; }
+          [ "$fail" = "0" ] || { echo "分发自检失败"; exit 1; }
           echo "---- dist ----"
-          find dist -type f | sort
-          echo "---- manifest (head) ----"
-          head -n 12 dist/resource-manifest.txt
+          find dist -maxdepth 2 -type f | sort
+          echo "---- 顶层 ----"
+          ls -1 dist
 
       - name: Upload exes + dlls
         uses: actions/upload-artifact@v4
