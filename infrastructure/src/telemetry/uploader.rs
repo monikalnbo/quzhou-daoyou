@@ -297,7 +297,7 @@ mod tests {
             let mut hits = 0;
             // 上限比 MAX_ATTEMPTS 多 2，保证客户端重试用完了这边还在听。
             while hits < 7 {
-                let Ok(mut s) = listener.accept() else { break };
+                let Ok((mut s, _peer)) = listener.accept() else { break };
                 // 读到请求头结束即可（body 不重要）。
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf);
