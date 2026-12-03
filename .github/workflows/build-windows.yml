@@ -155,10 +155,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           $found = Get-ChildItem "target/release/prefs_probe.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $found) { throw "找不到 prefs_probe.exe" }
-          # 动态链接：把 probe 放进 dist/visitor（那里已经备齐三层 dll 与 std dll）再跑。
-          Copy-Item $found.FullName "dist/visitor/prefs_probe.exe" -Force
-          $probe = (Resolve-Path "dist/visitor/prefs_probe.exe").Path
-          $appdir = (Resolve-Path "dist/visitor").Path
+          # 动态链接：probe 要和三层 dll、std dll 同目录才能起来。
+          # 单独建一个临时目录放它们（不要污染 dist/visitor，那里只许有 GUI 三件套）。
+          $rundir = Join-Path $env:RUNNER_TEMP "prefs-run"
+          New-Item -ItemType Directory -Force $rundir | Out-Null
+          Copy-Item $found.FullName (Join-Path $rundir "prefs_probe.exe") -Force
+          Copy-Item "dist/visitor/*.dll" $rundir -Force
+          $probe = (Resolve-Path (Join-Path $rundir "prefs_probe.exe")).Path
+          $appdir = (Resolve-Path $rundir).Path
           $cfg = Join-Path $env:RUNNER_TEMP "prefs-ci"
           New-Item -ItemType Directory -Force $cfg | Out-Null
           $env:SANXIAOYAO_CONFIG_DIR = $cfg
