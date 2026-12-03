@@ -88,8 +88,11 @@ pub const PAGE_MAX: f32 = 760.0;
 pub const HISTORY_W: f32 = 248.0;
 /// 设置抽屉宽度上限
 pub const DRAWER_W: f32 = 400.0;
-/// 宽窄断点：小于该宽度左侧历史自动收起成按钮
-pub const WIDE_MIN: f32 = 860.0;
+/// 宽窄断点：窗口窄于该值时左侧历史自动收起成左上角「☰ 历史」浮层。
+///
+/// 产品口径是 **900px**（不是按 `HISTORY_W + PAGE_MAX` 估的 860）：窗口拉到
+/// 899 就该是浮层，拉到 900 才回到并排两栏。窗口最小宽度是 720，仍是浮层。
+pub const WIDE_MIN: f32 = 900.0;
 /// 右下角设置按钮直径
 pub const FAB: f32 = 48.0;
 
@@ -1380,14 +1383,20 @@ pub fn chat_history(
 
 /// 推荐 chips + 快捷 chips + 输入行（不滚动，固定在聊天页底部）。
 ///
-/// `offline = true` 时整个输入区置灰、发送不可点，并在下面给一句明确说明
-/// （为什么发不出去 + 怎么恢复）。恢复在线后调用方传回 false，自动解除置灰。
+/// `monster_name` + `offline` 决定「现在还能不能发」，两者都会把输入区置灰、
+/// 并在下面给一句**说清是谁、为什么、什么时候恢复**的提示，而不是只让状态行变灰：
+///
+/// * `offline = true`：连不上后台 → 「当前连不上后台……」+ 怎么恢复；
+/// * 否则 `monster_name = Some(名字)`：这只小妖还在回复上一条 → 「{名字} 正回着上一条……」。
+///
+/// 置灰时函数强制返回 `None`，即使调用方漏判也发不出去。
 pub fn chat_compose(
     ui: &mut egui::Ui,
     state: &mut ChatState,
     _chips_qa: &[QaEntry],
     _show_tools: bool,
     offline: bool,
+    monster_name: Option<&str>,
 ) -> Option<ChatAction> {
     let mut action: Option<ChatAction> = None;
     if let Some((topic, sid)) = &state.last_meta {
@@ -1397,17 +1406,19 @@ pub fn chat_compose(
     }
     ui.add_space(SP2);
     // 首页输入区只放输入框；快捷语与工具入口收进设置抽屉，避免首页出现「找小妖问问」区块。
-    if offline {
+    if offline || monster_name.is_some() {
         ui.add_enabled_ui(false, |ui| {
             input_row(ui, state, &mut action);
         });
         // 置灰之后必须说清楚：为什么发不出去、怎么恢复。
         ui.add_space(SP1);
-        ui.label(
-            RichText::new("当前连不上后台，这句话发不出去。检查网络，或在右下角设置里确认后台地址后会自动恢复。")
-                .size(T_AUX)
-                .color(C_GOLD),
-        );
+        let hint = if offline {
+            "当前连不上后台，这句话发不出去。检查网络，或在右下角设置里确认后台地址后会自动恢复。"
+                .to_string()
+        } else {
+            format!("{} 正回着上一条，等它说完再问下一句。", monster_name.unwrap_or("小妖"))
+        };
+        ui.label(RichText::new(hint).size(T_AUX).color(C_GOLD));
         // 置灰状态下点发送也不该产生动作（add_enabled_ui 已经拦了，这里再兜一层）
         action = None;
     } else {
@@ -1515,7 +1526,7 @@ pub fn chat_panel(
         152.0
     };
     chat_history(ui, id_salt, state, avatar, thinking, bottom_h);
-    chat_compose(ui, state, chips_qa, show_tools, false)
+    chat_compose(ui, state, chips_qa, show_tools, false, None)
 }
 
 /// 推荐 chips + 快捷 chips 两行。

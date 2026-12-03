@@ -172,6 +172,9 @@ struct VisitorApp {
     drawer_focus_cycle: Option<bool>, // Some(shift) = 这一帧要挪焦点
     /// 抽屉内可聚焦控件的顺序清单（每帧按绘制顺序重建）。
     drawer_stops: Vec<egui::Id>,
+    /// 抽屉**打开前**焦点所在的控件 id。关抽屉时把焦点还给它（egui 0.29 的
+    /// `surrender_focus` 只清焦点不会自动回位，不记这里焦点就丢了）。
+    drawer_prev_focus: Option<egui::Id>,
     /// 窄窗口下左侧历史浮层的开合。
     hist_open: bool,
     /// 宽窗口下左侧历史栏的开合（Ctrl+B / 栏头按钮）。
@@ -356,6 +359,7 @@ impl VisitorApp {
             drawer_anim: 0.0,
             drawer_focus_cycle: None,
             drawer_stops: Vec::new(),
+            drawer_prev_focus: None,
             hist_open: false,
             side_open: true,
             hist_anim: 0.0,
@@ -556,7 +560,9 @@ impl VisitorApp {
 
     fn do_send(&mut self, text: String) {
         let text = text.trim().to_string();
-        if text.is_empty() || self.thinking {
+        // 空句 / 小妖正在回上一条 / 后台离线，三种情况都不发。
+        // 界面上输入区此时是置灰的，这里再兜一层，保证任何调用路径都发不出去。
+        if text.is_empty() || self.thinking || self.input_offline() {
             return;
         }
         let sess = self.cur_sess.clone();
@@ -711,7 +717,7 @@ impl VisitorApp {
             self.drawer_focus_cycle = Some(ctx.input(|i| i.modifiers.shift));
         }
         if comma {
-            self.toggle_drawer();
+            self.toggle_drawer(ctx);
         }
         if b {
             // 宽窗口折叠/展开左侧历史栏；窄窗口控制左上角浮层。
@@ -721,12 +727,12 @@ impl VisitorApp {
                 self.hist_open = !self.hist_open;
             }
         }
-        // ── Esc：按层级，先关最上面的那个；引导层必须选小妖，不响应 Esc ────
+        // ── Esc：按层级，一次只关最上面的那个；引导层必须选小妖，不响应 Esc ────
+        // 层级（上→下）：设置抽屉 > 窄窗历史浮层。
+        // 注意不要用两个独立 if：否则两层都开着时一次 Esc 全关掉，和「只关最上层」矛盾。
         if esc && !self.guide_open {
             if self.drawer_open {
-                self.drawer_open = false;
-                self.confirm_clear_chat = false;
-                self.confirm_clear_all = false;
+                self.close_drawer(ctx);
             } else if self.hist_open && ctx.screen_rect().width() < kit::WIDE_MIN {
                 self.hist_open = false;
             }
@@ -743,18 +749,44 @@ impl VisitorApp {
     }
 
     /// 打开设置时（无论是 FAB / 快捷键）统一清掉二次确认状态。
-    fn toggle_drawer(&mut self) {
-        self.drawer_open = !self.drawer_open;
+    fn toggle_drawer(&mut self, ctx: &egui::Context) {
+        if self.drawer_open {
+            self.close_drawer(ctx);
+            return;
+        }
+        // 开之前记下焦点落在哪个控件上：关抽屉时按原路还回去。
+        // 焦点在抽屉自己的控件里（上一轮没清干净）不记，免得把自己还给自己。
+        let prev = ctx.memory(|m| m.focused());
+        self.drawer_prev_focus = prev.filter(|id| !self.drawer_stops.contains(id));
+        self.drawer_open = true;
         self.confirm_clear_chat = false;
         self.confirm_clear_all = false;
         self.drawer_focus_cycle = None;
     }
 
+    /// 关抽屉的唯一入口：清二次确认状态，并把焦点还给打开前的控件。
+    ///
+    /// 之前 Esc / 点空白 / 点收起 / 发消息四条路径各自 `drawer_open = false`，
+    /// 焦点就留在了看不见的抽屉控件上。收敛到一个函数后行为一致。
+    fn close_drawer(&mut self, ctx: &egui::Context) {
+        self.drawer_open = false;
+        self.confirm_clear_chat = false;
+        self.confirm_clear_all = false;
+        self.drawer_focus_cycle = None;
+        if let Some(id) = self.drawer_prev_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
     /// 抽屉关掉后，如果焦点还停在抽屉里的控件上，释放掉（否则 Tab 会指向看不见的控件）。
+    ///
+    /// 焦点回位在 [`Self::close_drawer`] 里做（`drawer_prev_focus` 在那里就被取走），
+    /// 这里只剩「打开前本来就没有焦点」时的兜底释放。
     fn release_drawer_focus(&mut self, ctx: &egui::Context) {
         if self.drawer_open || self.drawer_stops.is_empty() {
             return;
         }
+        self.drawer_prev_focus = None;
         let stops = self.drawer_stops.clone();
         ctx.memory_mut(|m| {
             if let Some(cur) = m.focused() {
@@ -973,7 +1005,7 @@ impl VisitorApp {
                 let r = kit::mini_button(ui, "收起");
                 close_id = Some(r.id);
                 if r.clicked() {
-                    self.drawer_open = false;
+                    self.close_drawer(ui.ctx());
                 }
             });
             if let Some(id) = close_id {
@@ -1058,14 +1090,20 @@ impl VisitorApp {
                 }
 
                 // ── ② 找小妖问问：说明 + 整行快捷问 + 输入框 + 两个次操作 ────
+                //    这里也走同一个「能不能发」判断：离线 / 正回着上一条时置灰，
+                //    否则抽屉里能绕过首页输入区的置灰把话发出去。
                 kit::setting_group(ui, "找小妖问问", false);
+                let can_ask = !self.thinking && !self.input_offline();
                 ui.label(
-                    RichText::new(format!(
-                        "问{}点什么，发送后回到对话区。",
-                        monster_by_id(&self.cur).name
-                    ))
+                    RichText::new(if self.thinking {
+                        format!("{} 正回着上一条，说完再问。", monster_by_id(&self.cur).name)
+                    } else if self.input_offline() {
+                        "当前连不上后台，这里的快捷问也发不出去。".to_string()
+                    } else {
+                        format!("问{}点什么，发送后回到对话区。", monster_by_id(&self.cur).name)
+                    })
                     .size(kit::T_AUX)
-                    .color(kit::C_GREY),
+                    .color(if can_ask { kit::C_GREY } else { kit::C_GOLD }),
                 );
                 ui.add_space(kit::SP3);
                 let presets: Vec<String> = self
@@ -1082,8 +1120,12 @@ impl VisitorApp {
                         egui::vec2(full_w, kit::H_CTRL),
                         egui::Sense::click(),
                     );
-                    self.tab_stop(resp.id);
-                    if resp.hovered() {
+                    // 不能发的时候不登记 Tab 停靠点：否则焦点停在一个点了没反应的
+                    // 控件上，键盘用户会以为界面卡住。
+                    if can_ask {
+                        self.tab_stop(resp.id);
+                    }
+                    if resp.hovered() && can_ask {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         ui.painter().rect_filled(rect, kit::R_SM, kit::C_FILL_HOVER);
                     }
@@ -1098,47 +1140,55 @@ impl VisitorApp {
                         egui::Align2::LEFT_CENTER,
                         label,
                         egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
-                        kit::C_INK,
+                        if can_ask { kit::C_INK } else { kit::C_GREY },
                     );
-                    if resp.clicked() {
+                    if resp.clicked() && can_ask {
                         action = Some(kit::ChatAction::Send(q));
                     }
                 }
                 ui.add_space(kit::SP2);
-                let resp = ui.add_sized(
-                    [full_w, kit::H_CTRL],
-                    egui::TextEdit::singleline(&mut self.ask_input)
-                        .hint_text("或者直接写你想问的…")
-                        .margin(egui::vec2(kit::SP3, kit::SP2)),
-                );
-                self.tab_stop(resp.id);
-                let mut submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(kit::SP2);
-                let mut stop_ids = Vec::new();
-                ui.horizontal(|ui| {
-                    let r = kit::primary_button(ui, "发送", kit::C_TEAL);
-                    stop_ids.push(r.id);
-                    if r.clicked() {
-                        submit = true;
+                // 「能不能发」和首页输入区完全一致：置灰 + 提示已在上面那行说明，
+                // 这里把输入框和三个按钮一起禁用，点击不产生任何动作。
+                ui.add_enabled_ui(can_ask, |ui| {
+                    let resp = ui.add_sized(
+                        [full_w, kit::H_CTRL],
+                        egui::TextEdit::singleline(&mut self.ask_input)
+                            .hint_text("或者直接写你想问的…")
+                            .margin(egui::vec2(kit::SP3, kit::SP2)),
+                    );
+                    if can_ask {
+                        self.tab_stop(resp.id);
                     }
+                    let mut submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(kit::SP2);
-                    let r = kit::ghost_button(ui, "讲个故事");
-                    stop_ids.push(r.id);
-                    if r.clicked() {
-                        action = Some(kit::ChatAction::Story);
+                    let mut stop_ids = Vec::new();
+                    ui.horizontal(|ui| {
+                        let r = kit::primary_button(ui, "发送", kit::C_TEAL);
+                        stop_ids.push(r.id);
+                        if r.clicked() {
+                            submit = true;
+                        }
+                        ui.add_space(kit::SP2);
+                        let r = kit::ghost_button(ui, "讲个故事");
+                        stop_ids.push(r.id);
+                        if r.clicked() {
+                            action = Some(kit::ChatAction::Story);
+                        }
+                        let r = kit::ghost_button(ui, "打卡线");
+                        stop_ids.push(r.id);
+                        if r.clicked() {
+                            action = Some(kit::ChatAction::Route);
+                        }
+                    });
+                    if can_ask {
+                        for id in stop_ids {
+                            self.tab_stop(id);
+                        }
                     }
-                    let r = kit::ghost_button(ui, "打卡线");
-                    stop_ids.push(r.id);
-                    if r.clicked() {
-                        action = Some(kit::ChatAction::Route);
+                    if submit && !self.ask_input.trim().is_empty() {
+                        action = Some(kit::ChatAction::Send(self.ask_input.trim().to_string()));
                     }
                 });
-                for id in stop_ids {
-                    self.tab_stop(id);
-                }
-                if submit && !self.ask_input.trim().is_empty() {
-                    action = Some(kit::ChatAction::Send(self.ask_input.trim().to_string()));
-                }
 
                 // ── ③ 通用：音量 / 动画 / 后台连接 / 清空 ───────────────────
                 kit::setting_group(ui, "通用", false);
@@ -1266,7 +1316,7 @@ impl eframe::App for VisitorApp {
         // 都是带修饰键的组合或 Esc，不会和正常打字冲突（Ctrl+, 打不出逗号）。
         self.handle_shortcuts(ctx);
 
-        // 宽窄断点：< WIDE_MIN(860) 时左侧历史收起成左上角按钮，正文列吃满。
+        // 宽窄断点：< WIDE_MIN(900) 时左侧历史收起成左上角「☰ 历史」浮层，正文列吃满。
         // 最窄 720（窗口 min_inner_size）时，历史栏完全不占宽度。
         let wide = ctx.screen_rect().width() >= kit::WIDE_MIN;
 
@@ -1380,23 +1430,29 @@ impl eframe::App for VisitorApp {
                     kit::hline(ui);
                     ui.add_space(kit::SP2);
                     let offline = self.input_offline();
+                    // 「回复中」也算不可用：传小妖名进去，输入区置灰并写明是谁在回。
+                    let busy = if self.thinking { Some(monster.name.as_str()) } else { None };
                     if let Some(st) = self.chats.get_mut(&sess) {
-                        action = kit::chat_compose(ui, st, &self.seed_visitor, true, offline);
+                        action = kit::chat_compose(ui, st, &self.seed_visitor, true, offline, busy);
                     }
                 });
             });
         match action {
             Some(kit::ChatAction::Send(t)) => {
-                self.drawer_open = false;
+                // 别把焦点还回输入框：发送后正等着回复，焦点还回去反而像「还能打」。
+                self.drawer_prev_focus = None;
+                self.close_drawer(ctx);
                 self.ask_input.clear();
                 self.do_send(t);
             }
             Some(kit::ChatAction::Story) => {
-                self.drawer_open = false;
+                self.drawer_prev_focus = None;
+                self.close_drawer(ctx);
                 self.do_story()
             }
             Some(kit::ChatAction::Route) => {
-                self.drawer_open = false;
+                self.drawer_prev_focus = None;
+                self.close_drawer(ctx);
                 self.do_route()
             }
             None => {}
@@ -1442,6 +1498,11 @@ impl eframe::App for VisitorApp {
         if self.hist_anim > 0.001 {
             let w = kit::HISTORY_W.min(screen.width() - kit::SP7);
             let x = screen.left() - w + w * self.hist_anim;
+            // 浮层当前实际占的屏幕矩形：点「它外面」的空白就收起。
+            let overlay_rect = egui::Rect::from_min_size(
+                egui::pos2(x, screen.top()),
+                egui::vec2(w, screen.height()),
+            );
             let mut picked = None;
             let mut deleted = None;
             let mut fresh = false;
@@ -1501,15 +1562,30 @@ impl eframe::App for VisitorApp {
                 self.open_session(id);
                 self.hist_open = false;
             }
+            // 点浮层外面的空白处收起。点左缘（浮层还在滑出、没铺满历史栏宽度）
+            // 的时候也能关。
+            //
+            // 用「这一帧新产生的点击」而不是 `pointer.any_click()`：后者会把
+            // 鼠标按下算进来，浮层刚被 ☰ 按钮打开的那一帧会拿左上角按钮的点击
+            // 把自己立刻关掉。
+            let profile = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
+            let pos = ctx.input(|i| i.pointer.interact_pos());
+            if profile {
+                if let Some(p) = pos {
+                    let inside = overlay_rect.expand2(egui::vec2(kit::SP2, 0.0)).contains(p);
+                    let over_fab = !narrow && p.y >= screen.bottom() - kit::FAB - kit::SP6;
+                    if !inside && !over_fab {
+                        self.hist_open = false;
+                    }
+                }
+            }
         }
 
         // ⑥ 抽屉打开时：主区压暗（全屏 scrim，顺带吃掉误触主区的点击）。
         //    放在抽屉之前声明，保证抽屉画在它上面（Order::Foreground > Middle）。
         if self.drawer_anim > 0.001 {
             if kit::scrim(ctx, self.drawer_anim) {
-                self.drawer_open = false;
-                self.confirm_clear_chat = false;
-                self.confirm_clear_all = false;
+                self.close_drawer(ctx);
             }
         }
 
@@ -1522,7 +1598,7 @@ impl eframe::App for VisitorApp {
             ))
             .show(ctx, |ui| {
                 if kit::settings_fab(ui, self.drawer_open) {
-                    self.toggle_drawer();
+                    self.toggle_drawer(ctx);
                 }
             });
 
@@ -1546,16 +1622,19 @@ impl eframe::App for VisitorApp {
                 });
             match drawer_action {
                 Some(kit::ChatAction::Send(t)) => {
-                    self.drawer_open = false;
+                    self.drawer_prev_focus = None;
+                    self.close_drawer(ctx);
                     self.ask_input.clear();
                     self.do_send(t);
                 }
                 Some(kit::ChatAction::Story) => {
-                    self.drawer_open = false;
+                    self.drawer_prev_focus = None;
+                    self.close_drawer(ctx);
                     self.do_story()
                 }
                 Some(kit::ChatAction::Route) => {
-                    self.drawer_open = false;
+                    self.drawer_prev_focus = None;
+                    self.close_drawer(ctx);
                     self.do_route()
                 }
                 None => {}
