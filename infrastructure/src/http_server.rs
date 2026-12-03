@@ -140,6 +140,7 @@ async fn request_handoff(
             "转人工需要 session_id 和 shop_id".to_string(),
         ));
     }
+    let client_ts = req.client_ts.unwrap_or_else(now_ms);
     let ticket = HandoffTicket {
         ticket_id: format!("t-{}", now_ms()),
         status: "pending".to_string(),
@@ -160,12 +161,17 @@ async fn request_handoff(
         format!("新工单 {} 店铺={}", ticket.ticket_id, ticket.shop_id),
     );
     // 埋点旁路：只记结构化字段，队列满/未初始化都会静默忽略，不影响请求。
-    crate::telemetry::track(EventProps::HandoffToHumanRequested(
-        HandoffToHumanRequestedProps {
+    // 漏斗串联：顶层 session_id / ts 用客户端的，分析按同一 session_id 还原顺序。
+    crate::telemetry::track_in_session(
+        EventProps::HandoffToHumanRequested(HandoffToHumanRequestedProps {
             role: "visitor".to_string(),
             shop_id: ticket.shop_id.clone(),
-        },
-    ));
+            session_id: ticket.session_id.clone(),
+            ts: client_ts,
+        }),
+        &ticket.session_id,
+        client_ts,
+    );
     Ok(Json(ticket))
 }
 
@@ -203,11 +209,18 @@ async fn accept_handoff(
     t.status = "accepted".to_string();
     let out = t.clone();
     crate::applog::info("转人工", format!("工单已接受 {}", out.ticket_id));
-    // 埋点旁路：商家接受工单。
-    crate::telemetry::track(EventProps::HandoffAccepted(HandoffAcceptedProps {
-        ticket_id: out.ticket_id.clone(),
-        shop_id: out.shop_id.clone(),
-    }));
+    // 埋点旁路：商家接受工单；漏斗串联用客户端的 session_id。
+    let ts = now_ms();
+    crate::telemetry::track_in_session(
+        EventProps::HandoffAccepted(HandoffAcceptedProps {
+            ticket_id: out.ticket_id.clone(),
+            shop_id: out.shop_id.clone(),
+            session_id: out.session_id.clone(),
+            ts,
+        }),
+        &out.session_id,
+        ts,
+    );
     Ok(Json(out))
 }
 
@@ -813,10 +826,17 @@ async fn support_claim(
     };
     match st.support.claim(&parsed.session_id, &caller) {
         Ok(v) => {
-            crate::telemetry::track(EventProps::HandoffAccepted(HandoffAcceptedProps {
-                ticket_id: v.ticket_id.clone(),
-                shop_id: v.shop_id.clone(),
-            }));
+            let ts = now_ms();
+            crate::telemetry::track_in_session(
+                EventProps::HandoffAccepted(HandoffAcceptedProps {
+                    ticket_id: v.ticket_id.clone(),
+                    shop_id: v.shop_id.clone(),
+                    session_id: v.session_id.clone(),
+                    ts,
+                }),
+                &v.session_id,
+                ts,
+            );
             Json(v).into_response()
         }
         Err(e) => api_err(e),
@@ -853,10 +873,16 @@ async fn support_reply(
     };
     match st.support.reply(&session_id, &caller, &parsed.text) {
         Ok(r) => {
-            crate::telemetry::track(EventProps::SupportReplySent(SupportReplySentProps {
-                session_id: session_id.clone(),
-                length: r.text.chars().count() as u64,
-            }));
+            let ts = now_ms();
+            crate::telemetry::track_in_session(
+                EventProps::SupportReplySent(SupportReplySentProps {
+                    session_id: session_id.clone(),
+                    length: r.text.chars().count() as u64,
+                    ts,
+                }),
+                &session_id,
+                ts,
+            );
             Json(r).into_response()
         }
         Err(e) => api_err(e),
@@ -1151,12 +1177,18 @@ async fn support_request_handler(
         &req.message,
     ) {
         Ok(v) => {
-            crate::telemetry::track(EventProps::HandoffToHumanRequested(
-                HandoffToHumanRequestedProps {
+            // 漏斗串联：顶层 session_id 用游客端的会话键，ts 用客户端点「转人工」的时刻。
+            let ts = req.client_ts.unwrap_or_else(now_ms);
+            crate::telemetry::track_in_session(
+                EventProps::HandoffToHumanRequested(HandoffToHumanRequestedProps {
                     role: req.channel.unwrap_or_else(|| "visitor".to_string()),
                     shop_id: v.shop_id.clone(),
-                },
-            ));
+                    session_id: v.session_id.clone(),
+                    ts,
+                }),
+                &v.session_id,
+                ts,
+            );
             Json(v).into_response()
         }
         Err(e) => api_err(e),

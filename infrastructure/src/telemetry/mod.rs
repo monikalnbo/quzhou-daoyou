@@ -93,6 +93,16 @@ pub fn track(props: EventProps) {
     }
 }
 
+/// 记一条**漏斗串联**事件：事件行顶层 `session_id` / `ts` 用调用方给的值。
+///
+/// 服务端补记客户端漏斗事件（转人工 / 接单 / 回复 / 会话结束）时用：服务端进程的
+/// 会话 id 和客户端无关，分析要按客户端的 `session_id` + 时间排序还原顺序。
+pub fn track_in_session(props: EventProps, session_id: &str, ts: i64) {
+    if let Some(t) = global() {
+        t.track_in_session(props, session_id, ts);
+    }
+}
+
 /// 退出前调用：落盘刷盘 + 尽量发一次上报。
 pub fn shutdown() {
     if let Some(t) = global() {
@@ -210,10 +220,15 @@ impl Telemetry {
 
     /// 记一条事件：落本地 + （开关打开时）进上报缓冲。永不 panic。
     pub fn track(&self, props: EventProps) {
+        self.track_in_session(props, &self.session_id, now_ms());
+    }
+
+    /// 记一条事件，但顶层 `session_id` / `ts` 用调用方给的值（漏斗串联用）。
+    pub fn track_in_session(&self, props: EventProps, session_id: &str, ts: i64) {
         let ev = TelemetryEvent::build(
             &props,
-            now_ms(),
-            &self.session_id,
+            ts,
+            session_id,
             &self.pseudo_id,
             &self.app_version,
         );

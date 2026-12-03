@@ -55,14 +55,14 @@
 | `role_select` | 切换 / 首次选中小妖（相同角色不重复记） | `role`, `previous` |
 | `chat_send` | 用户发出消息 | `role`, `channel`, `length`, `offline` |
 | `chat_reply_received` | 收到一答 | `role`, `source`(ai/local), `length`, `latency_ms`, `offline` |
-| `handoff_to_human_requested` | 游客请求转人工 | `role`, `shop_id` |
-| `handoff_accepted` | 商家接受工单 | `ticket_id`, `shop_id` |
-| `merchant_reply_sent` | 商家发出回复 | `shop_id`, `length` |
-| `session_end` | 会话结束（切换角色 / 清空 / 删除当前会话） | `reason`, `rounds`, `duration_ms` |
+| `handoff_to_human_requested` | 游客请求转人工 | `role`, `shop_id`, `session_id`, `ts` |
+| `handoff_accepted` | 商家接受工单 | `ticket_id`, `shop_id`, `session_id`, `ts` |
+| `merchant_reply_sent` | 商家发出回复 | `shop_id`, `length`, `session_id`(商家端店铺问答为空串), `ts` |
+| `session_end` | 会话结束（切换角色 / 清空 / 删除当前会话） | `reason`, `rounds`, `duration_ms`, `session_id` |
 | `api_error` | 后台接口调用失败（含离线兜底） | `endpoint`, `method`, `status`, `code` |
 | `app_error` | 程序内部错误 | `module`, `kind` |
 | `support_login` | 客服端登录（成功 / 失败） | `site`=`support`, `outcome`=`ok`/`fail`（**不记录密码**） |
-| `support_reply_sent` | 客服发出回复 | `session_id`, `length`（**不记录回复内容**） |
+| `support_reply_sent` | 客服发出回复 | `session_id`, `length`, `ts`（**不记录回复内容**） |
 | `support_session_requeued` | 接单超时 / 客服离线，会话自动退回队列 | `session_id`, `reason`=`offline`/`timeout` |
 | `order_created` | 创建订单 | `order_id`, `plan_id`, `amount_cents`(整数分) |
 | `order_paid` | 订单支付成功（含幂等重复回调） | `order_id`, `plan_id`, `amount_cents`, `channel`, `credited` |
@@ -75,6 +75,24 @@
 - `source` 取值：`ai` / `local`。
 - `session_end.reason` 取值：`role_switch` / `user_clear` / `delete_session`。
 - 属性结构体在 `telemetry/event.rs`，字段类型用 `serde` 序列化，不允许出现自由文本。
+
+### 漏斗串联（商业化分析）的 join key
+
+转人工漏斗的四步——`handoff_to_human_requested` → `handoff_accepted` →
+`support_reply_sent` → `session_end`——由**游客端会话 id**串起来：
+
+- 游客端会话 id（`sess-<秒数>`）既是事件顶层的 `session_id`，也原样作为
+  `session_key` / `session_id` 发到 `/v1/support/request`、`/v1/support/{id}/reply`
+  等接口；服务端补记漏斗事件时用 `telemetry::track_in_session(props, session_id, ts)`
+  把**客户端的**会话 id / 时刻写进事件（而不是服务端进程自己的会话 id / 处理时刻）。
+- 为此五个漏斗事件的 `props` 里也冗余带了 `session_id` 和 `ts`（`session_end`
+  只冗余 `session_id`，时刻就是顶层 `ts`）：
+  事件顶层 `session_id` 用于分组，`props.ts` 用于排序。
+- 服务端转人工接口（`HandoffRequest` / `SupportHandoffRequest`）新增可选字段
+  `client_ts`（UTC 毫秒）：游客点「转人工」的**真实时刻**由客户端带上，服务端
+  补记时用它，避免用服务端处理时刻导致首响时长算错。
+- 还原方式：按 `event.session_id` 分组、按 `event.ts` 升序，即得到同一段会话的
+  完整时间线。回归测试见 `infrastructure/tests/funnel_order.rs`。
 
 单元测试 `event::tests` 会断言：19 个事件名齐全、全部 snake_case、字段完整、
 `user_pseudo_id` 是 36 字符 UUID 形状。

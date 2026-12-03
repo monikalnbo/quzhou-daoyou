@@ -234,6 +234,9 @@ pub struct HandoffRequest {
     pub channel: Option<String>,
     /// 触发原因（简短枚举，不放聊天原文）
     pub reason: Option<String>,
+    /// 客户端发起时刻（UTC 毫秒），服务端补记埋点时用。
+    #[serde(default)]
+    pub client_ts: Option<i64>,
 }
 
 /// 人工工单。
@@ -482,6 +485,10 @@ pub struct SupportHandoffRequest {
     /// 最近一条消息摘要（截断后展示，不是全文归档）
     #[serde(default)]
     pub message: String,
+    /// 客户端点击「转人工」的时刻（UTC 毫秒）。服务端补记埋点时用它，
+    /// 这样漏斗事件的时间就是游客真实发起的时间，而不是服务端处理的时间。
+    #[serde(default)]
+    pub client_ts: Option<i64>,
 }
 
 /// 回复成功返回（SEQ 供游客端增量拉取）。

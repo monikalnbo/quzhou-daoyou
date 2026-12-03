@@ -122,7 +122,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -156,6 +156,25 @@ jobs:
           # 现在文件里共 11 个用例（含本轮新增的「游客端调不到管理接口」「游客白名单」）。
           if ($n -lt 11) { throw "客服/计费测试只跑了 $n 个，少于预期的 11 个" }
           Write-Host "客服/计费集成测试通过：$n 个"
+
+      # 商业化漏斗串联（用户第 1 条）：真起服务 + 真 HTTP 请求 + 真落盘，
+      # 断言 handoff_to_human_requested → handoff_accepted → support_reply_sent →
+      # session_end 能在**同一个 session_id** 下按 ts 升序还原，且别的会话不串进来。
+      # 这一步同时验证了服务端补记事件依赖的 `telemetry::init` 在测试进程里真的生效
+      # （没初始化时事件会被静默丢弃，这里会直接断言失败）。
+      - name: Funnel ordering (shared session_id, real HTTP)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test funnel_order --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "漏斗串联测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "漏斗串联测试只跑了 $n 个" }
+          Write-Host "漏斗串联测试通过：$n 个"
 
       # 真实运行自检：从分发包里各启动一次四个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。

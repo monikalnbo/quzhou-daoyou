@@ -272,10 +272,18 @@ impl SupportApp {
         }
         match self.client().reply(&id, &text) {
             Ok(_) => {
-                telemetry::track(EventProps::SupportReplySent(SupportReplySentProps {
-                    session_id: id.clone(),
-                    length: text.chars().count() as u64,
-                }));
+                let ts = now_ms();
+                // 漏斗串联：顶层 session_id 用客服正在回复的那个会话 id，
+                // 与游客端转人工记的事件同一个值。
+                telemetry::track_in_session(
+                    EventProps::SupportReplySent(SupportReplySentProps {
+                        session_id: id.clone(),
+                        length: text.chars().count() as u64,
+                        ts,
+                    }),
+                    &id,
+                    ts,
+                );
                 self.reply_text.clear();
                 self.conv_status.clear();
                 self.refresh_conv();
@@ -775,6 +783,14 @@ fn state_color(state: &str) -> egui::Color32 {
         "closed" => kit::C_GREY,
         _ => kit::C_INK,
     }
+}
+
+/// UTC 毫秒（漏斗事件的 props.ts）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn wait_text(ms: i64) -> String {

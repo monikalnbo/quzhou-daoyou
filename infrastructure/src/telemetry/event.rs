@@ -169,22 +169,46 @@ pub struct ChatReplyReceivedProps {
     pub offline: bool,
 }
 
+// ---- 转人工漏斗：顶层字段 + 漏斗串联字段 ----
+//
+// `ts` 与 `session_id` 是给漏斗串联用的冗余字段：事件行顶层本来就有这两个字段，
+// 但不同端 / 不同进程各自写顶层 `ts`、`session_id`，服务端补记的事件没法知道
+// 「游客端是在哪一刻、哪个客户端会话里发起的」。所以漏斗相关事件的 `props` 里
+// 再带一份：
+// * 客户端自己产生的事件（游客端 / 商家端 / 客服端）填**本地时间**与**本地会话 id**；
+// * 服务端补记的事件填**客户端请求带来的 ts**（见 `ReqId`，请求到达时间）与
+//   **客户端会话 id**（转人工请求里的 session_key / session_id）。
+// 分析时按 `props.session_id` 分组、`props.ts` 排序，就能把同一条会话的
+// handoff_requested → handoff_accepted → support_reply_sent → session_end 还原顺序。
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct HandoffToHumanRequestedProps {
     pub role: String,
     pub shop_id: String,
+    /// 客户端本地会话 id（服务端补记时取请求里的会话 id）
+    pub session_id: String,
+    /// 客户端时间（UTC 毫秒）
+    pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct HandoffAcceptedProps {
     pub ticket_id: String,
     pub shop_id: String,
+    /// 客户端本地会话 id
+    pub session_id: String,
+    /// 客户端时间（UTC 毫秒）
+    pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct MerchantReplySentProps {
     pub shop_id: String,
     pub length: u64,
+    /// 商家端本地会话 id（没有的话为空串）
+    pub session_id: String,
+    /// 商家端时间（UTC 毫秒）
+    pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -193,6 +217,8 @@ pub struct SessionEndProps {
     pub reason: String,
     pub rounds: u64,
     pub duration_ms: u64,
+    /// 结束的是哪个客户端会话（用户清空 / 删除会话时有值）
+    pub session_id: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -230,6 +256,8 @@ pub struct SupportReplySentProps {
     pub session_id: String,
     /// 回复字数（不记录内容）
     pub length: u64,
+    /// 回复时刻（UTC 毫秒）
+    pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

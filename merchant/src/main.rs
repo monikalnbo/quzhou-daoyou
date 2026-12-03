@@ -432,6 +432,14 @@ fn monster_name(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// UTC 毫秒（漏斗事件的 props.ts）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 impl eframe::App for MerchantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
@@ -756,6 +764,9 @@ impl MerchantApp {
                                     MerchantReplySentProps {
                                         shop_id: shop_id.clone(),
                                         length: qa.a.chars().count() as u64,
+                                        // 商家端这条是「店铺问答」编辑，不属于某一段游客会话。
+                                        session_id: String::new(),
+                                        ts: now_ms(),
                                     },
                                 ));
                                 self.qa_status = "已保存到后台，本店客服即时生效。".to_string();

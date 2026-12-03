@@ -323,6 +323,14 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// UTC 毫秒（漏斗事件的 props.ts，与服务端补记的时间同一基准）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 impl VisitorApp {
     fn new(ctx: &egui::Context) -> Self {
         let store = LocalStore::open("sanguai_visitor_db");
@@ -634,7 +642,7 @@ impl VisitorApp {
         if monster == self.cur {
             return;
         }
-        self.track_session_end("role_switch");
+        self.track_session_end("role_switch", &self.cur_sess);
         if let Some(meta) = self.history.iter().find(|m| m.monster == monster).cloned() {
             self.cur_sess = meta.id;
             let previous = std::mem::replace(&mut self.cur, monster.clone());
@@ -660,21 +668,27 @@ impl VisitorApp {
     }
 
     /// 埋点：一段对话结束（清空 / 换小妖 / 删会话 / 退出窗口）。
-    fn track_session_end(&self, reason: &str) {
+    /// `sess` 是结束的那段客户端会话：顶层 session_id 用它，漏斗才能串到转人工。
+    fn track_session_end(&self, reason: &str, sess: &str) {
         let (rounds, duration_ms) = telemetry::global()
             .map(|t| (t.rounds(), t.uptime_ms()))
             .unwrap_or((0, 0));
-        telemetry::track(EventProps::SessionEnd(SessionEndProps {
-            reason: reason.to_string(),
-            rounds,
-            duration_ms,
-        }));
+        telemetry::track_in_session(
+            EventProps::SessionEnd(SessionEndProps {
+                reason: reason.to_string(),
+                rounds,
+                duration_ms,
+                session_id: sess.to_string(),
+            }),
+            sess,
+            now_ms(),
+        );
     }
 
     fn clear_current(&mut self) {
         let sess = self.cur_sess.clone();
         let monster = self.cur.clone();
-        self.track_session_end("user_clear");
+        self.track_session_end("user_clear", &sess);
         if let Some(st) = self.chats.get_mut(&sess) {
             st.msgs = vec![ChatMessage {
                 role: Role::Bot,
@@ -690,11 +704,8 @@ impl VisitorApp {
     }
 
     fn clear_all(&mut self) {
-        telemetry::track(EventProps::SessionEnd(SessionEndProps {
-            reason: "user_clear".to_string(),
-            rounds: telemetry::global().map(|t| t.rounds()).unwrap_or(0),
-            duration_ms: telemetry::global().map(|t| t.uptime_ms()).unwrap_or(0),
-        }));
+        let sess = self.cur_sess.clone();
+        self.track_session_end("user_clear", &sess);
         for meta in &self.history {
             self.store.put(&format!("chat:visitor:{}", meta.id), &Vec::<ChatMessage>::new());
         }
@@ -723,21 +734,32 @@ impl VisitorApp {
             st.suggestions.clear();
         }
         self.save_chat(&sess);
-        telemetry::track(EventProps::ChatSend(ChatSendProps {
-            role: "visitor".to_string(),
-            channel: "visitor".to_string(),
-            length: text.chars().count() as u64,
-            offline: false,
-        }));
+        // 漏斗串联：chat_send / handoff_to_human_requested 都记在游客端当前会话上，
+        // 顶层 session_id = self.cur_sess，这样同一段对话的顺序能还原。
+        telemetry::track_in_session(
+            EventProps::ChatSend(ChatSendProps {
+                role: "visitor".to_string(),
+                channel: "visitor".to_string(),
+                length: text.chars().count() as u64,
+                offline: false,
+            }),
+            &sess,
+            now_ms(),
+        );
         // 埋点旁路：访客话里明确要人工（含「人工/真人/找老板」），
         // 访客端不知道店铺 id，这里留空，服务端收到转人工请求时会带真实 shop_id。
         if text.contains("人工") || text.contains("真人") || text.contains("找老板") {
-            telemetry::track(EventProps::HandoffToHumanRequested(
-                HandoffToHumanRequestedProps {
+            let ts = now_ms();
+            telemetry::track_in_session(
+                EventProps::HandoffToHumanRequested(HandoffToHumanRequestedProps {
                     role: "visitor".to_string(),
                     shop_id: String::new(),
-                },
-            ));
+                    session_id: sess.clone(),
+                    ts,
+                }),
+                &sess,
+                ts,
+            );
         }
         self.maybe_request_human(&sess, &text);
         self.thinking = true;
@@ -865,6 +887,9 @@ impl VisitorApp {
                 channel: Some("visitor".to_string()),
                 visitor_pseudo: pseudo,
                 message: summary,
+                // 服务端补记 handoff_to_human_requested 时用这个时刻，
+                // 保证漏斗时间线是游客真实发起的时间。
+                client_ts: Some(now_ms()),
             };
             let client = VisitorClient::new(&conn);
             match client.support_request(&req) {
@@ -1257,7 +1282,7 @@ impl VisitorApp {
     /// 删的是当前会话时，自动落到剩余最新的一条（没有就新建一个）。
     fn delete_session(&mut self, id: &str) {
         if self.cur_sess == id {
-            self.track_session_end("user_clear");
+            self.track_session_end("user_clear", id);
         }
         self.store.put(&format!("chat:visitor:{id}"), &Vec::<ChatMessage>::new());
         self.store.put(&format!("session:visitor:{id}"), &String::new());
