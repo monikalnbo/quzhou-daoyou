@@ -117,7 +117,7 @@ fn start_server(tag: &str) -> TestServer {
 fn get(addr: &str, path: &str) -> (u16, serde_json::Value) {
     do_read(
         ureq::get(&format!("http://{addr}{path}"))
-            .set("X-App-Token", TOKEN)
+            .set("X-App-Token", DEFAULT_TOKEN)
             .call(),
     )
 }
@@ -125,7 +125,7 @@ fn get(addr: &str, path: &str) -> (u16, serde_json::Value) {
 fn get_support(addr: &str, path: &str, token: &str) -> (u16, serde_json::Value) {
     do_read(
         ureq::get(&format!("http://{addr}{path}"))
-            .set("X-App-Token", TOKEN)
+            .set("X-App-Token", DEFAULT_TOKEN)
             .set("X-Support-Token", token)
             .call(),
     )
@@ -134,7 +134,7 @@ fn get_support(addr: &str, path: &str, token: &str) -> (u16, serde_json::Value) 
 fn post(addr: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
     do_read(
         ureq::post(&format!("http://{addr}{path}"))
-            .set("X-App-Token", TOKEN)
+            .set("X-App-Token", DEFAULT_TOKEN)
             .send_json(body),
     )
 }
@@ -142,7 +142,7 @@ fn post(addr: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Va
 fn post_support(addr: &str, path: &str, token: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
     do_read(
         ureq::post(&format!("http://{addr}{path}"))
-            .set("X-App-Token", TOKEN)
+            .set("X-App-Token", DEFAULT_TOKEN)
             .set("X-Support-Token", token)
             .send_json(body),
     )
