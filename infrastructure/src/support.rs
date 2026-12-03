@@ -1008,10 +1008,14 @@ impl BillingStore {
                 order.status = OrderState::Paid;
                 order.paid_ms = Some(now);
                 order.credited = true;
-                // 升级到订单里的套餐（额度重置语义：换套餐即按新套餐上限重新计）。
-                g.plan_id = order.plan_id.clone();
-                g.quota_used = 0;
+                // 先把订单的视图和套餐取出来（此时对 g.orders 的可变借用到此结束），
+                // 再去改 g 上的套餐/额度字段。MutexGuard 的 DerefMut 借的是整个 g，
+                // 先算 view 再改字段，否则会报 E0499（run 47122922192 实测）。
                 let view = order.view();
+                let next_plan = order.plan_id.clone();
+                // 升级到订单里的套餐（额度重置语义：换套餐即按新套餐上限重新计）。
+                g.plan_id = next_plan;
+                g.quota_used = 0;
                 return Ok((view, true));
             }
             other => {
