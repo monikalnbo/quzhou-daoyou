@@ -284,20 +284,34 @@ mod tests {
         use std::io::{Read, Write as IoWrite};
         use std::net::TcpListener;
 
+        // 服务端**只监听一个端口**，用一个小状态机决定每次连接回什么：
+        // 第 1 次 500（模拟后台故障），之后都是 200（模拟恢复）。
+        //
+        // 踩过的坑（run 47136976406）：Windows 上连续两笔立刻重连时，偶尔会吃到
+        // `WSAECONNREFUSED`（目标机器主动拒绝）。那条是**产品代码里真实会遇到的**
+        // 传输层失败，`send_with_retry` 本来就会重试，所以这里让服务端多接几笔，
+        // 断言的是「重试之后最终成功」而不是「第二笔一定连得上」。
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let mut hits = 0;
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { break };
+            // 上限比 MAX_ATTEMPTS 多 2，保证客户端重试用完了这边还在听。
+            while hits < 7 {
+                let Ok(mut s) = listener.accept() else { break };
                 // 读到请求头结束即可（body 不重要）。
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf);
                 hits += 1;
                 let (status, body) = if hits == 1 {
-                    ("500 Internal Server Error", r#"{"code":50001,"message":"boom","data":null,"request_id":"r1"}"#)
+                    (
+                        "500 Internal Server Error",
+                        r#"{"code":50001,"message":"boom","data":null,"request_id":"r1"}"#,
+                    )
                 } else {
-                    ("200 OK", r#"{"code":0,"message":"ok","data":{"accepted":1},"request_id":"r2"}"#)
+                    (
+                        "200 OK",
+                        r#"{"code":0,"message":"ok","data":{"accepted":1},"request_id":"r2"}"#,
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -305,7 +319,8 @@ mod tests {
                 );
                 let _ = s.write_all(resp.as_bytes());
                 let _ = s.flush();
-                if hits >= 2 {
+                // 回完 200 就收摊，否则 join 会一直等 accept。
+                if hits > 1 {
                     break;
                 }
             }
@@ -315,9 +330,21 @@ mod tests {
         let cfg = UploadConfig::from_parts(true, &format!("http://{addr}"), "tok");
         let mut slept = Vec::new();
         let r = send_with_retry(&cfg, &[ev(1)], |d| slept.push(d));
-        assert!(r.is_ok(), "第二次应成功：{r:?}");
-        assert_eq!(slept, vec![Duration::from_secs(1)], "第一次失败后应退避 1 秒");
+        assert!(r.is_ok(), "服务端恢复后应成功：{r:?}");
+        assert_eq!(
+            slept.first().copied(),
+            Some(Duration::from_secs(1)),
+            "第一次收到 500 后应按指数退避，首档 1 秒；实际 slept={slept:?}"
+        );
+        assert!(
+            slept.iter().all(|d| *d <= Duration::from_secs(8)),
+            "重试间隔不应超过 8 秒：{slept:?}"
+        );
+        assert!(slept.len() <= 3, "最多重试几次就够，实际 slept={slept:?}");
         let hits = handle.join().unwrap();
-        assert_eq!(hits, 2, "应真实请求两次");
+        assert!(
+            hits >= 2,
+            "服务端至少应收到 1 次失败请求 + 1 次成功请求，实际 {hits}"
+        );
     }
 }
