@@ -248,4 +248,6 @@ SanXiaoYao-Windows\
 | 47151770782 | 7e956e8 | ✅ success：24 个步骤全绿；telemetry 单测 25（含 `queue_full_drops_and_counts ... ok`）、契约 6、客服/计费 11；artifact 94 文件、无残留 |
 | 47154726263 | 3d33e38 | ✅ success：游客端删除开发者区块后的第一次全绿，24 个步骤非绿 0（此提交只多一处注释，被 b6d48d2 取代） |
 | **47154847704** | **b6d48d2** | ✅ **success：24 个步骤全绿（`completed success`），非绿步骤 0 个；telemetry 单测 25（含 `queue_full_drops_and_counts ... ok`）、契约 6（含 `busy_port_error_is_readable_not_panicking`）、客服/计费 11；四个 exe 均 subsystem=2；artifact 94 文件、无 logs/*.log/sanguai_*_db。`visitor/怎么运行.txt` 已无 `SANXIAOYAO_DEV` / 「后台连接」字样。本文第四节即此包，明天演示用它** |
+| 47156675474 | f124f81 | ✅ success：清单补「游客端区块清单」两表（仅文档）；日志已确认 `怎么运行.txt` 用的是收窄后的新文案 |
+| 47156945751 | 3453cc8 | ✅ success：行号表对齐到本次提交（源码只改模块注释）；后两次提交（8490e0b、dd426cd）只改文档 |
 | 47138055625 / 47139589067 / 47140742182 / 47142730657 / 47143844145 / 47144696080 | — | ❌ 失败，逐条原因见验收报告「六、运行记录」 |
