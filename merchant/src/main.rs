@@ -499,7 +499,7 @@ impl MerchantApp {
             return;
         };
         if let Some(kit::ChatAction::Send(t)) =
-            kit::chat_compose(ui, &mut self.chat, &shop.qa, false)
+            kit::chat_compose(ui, &mut self.chat, &shop.qa, false, false)
         {
             self.do_send(t);
         }

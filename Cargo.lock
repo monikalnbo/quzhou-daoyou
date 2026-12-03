@@ -2947,7 +2947,9 @@ dependencies = [
 name = "sanguai-ui"
 version = "1.0.0"
 dependencies = [
+ "chrono",
  "eframe",
+ "egui",
  "image",
  "sanguai-domain",
  "sanguai-infrastructure",

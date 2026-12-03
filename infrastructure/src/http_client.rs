@@ -94,6 +94,24 @@ impl HttpBackendClient {
         Ok(())
     }
 
+    /// 轻量探活：连接超时 1.5 秒、整体 2 秒。
+    ///
+    /// 界面每隔十几秒用它判断「小妖在不在线」。不能用上面那个 30 秒超时的
+    /// [`Self::ping`]：后台不在时会把探测线程挂半分钟，离线提示要等很久才出来。
+    pub fn quick_ping(&self) -> Result<(), String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(1500))
+            .timeout(Duration::from_secs(2))
+            .build();
+        let url = format!("{}/api/ping", self.base);
+        agent
+            .get(&url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(Self::err_text)?;
+        Ok(())
+    }
+
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, String> {
         self.post("/api/chat", req)
     }

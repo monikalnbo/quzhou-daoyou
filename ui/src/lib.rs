@@ -1,5 +1,6 @@
 //! 《三小妖上岗》共享 egui 设计系统与聊天组件（接口层共用，不进共享内核）。
-//! 间距刻度只用 4/8/12/16/24/32；圆角：卡片 14、按钮 10、气泡 14。
+//! 间距刻度只用 4/8/12/16/24/32/48（`SP1..SP7`）；圆角只用 4/10/16/20
+//! （`R_XS/R_SM/R_MD/R_PILL`）；控件高度只用 `H_SM/H_CTRL/H_ROW`。
 //! 配色：米白底 + 白卡片 + 黛青主色，朱砂红只做关键点缀，金极少量。
 //!
 //! 阶段 2（头像台动画 + 界面美化）要点：
@@ -37,22 +38,79 @@ pub const C_INK: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x26);
 pub const C_GREY: Color32 = Color32::from_rgb(0x8A, 0x86, 0x7C);
 pub const C_LINE: Color32 = Color32::from_rgb(0xE4, 0xDD, 0xCC);
 pub const C_IMG_BG: Color32 = Color32::from_rgb(0xF4, 0xEA, 0xE2);
+/// 悬停浅底（比卡片略暖一点点，不用整块色）
+pub const C_FILL_HOVER: Color32 = Color32::from_rgb(0xFD, 0xFB, 0xF6);
+/// 抽屉遮罩：主区变暗用的半透明墨色
+pub const C_SCRIM: Color32 = Color32::from_black_alpha(64);
 
 // 头像台曾有 C_STAGE_TOP/C_STAGE_BOTTOM 深色舞台底（#1B535F/#0F333C），
 // 用户反馈「小妖上场不需要打底，就一个圆框」，已删除；头像台现在只有一个
 // 金线描边的圆，圆外直接是页面米白 C_BG。
 
-// ---------------- 字号层级（页面级统一） ----------------
-/// 页标题
+// ---------------- 间距档位（全局唯一一套，不许随手写别的数值） ----------------
+//
+// 界面里所有 padding / 间隔 / 行高 / 圆角都从这里取。新增界面时先在下面
+// 找一档复用，找不到再加档；不要在调用点直接写 14.0、18.0 这类数字。
+/// 4：同一行内图标与文字的微距
+pub const SP1: f32 = 4.0;
+/// 8：同类元素之间的间隔
+pub const SP2: f32 = 8.0;
+/// 12：列表项内部留白 / 小段落之间
+pub const SP3: f32 = 12.0;
+/// 16：区块之间、面板内边距
+pub const SP4: f32 = 16.0;
+/// 24：分区之间、页面左右边距
+pub const SP5: f32 = 24.0;
+/// 32：大节之间（抽屉顶栏下方、空态顶部）
+pub const SP6: f32 = 32.0;
+/// 48：整页级别的呼吸位
+pub const SP7: f32 = 48.0;
+
+/// 按钮 / 输入框统一高度
+pub const H_CTRL: f32 = 40.0;
+/// 列表项（历史会话、抽屉里的小妖行）统一高度
+pub const H_ROW: f32 = 56.0;
+/// 小号控件（ghost 按钮、分组标题行）统一高度
+pub const H_SM: f32 = 28.0;
+
+/// 小圆角：标签、气泡内侧角
+pub const R_XS: f32 = 4.0;
+/// 控件圆角：按钮、输入框
+pub const R_SM: f32 = 10.0;
+/// 容器圆角：卡片、抽屉、面板
+pub const R_MD: f32 = 16.0;
+/// 胶囊圆角：chip、头像底座
+pub const R_PILL: f32 = 20.0;
+
+/// 正文阅读栏最大宽度：窗口再宽也不让内容无限拉伸
+pub const PAGE_MAX: f32 = 760.0;
+/// 左侧对话历史栏宽度（展开态）
+pub const HISTORY_W: f32 = 248.0;
+/// 设置抽屉宽度上限
+pub const DRAWER_W: f32 = 400.0;
+/// 宽窄断点：小于该宽度左侧历史自动收起成按钮
+pub const WIDE_MIN: f32 = 860.0;
+/// 右下角设置按钮直径
+pub const FAB: f32 = 48.0;
+
+// ---------------- 字号层级（一屏最多三级） ----------------
+/// 一级：页面标题 / 抽屉标题
+pub const T_TITLE: f32 = 20.0;
+/// 二级：正文（消息、按钮、输入框、列表主标题）
+pub const T_BODY: f32 = 15.5;
+/// 三级：辅助小字（状态、说明、时间、分组标题）
+pub const T_AUX: f32 = 12.5;
+
+/// 页标题（商户端/后台的整页大标题，不属于首页三级层级）
 pub const FS_TITLE: f32 = 24.0;
-/// 区块标题（卡片内）
+/// 卡片内区块标题
 pub const FS_SECTION: f32 = 19.0;
 /// 正文
-pub const FS_BODY: f32 = 15.5;
+pub const FS_BODY: f32 = T_BODY;
 /// 次要说明
-pub const FS_SUB: f32 = 13.0;
+pub const FS_SUB: f32 = T_AUX;
 /// 小字标注 / 标签
-pub const FS_TINY: f32 = 12.0;
+pub const FS_TINY: f32 = T_AUX;
 
 // ---------------- 字体与全局样式 ----------------
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -95,9 +153,9 @@ pub fn setup_style(ctx: &egui::Context) {
         egui::TextStyle::Monospace,
         egui::FontId::new(14.0, egui::FontFamily::Monospace),
     );
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(16.0, 8.0);
-    style.spacing.indent = 16.0;
+    style.spacing.item_spacing = egui::vec2(SP2, SP2);
+    style.spacing.button_padding = egui::vec2(SP4, SP2);
+    style.spacing.indent = SP4;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.text_edit_width = 320.0;
 
@@ -295,12 +353,24 @@ impl Assets {
 }
 
 // ---------------- 通用小部件 ----------------
+//
+// 同一条竖线上排的按钮、输入框、列表项统一取 `H_CTRL` / `H_ROW`，
+// 不许在调用点各写各的高度——这是「左边缘对齐、高度统一」的落点。
+
+/// 主按钮：黛青底白字，高度 `H_CTRL`，左右留白 `SP4`。
 pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(text).color(Color32::WHITE).size(15.0))
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
+        Color32::WHITE,
+    );
+    let w = galley.size().x + SP4 * 2.0;
+    let resp = ui.add_sized(
+        [w, H_CTRL],
+        egui::Button::new(RichText::new(text).color(Color32::WHITE).size(T_BODY))
             .fill(color)
             .stroke(egui::Stroke::NONE)
-            .rounding(egui::Rounding::same(10.0)),
+            .rounding(egui::Rounding::same(R_SM)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -308,12 +378,41 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Re
     resp
 }
 
+/// 次级按钮：白底细线黛青字，高度 `H_CTRL`（和主按钮同高，同一行不参差）。
 pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(text).color(C_TEAL).size(14.0))
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+        C_TEAL,
+    );
+    let w = (galley.size().x + SP3 * 2.0).max(H_CTRL);
+    let resp = ui.add_sized(
+        [w, H_CTRL],
+        egui::Button::new(RichText::new(text).color(C_TEAL).size(T_BODY))
             .fill(C_CARD)
             .stroke(egui::Stroke::new(1.0_f32, C_LINE))
-            .rounding(egui::Rounding::same(10.0)),
+            .rounding(egui::Rounding::same(R_SM)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 小号描边按钮：`H_SM` 高，给页眉这种窄行用（不与主按钮混排）。
+pub fn mini_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+        C_TEAL,
+    );
+    let w = galley.size().x + SP3 * 2.0;
+    let resp = ui.add_sized(
+        [w, H_SM],
+        egui::Button::new(RichText::new(text).color(C_TEAL).size(T_AUX))
+            .fill(C_CARD)
+            .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+            .rounding(egui::Rounding::same(R_SM)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -323,10 +422,10 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 pub fn chip(ui: &mut egui::Ui, text: &str) -> bool {
     let resp = ui.add(
-        egui::Button::new(RichText::new(text).color(C_INK).size(13.0))
+        egui::Button::new(RichText::new(text).color(C_INK).size(T_AUX))
             .fill(C_CARD)
             .stroke(egui::Stroke::new(1.0_f32, C_LINE))
-            .rounding(egui::Rounding::same(16.0)),
+            .rounding(egui::Rounding::same(R_PILL)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -337,15 +436,48 @@ pub fn chip(ui: &mut egui::Ui, text: &str) -> bool {
 pub fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(C_CARD)
-        .rounding(egui::Rounding::same(14.0))
+        .rounding(egui::Rounding::same(R_MD))
         .stroke(egui::Stroke::new(1.0_f32, C_LINE))
-        .inner_margin(egui::Margin::same(20.0))
+        .inner_margin(egui::Margin::same(SP4))
         .shadow(egui::epaint::Shadow {
             offset: egui::vec2(0.0, 1.0),
             blur: 8.0,
             spread: 0.0,
             color: Color32::from_black_alpha(10),
         })
+}
+
+/// 按真实字体度量把文字截成单行：超宽就砍字加「…」，绝不换行把行高撑起来。
+///
+/// 用真实字体度量（`layout_no_wrap`）判断，不是按字符数拍脑袋；中文、ASCII
+/// 混排都准。二分找最长的「放得下」前缀，复杂度 O(log n) 次排版。
+pub fn line_that_fits(ui: &egui::Ui, text: &str, font: egui::FontId, max_w: f32) -> String {
+    ui.ctx().fonts(|fonts| {
+        let measure = |s: String| {
+            fonts
+                .layout_no_wrap(s, font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
+        if max_w <= 0.0 || text.is_empty() || measure(text.to_owned()) <= max_w {
+            return text.to_owned();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let (mut lo, mut hi) = (0usize, chars.len());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let mut cand: String = chars[..mid].iter().collect();
+            cand.push('…');
+            if measure(cand) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        out
+    })
 }
 
 // ---------------- 阶段 2 · 数据层契约对齐组件 ----------------
@@ -479,11 +611,11 @@ pub fn stats_today_card(ui: &mut egui::Ui, stats: &StatsToday, status: &str) {
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("本店今日咨询").size(FS_SECTION).strong().color(C_TEAL));
-        ui.add_space(8.0);
+        ui.add_space(SP2);
         if let Some(n) = stats.shop_total {
-            ui.label(RichText::new(format!("本店今日咨询：{n} 次")).size(16.0));
+            ui.label(RichText::new(format!("本店今日咨询：{n} 次")).size(T_BODY));
         } else {
-            ui.label(RichText::new(format!("今日咨询：{} 次（全部）", stats.total)).size(16.0));
+            ui.label(RichText::new(format!("今日咨询：{} 次（全部）", stats.total)).size(T_BODY));
             ui.label(
                 RichText::new("注：后台未返回本店维度计数，以上为总量。")
                     .size(FS_TINY)
@@ -524,7 +656,7 @@ pub fn weekly_report_card(ui: &mut egui::Ui, agg: &WeeklyAggregate) {
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("经营周报").size(FS_SECTION).strong().color(C_TEAL));
-        ui.add_space(6.0);
+        ui.add_space(SP2);
         ui.horizontal_wrapped(|ui| {
             for (k, v) in [
                 ("咨询", agg.total),
@@ -536,7 +668,7 @@ pub fn weekly_report_card(ui: &mut egui::Ui, agg: &WeeklyAggregate) {
         });
         // 契约 §8.1 ShopStat：按店铺拆分；shop_id=None 表示游客端未绑定店铺导览。
         if !agg.shops.is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(SP2);
             ui.horizontal_wrapped(|ui| {
                 for s in &agg.shops {
                     let name = s
@@ -553,7 +685,7 @@ pub fn weekly_report_card(ui: &mut egui::Ui, agg: &WeeklyAggregate) {
                 }
             });
         }
-        ui.add_space(8.0);
+        ui.add_space(SP2);
         if agg.topics.is_empty() {
             ui.label(
                 RichText::new("本段时间没有真实咨询（聚合为空，非故障）。")
@@ -586,19 +718,20 @@ pub fn weekly_report_card(ui: &mut egui::Ui, agg: &WeeklyAggregate) {
 }
 
 pub fn form_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(FS_SUB).color(C_GREY));
-    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(T_AUX).color(C_GREY));
+    ui.add_space(SP1);
 }
 
-pub fn form_input(ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32) {
-    ui.add_sized(
-        [w, 38.0],
+pub fn form_input(ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32) -> egui::Id {
+    let resp = ui.add_sized(
+        [w, H_CTRL],
         egui::TextEdit::singleline(text)
             .hint_text(hint)
-            .margin(egui::vec2(10.0, 8.0))
+            .margin(egui::vec2(SP3, SP2))
             .font(egui::TextStyle::Body),
     );
-    ui.add_space(12.0);
+    ui.add_space(SP3);
+    resp.id
 }
 
 /// 页眉：产品名 + 口号 + 右侧副信息
@@ -606,52 +739,125 @@ pub fn header(ui: &mut egui::Ui, title: &str, sub: &str, right: &str) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new(title).size(FS_TITLE).strong().color(C_TEAL));
-            ui.add_space(2.0);
+            ui.add_space(SP1);
             ui.label(RichText::new(sub).size(FS_SUB).color(C_RED));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             ui.label(RichText::new(right).size(FS_SUB).color(C_GREY));
         });
     });
-    ui.add_space(16.0);
+    ui.add_space(SP4);
 }
 
 pub fn hline(ui: &mut egui::Ui) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0.0, C_LINE);
-    ui.add_space(16.0);
+    ui.add_space(SP4);
 }
 
-/// 连接设置表单（后台地址 + token），返回 true 表示点了「保存并测试连接」
+/// 连接设置表单（后台地址 + token），返回 true 表示点了「保存并测试连接」。
+/// 独立页面用（自带外框与标题）；抽屉里请用 [`conn_form_flat`]，避免卡片套卡片。
 pub fn conn_form(ui: &mut egui::Ui, base_url: &mut String, token: &mut String, status: &str) -> bool {
     let mut test = false;
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("后台连接").size(FS_SECTION).strong().color(C_TEAL));
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(
-                "三端通过网络互联：把后台地址填成后台机在 Tailscale 里的 100.x 地址（或 MagicDNS 名），同一账号组网即可。本机调试可用 127.0.0.1。",
-            )
-            .size(FS_SUB)
-            .color(C_GREY),
-        );
-        ui.add_space(16.0);
-        let fw = ui.available_width().min(520.0);
-        form_label(ui, "后台地址（base_url）");
-        form_input(ui, base_url, "http://100.x.x.x:8642", fw);
-        form_label(ui, "应用 Token（X-App-Token）");
-        form_input(ui, token, "sanguai-demo", fw);
-        if primary_button(ui, "保存并测试连接", C_TEAL).clicked() {
-            test = true;
-        }
-        if !status.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new(status).size(FS_SUB).color(C_TEAL));
-        }
+        ui.add_space(SP1);
+        test = conn_fields(ui, base_url, token, status).0.clicked();
     });
     test
+}
+
+/// 抽屉内联版：不画外框、不写标题（标题由抽屉的分组标题行给），只排字段。
+pub fn conn_form_flat(ui: &mut egui::Ui, base_url: &mut String, token: &mut String, status: &str) -> bool {
+    conn_fields(ui, base_url, token, status).0.clicked()
+}
+
+/// 与 `conn_form_flat` 同一套界面，但把内部三个可聚焦控件的 id
+/// （后台地址 / Token / 保存并测试）通过回调交出去——抽屉的 Tab 焦点清单要用。
+pub fn conn_form_flat_ids(
+    ui: &mut egui::Ui,
+    base_url: &mut String,
+    token: &mut String,
+    status: &str,
+    mut on_ids: impl FnMut(&[egui::Id]),
+) -> bool {
+    let (save, ids) = conn_fields(ui, base_url, token, status);
+    on_ids(&ids);
+    save.clicked()
+}
+
+fn conn_fields(
+    ui: &mut egui::Ui,
+    base_url: &mut String,
+    token: &mut String,
+    status: &str,
+) -> (egui::Response, [egui::Id; 3]) {
+    ui.label(
+        RichText::new(
+            "三端通过网络互联：把后台地址填成后台机在 Tailscale 里的 100.x 地址（或 MagicDNS 名），同一账号组网即可。本机调试可用 127.0.0.1。",
+        )
+        .size(T_AUX)
+        .color(C_GREY),
+    );
+    ui.add_space(SP3);
+    let fw = ui.available_width();
+    form_label(ui, "后台地址（base_url）");
+    let url_id = form_input(ui, base_url, "http://100.x.x.x:8642", fw);
+    form_label(ui, "应用 Token（X-App-Token）");
+    let tok_id = form_input(ui, token, "sanguai-demo", fw);
+    let save = primary_button(ui, "保存并测试连接", C_TEAL);
+    if !status.is_empty() {
+        ui.add_space(SP2);
+        ui.label(RichText::new(status).size(T_AUX).color(C_TEAL));
+    }
+    let save_id = save.id;
+    (save, [url_id, tok_id, save_id])
+}
+
+
+#[cfg(test)]
+mod tab_tests {
+    use super::tab_next;
+    use egui::Id;
+
+    fn ids(n: usize) -> Vec<Id> {
+        (0..n).map(|i| Id::new(("tab-stop", i))).collect()
+    }
+
+    #[test]
+    fn forward_and_back_wrap() {
+        let s = ids(3);
+        assert_eq!(tab_next(&s, Some(s[0]), false), Some(s[1]));
+        assert_eq!(tab_next(&s, Some(s[1]), false), Some(s[2]));
+        assert_eq!(tab_next(&s, Some(s[2]), false), Some(s[0]), "正向到头要回绕");
+        assert_eq!(tab_next(&s, Some(s[0]), true), Some(s[2]), "反向到头要回绕");
+        assert_eq!(tab_next(&s, Some(s[2]), true), Some(s[1]));
+    }
+
+    #[test]
+    fn outside_focus_enters_ring() {
+        let s = ids(4);
+        let outside = Id::new("main-area-widget");
+        assert_eq!(tab_next(&s, Some(outside), false), Some(s[0]), "外来焦点正向进第一个");
+        assert_eq!(tab_next(&s, Some(outside), true), Some(s[3]), "外来焦点反向进最后一个");
+        assert_eq!(tab_next(&s, None, false), Some(s[0]));
+        assert_eq!(tab_next(&s, None, true), Some(s[3]));
+    }
+
+    #[test]
+    fn empty_ring_is_none() {
+        assert_eq!(tab_next(&[], None, false), None);
+        assert_eq!(tab_next(&[], Some(Id::new("x")), true), None);
+    }
+
+    #[test]
+    fn single_stop_stays_put() {
+        let s = ids(1);
+        assert_eq!(tab_next(&s, Some(s[0]), false), Some(s[0]));
+        assert_eq!(tab_next(&s, Some(s[0]), true), Some(s[0]));
+    }
 }
 
 /// 自查模式（`SANXIAOYAO_VERIFY=1`）：不开窗口，把内嵌资源的加载结果以
@@ -756,7 +962,68 @@ pub fn avatar_stage(
     avatar_stage2(ui, assets, monster, busy, true, -1.0, extra_status);
 }
 
-/// 头像台：**只有一个圆框，角色在圆里**，挂在页面顶部。
+/// 首页顶部的一行身份：小圆头像（走 `avatar_in_circle`）+ 名字 + 状态小字。
+///
+/// 这是「首页只留三块」里的第一块。宽窗口也用它，只是头像小一圈；
+/// 名字与状态都从同一条左边缘起排，窄窗口不会和头像重叠。
+/// 返回这一行占用的矩形（外层据此收高）。
+pub fn avatar_header(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    presence: Presence,
+    size: f32,
+) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), size),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let r = size * 0.5;
+    let c = egui::pos2(rect.left() + r, rect.center().y);
+    match assets.avatar(monster.id) {
+        Some(t) => avatar_in_circle(&painter, t.id(), egui::Rect::from_center_size(c, egui::vec2(r * 2.0, r * 2.0)), c, r - 0.5, Color32::WHITE),
+        None => {
+            painter.circle_filled(c, r, C_IMG_BG);
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                monster.name.chars().next().unwrap_or('妖'),
+                egui::FontId::new(r * 0.9, egui::FontFamily::Proportional),
+                C_TEAL,
+            );
+        }
+    }
+    painter.circle_stroke(
+        c,
+        r,
+        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 170)),
+    );
+    // 名字 + 状态：同一行、同一基线。名字是一级标题，状态是紧跟其后的三级小字。
+    // 状态起点按名字的真实排版宽度算，窄窗口下字重变化也不会压字。
+    let text_x = c.x + r + SP3;
+    let name_font = egui::FontId::new(T_TITLE, egui::FontFamily::Proportional);
+    painter.text(
+        egui::pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &monster.name,
+        name_font.clone(),
+        C_TEAL,
+    );
+    let name_w = ui
+        .ctx()
+        .fonts(|f| f.layout_no_wrap(monster.name.to_string(), name_font, C_TEAL).size().x);
+    painter.text(
+        egui::pos2(text_x + name_w + SP2, rect.center().y + 1.0),
+        egui::Align2::LEFT_CENTER,
+        presence.text(),
+        egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+        presence.color(),
+    );
+    rect
+}
+
+/// 头像台：**只有一个圆框，角色在圆里**，挂在页面顶部（商户端等旧页面在用）。
 ///
 /// - 圆外不画任何底板/卡片/色块，直接露页面米白 `C_BG`；
 /// - 圆内只放角色画面（素材本身是透明底），并用圆形网格把圆外部分裁掉；
@@ -793,7 +1060,9 @@ pub fn avatar_stage2(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), STAGE_HEIGHT), egui::Sense::hover());
     let painter = ui.painter_at(area);
 
-    let cx = area.center().x;
+    // 宽窗口限宽：头像台内容跟着首页正文列一起居中，不随窗口无限拉开。
+    let col = area.width().min(PAGE_MAX);
+    let cx = area.left() + (area.width() - col) * 0.5 + col * 0.5;
     let circle_c = egui::pos2(cx, area.top() + STAGE_CIRCLE_R + 6.0);
     let circle_r = STAGE_CIRCLE_R;
     // 角色画面按圆径的 1.6 倍铺（R=76 → 边长约 122），而不是撑满 152。
@@ -838,7 +1107,7 @@ pub fn avatar_stage2(
 
     // 名字与状态：普通文字，直接落在页面米白上。
     painter.text(
-        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + 22.0),
+        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + SP5),
         egui::Align2::CENTER_CENTER,
         monster.name,
         egui::FontId::new(20.0, egui::FontFamily::Proportional),
@@ -853,7 +1122,7 @@ pub fn avatar_stage2(
         ("在线", C_TEAL)
     };
     painter.text(
-        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + 44.0),
+        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + SP5 + SP5),
         egui::Align2::CENTER_CENTER,
         status,
         egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
@@ -870,7 +1139,7 @@ pub fn avatar_stage2(
         (format!("动画 {frames} 帧 · 待机"), C_GREY)
     };
     painter.text(
-        egui::pos2(area.right() - 14.0, area.top() + 14.0),
+        egui::pos2(area.left() + (area.width() - col) * 0.5 + col - SP2, area.top() + SP2),
         egui::Align2::RIGHT_TOP,
         badge,
         egui::FontId::new(11.5, egui::FontFamily::Proportional),
@@ -1071,7 +1340,7 @@ pub fn chat_history(
         .max_height((ui.available_height() - reserve_bottom).max(120.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add_space(4.0);
+            ui.add_space(SP1);
             for msg in &state.msgs {
                 msg_row(ui, avatar, msg);
             }
@@ -1086,43 +1355,63 @@ pub fn chat_history(
                         ui.painter().circle_filled(r.center(), 2.5, if on { C_TEAL } else { C_LINE });
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(SP2);
             }
         });
 }
 
 /// 推荐 chips + 快捷 chips + 输入行（不滚动，固定在聊天页底部）。
+///
+/// `offline = true` 时整个输入区置灰、发送不可点，并在下面给一句明确说明
+/// （为什么发不出去 + 怎么恢复）。恢复在线后调用方传回 false，自动解除置灰。
 pub fn chat_compose(
     ui: &mut egui::Ui,
     state: &mut ChatState,
     _chips_qa: &[QaEntry],
     _show_tools: bool,
+    offline: bool,
 ) -> Option<ChatAction> {
     let mut action: Option<ChatAction> = None;
     if let Some((topic, sid)) = &state.last_meta {
         let (t, s) = (topic.clone(), sid.clone());
         reply_meta_line(ui, t.as_deref(), s.as_deref());
-        ui.add_space(4.0);
+        ui.add_space(SP1);
     }
-    ui.add_space(8.0);
+    ui.add_space(SP2);
     // 首页输入区只放输入框；快捷语与工具入口收进设置抽屉，避免首页出现「找小妖问问」区块。
-    input_row(ui, state, &mut action);
+    if offline {
+        ui.add_enabled_ui(false, |ui| {
+            input_row(ui, state, &mut action);
+        });
+        // 置灰之后必须说清楚：为什么发不出去、怎么恢复。
+        ui.add_space(SP1);
+        ui.label(
+            RichText::new("当前连不上后台，这句话发不出去。检查网络，或在右下角设置里确认后台地址后会自动恢复。")
+                .size(T_AUX)
+                .color(C_GOLD),
+        );
+        // 置灰状态下点发送也不该产生动作（add_enabled_ui 已经拦了，这里再兜一层）
+        action = None;
+    } else {
+        input_row(ui, state, &mut action);
+    }
     action
 }
 
 fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage) {
-    let max_w = (ui.available_width() * 0.60).max(220.0);
+    // 气泡最多占阅读栏的 68%，长句自己折行；上下行距统一 SP3。
+    let max_w = (ui.available_width() * 0.68).max(200.0);
     let bubble_shadow = egui::epaint::Shadow {
         offset: egui::vec2(0.0, 1.0),
         blur: 6.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(12),
+        color: Color32::from_black_alpha(10),
     };
     match msg.role {
         Role::Bot => {
             ui.horizontal_top(|ui| {
-                // 固定 30×30 头像位，缺图也留白，勾住左侧对齐
-                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                // 固定 32×32 头像位，缺图也留白：所有小妖气泡左边缘落在同一条竖线上
+                let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                 match avatar {
                     Some(tex) => {
                         ui.painter().image(
@@ -1133,34 +1422,34 @@ fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage)
                         );
                     }
                     None => {
-                        ui.painter().circle_filled(r.center(), 15.0, C_IMG_BG);
+                        ui.painter().circle_filled(r.center(), 16.0, C_IMG_BG);
                     }
                 }
-                ui.add_space(2.0);
+                ui.add_space(SP2);
                 ui.vertical(|ui| {
                     egui::Frame::none()
                         .fill(C_CARD)
                         .rounding(egui::Rounding {
-                            nw: 4.0,
-                            ne: 14.0,
-                            sw: 14.0,
-                            se: 14.0,
+                            nw: R_XS,
+                            ne: R_MD,
+                            sw: R_MD,
+                            se: R_MD,
                         })
                         .stroke(egui::Stroke::new(1.0_f32, C_LINE))
-                        .inner_margin(egui::Margin::symmetric(14.0, 11.0))
+                        .inner_margin(egui::Margin::symmetric(SP3, SP2))
                         .shadow(bubble_shadow)
                         .show(ui, |ui| {
                             ui.set_max_width(max_w);
                             ui.label(
                                 RichText::new(&msg.text)
-                                    .size(FS_BODY)
+                                    .size(T_BODY)
                                     .color(C_INK)
-                                    .line_height(Some(22.0)),
+                                    .line_height(Some(24.0)),
                             );
                         });
                     if let Some(tag) = &msg.tag {
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(tag).size(FS_TINY).color(C_GREY));
+                        ui.add_space(SP1);
+                        ui.label(RichText::new(tag).size(T_AUX).color(C_GREY));
                     }
                 });
             });
@@ -1170,26 +1459,26 @@ fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage)
                 egui::Frame::none()
                     .fill(C_TEAL)
                     .rounding(egui::Rounding {
-                        nw: 14.0,
-                        ne: 4.0,
-                        sw: 14.0,
-                        se: 14.0,
+                        nw: R_MD,
+                        ne: R_XS,
+                        sw: R_MD,
+                        se: R_MD,
                     })
-                    .inner_margin(egui::Margin::symmetric(14.0, 11.0))
+                    .inner_margin(egui::Margin::symmetric(SP3, SP2))
                     .shadow(bubble_shadow)
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
                         ui.label(
                             RichText::new(&msg.text)
-                                .size(FS_BODY)
+                                .size(T_BODY)
                                 .color(Color32::WHITE)
-                                .line_height(Some(22.0)),
+                                .line_height(Some(24.0)),
                         );
                     });
             });
         }
     }
-    ui.add_space(12.0);
+    ui.add_space(SP3);
 }
 
 /// 渲染完整聊天区（消息流 + 推荐 chips + 快捷 chips + 输入行），返回用户动作。
@@ -1208,7 +1497,7 @@ pub fn chat_panel(
         152.0
     };
     chat_history(ui, id_salt, state, avatar, thinking, bottom_h);
-    chat_compose(ui, state, chips_qa, show_tools)
+    chat_compose(ui, state, chips_qa, show_tools, false)
 }
 
 /// 推荐 chips + 快捷 chips 两行。
@@ -1230,7 +1519,7 @@ fn chip_rows(
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(SP2);
     }
 
     ui.horizontal_wrapped(|ui| {
@@ -1248,19 +1537,23 @@ fn chip_rows(
             }
         }
     });
-    ui.add_space(8.0);
+    ui.add_space(SP2);
 }
 
 /// 输入行：回车或点「发送」提交，输入为空不提交。
+///
+/// 输入框吃掉「一行剩下的全部宽度」，发送按钮固定 `H_CTRL` 高靠右；
+/// 窄窗口下输入框最低留 120px，不被裁掉（按钮先让位，不再挤输入框）。
 fn input_row(ui: &mut egui::Ui, state: &mut ChatState, action: &mut Option<ChatAction>) {
     let mut submit = false;
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 92.0).max(160.0);
+        let btn_w = T_BODY * 2.0 + SP4 * 2.0;
+        let w = (ui.available_width() - btn_w - SP2).max(120.0);
         let resp = ui.add_sized(
-            [w, 40.0],
+            [w, H_CTRL],
             egui::TextEdit::singleline(&mut state.input)
                 .hint_text("输入你的问题…")
-                .margin(egui::vec2(12.0, 9.0))
+                .margin(egui::vec2(SP3, SP2))
                 .font(egui::TextStyle::Body),
         );
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1316,154 +1609,427 @@ impl Presence {
     }
 }
 
-/// 首页空态：还没开始聊时，中央放大当前小妖 + 一句引导语 + 2~3 个建议问题。
-/// 不画大片空白面板，圆圈与文字直接落在米白上。返回用户点中的建议问题。
+/// 首页空态：还没开始聊时，只在正文列里给一句引导 + 最多 3 个建议问题。
+///
+/// 不放大立绘（顶部身份行已经有大头像，再画一个就是重复），
+/// 也不铺大片底色；空态和其它消息一样落在页面米白上。
 pub fn empty_state(
     ui: &mut egui::Ui,
-    assets: &Assets,
+    _assets: &Assets,
     monster: &Monster,
-    presence: Presence,
+    _presence: Presence,
     questions: &[String],
 ) -> Option<String> {
     let mut picked = None;
-    let h = ui.available_height();
-    let top = (h * 0.16).max(16.0);
+    let w = content_width(ui);
+    // 垂直居中偏上：整块约 200px 高，按可用高度算起点，最少留 SP5。
+    let block_h = SP7 + H_CTRL * 3.0 + SP2 * 3.0 + SP5;
+    let top = ((ui.available_height() - block_h) * 0.42).max(SP5);
     ui.add_space(top);
-
-    // 放大圆头像：比顶部头像台大一圈（R=110），复用同一套圆形裁剪与金线描边。
-    let r = 110.0;
-    let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), r * 2.0 + 8.0), egui::Sense::hover());
-    let painter = ui.painter_at(area);
-    let c = egui::pos2(area.center().x, area.top() + r + 4.0);
-    let t = ui.input(|i| i.time);
-    let bob = (t * 1.2).sin() as f32 * 4.0;
-    let img_c = egui::pos2(c.x, c.y + bob);
-    let side = r * 1.6;
-    match assets.avatar(monster.id) {
-        Some(tx) => avatar_in_circle(
-            &painter,
-            tx.id(),
-            egui::Rect::from_center_size(img_c, egui::vec2(side, side)),
-            c,
-            r - 0.5,
-            Color32::WHITE,
-        ),
-        None => {
-            painter.text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                monster.name.chars().next().unwrap_or('妖'),
-                egui::FontId::new(r * 0.9, egui::FontFamily::Proportional),
-                C_TEAL,
-            );
-        }
-    }
-    painter.circle_stroke(
-        c,
-        r,
-        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 170)),
-    );
-
-    ui.add_space(10.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(monster.name).size(22.0).color(C_TEAL));
-        ui.add_space(2.0);
-        ui.label(RichText::new(presence.text()).size(FS_SUB).color(presence.color()));
-        ui.add_space(14.0);
         ui.label(
             RichText::new(format!("我是{}，{}的活儿归我。想先问点什么？", monster.name, monster.role))
-                .size(FS_BODY)
+                .size(T_BODY)
                 .color(C_INK),
         );
-    });
-    ui.add_space(18.0);
-    if !questions.is_empty() {
-        ui.vertical_centered(|ui| {
-            for q in questions.iter().take(3) {
-                let resp = ui.add_sized(
-                    [ui.available_width().min(380.0), 40.0],
-                    egui::Button::new(RichText::new(q).size(14.5).color(C_TEAL))
-                        .fill(C_CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, C_LINE))
-                        .rounding(egui::Rounding::same(20.0)),
-                );
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    picked = Some(q.clone());
-                }
-                ui.add_space(8.0);
+        ui.add_space(SP5);
+        let btn_w = w.min(420.0);
+        for q in questions.iter().take(3) {
+            // 建议问题：与输入框同高 H_CTRL，超宽按真实字体度量截断成一行
+            let label = line_that_fits(
+                ui,
+                q,
+                egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
+                btn_w - SP4 * 2.0,
+            );
+            let resp = ui.add_sized(
+                [btn_w, H_CTRL],
+                egui::Button::new(RichText::new(label).size(T_BODY).color(C_TEAL))
+                    .fill(C_CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+                    .rounding(egui::Rounding::same(R_PILL)),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-        });
-    }
+            if resp.clicked() {
+                picked = Some(q.clone());
+            }
+            ui.add_space(SP2);
+        }
+    });
     picked
 }
 
+/// 历史列表里的一条（由调用方从业务数据投影出来，界面层不再回查业务）。
+pub struct HistItem {
+    pub id: String,
+    pub title: String,
+    /// 小妖显示名（用于搜索、筛选和副标题）。
+    pub monster_name: String,
+    pub date: f64,
+    /// 同一条会话里所有消息文本拼起来，给小写模糊搜索用。
+    pub haystack: String,
+}
+
+impl HistItem {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, monster_name: impl Into<String>, date: f64, haystack: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            monster_name: monster_name.into(),
+            date,
+            haystack: haystack.into(),
+        }
+    }
+}
+
+/// 历史侧栏里「搜索 + 小妖筛选 + 分组列表 + 单条删除」的全部交互状态。
+#[derive(Clone, Debug)]
+pub struct HistoryUi {
+    /// 搜索框内容（边打边筛，模糊匹配标题 / 小妖名 / 消息正文）。
+    pub query: String,
+    /// 小妖筛选：`None` = 全部；否则是 normalize 后的小妖名。
+    pub monster: Option<String>,
+    /// 正在等「再点一次」确认删除的会话 id。
+    pub confirm: Option<String>,
+    /// 本次要删掉的会话 id（调用方执行删除）。
+    pub delete: Option<String>,
+}
+
+impl Default for HistoryUi {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            monster: None,
+            confirm: None,
+            delete: None,
+        }
+    }
+}
+
+/// 会话按日期分组：今天 / 昨天 / 更早。
+///
+/// 用本地时区的「日历日」比较，不是「距今 24 小时以内」——凌晨一点问的
+/// 应该算「昨天」，而不是「几小时前所以是今天」。
+pub fn day_bucket(now: f64, then: f64) -> u8 {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    let to_date = |secs: f64| -> i64 {
+        chrono::DateTime::from_timestamp(secs as i64, 0)
+            .map(|dt| {
+                let d = dt.with_timezone(&chrono::Local).date_naive();
+                (d - epoch).num_days()
+            })
+            .unwrap_or(0)
+    };
+    let d = to_date(now) - to_date(then);
+    if d <= 0 {
+        0 // 今天（未来时间戳也归今天，不让异常数据凭空多出一个分组）
+    } else if d == 1 {
+        1 // 昨天
+    } else {
+        2 // 更早
+    }
+}
+
+pub const DAY_LABELS: [&str; 3] = ["今天", "昨天", "更早"];
+
+/// 三只小妖的显示名：筛选下拉里用固定顺序，不随历史数据变化而抖动。
+pub const MONSTER_NAMES: [&str; 3] = ["独角小妖", "白布小妖", "鸭小妖"];
+
+/// 搜索匹配：空查询全过；否则把拼音无关的「子串 + 大小写不敏感」匹配做在
+/// 三块拼起来的文本上（标题 / 小妖名 / 消息正文）。
+fn history_match(item: &HistItem, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let q = query.trim().to_lowercase();
+    let mut hay = String::with_capacity(item.haystack.len() + 32);
+    hay.push_str(&item.title.to_lowercase());
+    hay.push('\n');
+    hay.push_str(&item.monster_name.to_lowercase());
+    hay.push('\n');
+    hay.push_str(&item.haystack.to_lowercase());
+    // 允许多个关键字（空格分隔）同时命中：输入「衢州 夜宵」要能缩小到一条。
+    q.split_whitespace().all(|word| hay.contains(word))
+}
+
+/// `history_panel` 的输出：被点中的会话 + 搜索框的控件 id（键盘焦点锁要用）。
+pub struct HistoryOut {
+    pub picked: Option<String>,
+    pub search_id: Option<egui::Id>,
+}
+
 /// 左侧对话历史列表（可折叠）。新对话在上、当前项高亮、点即切换。
-/// 返回被点中的对话 id。宽度由调用方固定，不挤压对话区。
-pub fn history_list(
+///
+/// 本轮增强：搜索框（边打边筛）、按小妖筛选、按日期分组、单条删除（二次确认）。
+pub fn history_panel(
     ui: &mut egui::Ui,
-    items: &[(String, String, String)], // (id, 标题, 小妖)
+    state: &mut HistoryUi,
+    items: &[HistItem],
     cur: &str,
     now: f64,
-) -> Option<String> {
+) -> HistoryOut {
+    let mut out = HistoryOut { picked: None, search_id: None };
+    // ── 搜索框 ───────────────────────────────────────────────
+    let w = ui.available_width();
+    let search = ui.add_sized(
+        [w, H_SM + SP1],
+        egui::TextEdit::singleline(&mut state.query)
+            .hint_text("搜索对话…")
+            .margin(egui::vec2(SP2, SP1))
+            .font(egui::FontId::new(T_AUX, egui::FontFamily::Proportional)),
+    );
+    out.search_id = Some(search.id);
+    // 边打边筛：每帧直接用 query 过滤，不需要「回车才生效」。
+    let _ = search;
+    ui.add_space(SP2);
+
+    // ── 小妖筛选：一行小胶囊，选中即筛 ─────────────────────────
+    ui.horizontal_wrapped(|ui| {
+        let pill = |ui: &mut egui::Ui, label: &str, on: bool| -> bool {
+            let galley = ui.painter().layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+                if on { Color32::WHITE } else { C_TEAL },
+            );
+            let resp = ui.add_sized(
+                [galley.size().x + SP3 * 1.6, H_SM],
+                egui::Button::new(
+                    RichText::new(label)
+                        .size(T_AUX)
+                        .color(if on { Color32::WHITE } else { C_TEAL }),
+                )
+                .fill(if on { C_TEAL } else { C_CARD })
+                .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+                .rounding(egui::Rounding::same(R_PILL)),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            resp.clicked()
+        };
+        if pill(ui, "全部", state.monster.is_none()) {
+            state.monster = None;
+        }
+        for name in MONSTER_NAMES {
+            let on = state.monster.as_deref() == Some(name);
+            if pill(ui, name, on) {
+                state.monster = if on { None } else { Some(name.to_string()) };
+            }
+        }
+    });
+    ui.add_space(SP2);
+
+    // ── 过滤 + 分组 ───────────────────────────────────────────
+    let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, it) in items.iter().enumerate() {
+        if let Some(m) = &state.monster {
+            if &it.monster_name != m {
+                continue;
+            }
+        }
+        if !history_match(it, &state.query) {
+            continue;
+        }
+        buckets[day_bucket(now, it.date) as usize].push(i);
+    }
+
+    if buckets.iter().all(|b| b.is_empty()) {
+        ui.add_space(SP3);
+        ui.label(
+            RichText::new(if state.query.trim().is_empty() {
+                "还没有对话。"
+            } else {
+                "没有匹配的对话，换个关键词试试。"
+            })
+            .size(T_AUX)
+            .color(C_GREY),
+        );
+        return out;
+    }
+
     let mut picked = None;
+    let mut delete: Option<String> = None;
     egui::ScrollArea::vertical()
         .id_salt("history-list-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for (id, title, monster) in items {
-                let selected = id.as_str() == cur;
-                let is_new = (now - id_ts(id)) < 180.0;
-                let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 58.0),
-                    egui::Sense::click(),
+            // 标题留给文字的宽度：行左右各 SP3，再给右侧「⋯」菜单留 SP4
+            let text_w = (ui.available_width() - SP3 * 2.0 - SP4).max(40.0);
+            for (b, idxs) in buckets.iter().enumerate() {
+                if idxs.is_empty() {
+                    continue;
+                }
+                // 分组标题：小字 + 一条细分隔线，不占额外高度档位
+                ui.add_space(if b == 0 { SP1 } else { SP2 });
+                ui.label(
+                    RichText::new(format!("{} · {}", DAY_LABELS[b], idxs.len()))
+                        .size(T_AUX)
+                        .color(C_GREY),
                 );
-                if selected {
-                    ui.painter().rect_filled(rect, 10.0, C_TEAL_SOFT);
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-                        2.0,
-                        C_TEAL,
+                ui.add_space(SP1);
+                for &i in idxs {
+                    let it = &items[i];
+                    let (p, del) = history_row(
+                        ui,
+                        it,
+                        cur,
+                        now,
+                        text_w,
+                        state.confirm.as_deref() == Some(it.id.as_str()),
                     );
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 10.0, Color32::from_rgb(0xFD, 0xFB, 0xF6));
+                    if let Some(id) = p {
+                        picked = Some(id);
+                    }
+                    if let Some(id) = del {
+                        if state.confirm.as_deref() == Some(id.as_str()) {
+                            delete = Some(id.clone());
+                            state.confirm = None;
+                        } else {
+                            state.confirm = Some(id.clone());
+                        }
+                    }
                 }
-                ui.painter().text(
-                    egui::pos2(rect.left() + 14.0, rect.top() + 16.0),
-                    egui::Align2::LEFT_CENTER,
-                    title,
-                    egui::FontId::new(14.0, egui::FontFamily::Proportional),
-                    if selected { C_TEAL } else { C_INK },
-                );
-                let sub = if is_new {
-                    format!("{monster} · 刚刚")
-                } else {
-                    format!("{monster} · {:.0} 分钟前", (now - id_ts(id)) / 60.0)
-                };
-                ui.painter().text(
-                    egui::pos2(rect.left() + 14.0, rect.top() + 38.0),
-                    egui::Align2::LEFT_CENTER,
-                    sub,
-                    egui::FontId::new(11.5, egui::FontFamily::Proportional),
-                    C_GREY,
-                );
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    picked = Some(id.clone());
-                }
-                ui.add_space(2.0);
             }
         });
-    picked
+    if let Some(id) = delete {
+        state.delete = Some(id);
+    }
+    out.picked = picked;
+    out
+}
+
+/// 一行历史：标题 + 副标题（小妖 · 相对时间）+ 右侧删除按钮。
+///
+/// 返回 `(被点的会话 id, 删除按钮点到的会话 id)`。
+fn history_row(
+    ui: &mut egui::Ui,
+    it: &HistItem,
+    cur: &str,
+    now: f64,
+    text_w: f32,
+    armed: bool,
+) -> (Option<String>, Option<String>) {
+    let selected = it.id == cur;
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), H_ROW), egui::Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, R_SM, C_TEAL_SOFT);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            2.0,
+            C_TEAL,
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, R_SM, C_FILL_HOVER);
+    }
+    let show_del = resp.hovered() || armed || selected;
+    // 有删除按钮时标题让出按钮宽度，避免文字压到按钮下面
+    let title_w = if show_del { text_w - H_SM } else { text_w };
+    let title = line_that_fits(
+        ui,
+        &it.title,
+        egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
+        title_w.max(40.0),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + SP3, rect.top() + H_ROW * 0.32),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
+        if selected { C_TEAL } else { C_INK },
+    );
+    let when = rel_time(now, it.date);
+    let sub = line_that_fits(
+        ui,
+        &format!("{} · {}", it.monster_name, when),
+        egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+        text_w,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + SP3, rect.top() + H_ROW * 0.70),
+        egui::Align2::LEFT_CENTER,
+        sub,
+        egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+        C_GREY,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    // 删除按钮盖在行右端：平时只在悬停/选中时出现，不打扰阅读。
+    let mut del_hit = None;
+    if show_del {
+        let btn = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - H_SM - SP1, rect.center().y - H_SM * 0.5),
+            egui::vec2(H_SM, H_SM),
+        );
+        let inner = ui.interact(btn, egui::Id::new(("hist-del", &it.id)), egui::Sense::click());
+        let fill = if armed { Color32::from_rgb(0xFB, 0xEE, 0xEB) } else { C_CARD };
+        ui.painter().rect(btn, R_SM, fill, egui::Stroke::new(1.0_f32, if armed { C_RED } else { C_LINE }));
+        let ink = if armed { C_RED } else { C_GREY };
+        let c = btn.center();
+        let d = SP1 * 0.75;
+        ui.painter().line_segment(
+            [egui::pos2(c.x - d, c.y), egui::pos2(c.x + d, c.y)],
+            egui::Stroke::new(1.4_f32, ink),
+        );
+        if inner.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if armed {
+            // 二次确认：按钮本身换成「确认」小字，再点一次才真正删除
+            ui.painter().text(
+                egui::pos2(c.x, rect.top() + H_ROW * 0.5),
+                egui::Align2::CENTER_BOTTOM,
+                "",
+                egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+                C_RED,
+            );
+            ui.painter().text(
+                egui::pos2(c.x, btn.bottom() + SP1),
+                egui::Align2::CENTER_TOP,
+                "再点删除",
+                egui::FontId::new(10.5, egui::FontFamily::Proportional),
+                C_RED,
+            );
+        }
+        if inner.clicked() {
+            del_hit = Some(it.id.clone());
+        }
+    }
+
+    // 点删除按钮不该同时打开会话：按钮区域吃掉点击（interact 在上层）
+    let picked = if resp.clicked() && del_hit.is_none() { Some(it.id.clone()) } else { None };
+    ui.add_space(SP1);
+    (picked, del_hit)
+}
+
+/// 相对时间：刚刚 / 分钟 / 小时 / 天，超过一天就显示具体日期。
+pub fn rel_time(now: f64, then: f64) -> String {
+    let ago = (now - then).max(0.0);
+    if ago < 180.0 {
+        "刚刚".to_string()
+    } else if ago < 3600.0 {
+        format!("{:.0} 分钟前", ago / 60.0)
+    } else if ago < 86400.0 {
+        format!("{:.0} 小时前", ago / 3600.0)
+    } else {
+        chrono::DateTime::from_timestamp(then as i64, 0)
+            .map(|dt| {
+                use chrono::Datelike;
+                let d = dt.with_timezone(&chrono::Local);
+                format!("{}月{}日", d.month(), d.day())
+            })
+            .unwrap_or_else(|| format!("{:.0} 天前", ago / 86400.0))
+    }
 }
 
 /// 会话 id 里带了创建时刻（`sess-<秒>`），解析失败当 0（显示为很久以前）。
-fn id_ts(id: &str) -> f64 {
+/// 界面与业务层共用：历史分组的「今天/昨天/更早」就靠它。
+pub fn sess_secs(id: &str) -> f64 {
     // 会话 id 形如 `sess-<秒>` 或 `sess-<秒>-<n>`：取「sess-」后的第一段秒数。
     id.strip_prefix("sess-")
         .unwrap_or(id)
@@ -1473,29 +2039,56 @@ fn id_ts(id: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 设置抽屉里的分组标题：大留白 + 细分割线，不用色块。
-pub fn setting_group(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(18.0);
-    hline(ui);
-    ui.label(RichText::new(title).size(FS_SUB).strong().color(C_GREY));
-    ui.add_space(8.0);
+/// 设置抽屉里的分组标题：分割线 + 一行「序号 + 组名」，不用色块/嵌套卡片。
+/// 首个分组不画线（顶栏下面已经有 SP4 留白），避免出现双线。
+pub fn setting_group(ui: &mut egui::Ui, title: &str, first: bool) -> egui::Response {
+    if first {
+        ui.add_space(SP2);
+    } else {
+        ui.add_space(SP5);
+        hline(ui);
+    }
+    let resp = ui.label(RichText::new(title).size(T_AUX).strong().color(C_GREY));
+    ui.add_space(SP2);
+    resp
 }
 
-/// 右下角常驻设置按钮（圆角小方块 + 三横图标），返回是否被点。
+/// Tab 焦点循环：给定一份有序的停靠点清单和「当前焦点」，返回下一个。
+///
+/// 正向 Tab 走到最后一个回到第一个；Shift+Tab 反之。当前焦点不在清单里
+/// （例如刚从主区 Tab 进来）时，正向落到第一个、反向落到最后一个。
+/// 清单为空返回 None（调用方据此不动焦点）。
+pub fn tab_next(stops: &[egui::Id], cur: Option<egui::Id>, shift: bool) -> Option<egui::Id> {
+    let n = stops.len();
+    if n == 0 {
+        return None;
+    }
+    let idx = cur.and_then(|c| stops.iter().position(|s| *s == c));
+    let i = match (idx, shift) {
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+        (None, false) => 0,
+        (None, true) => n - 1,
+    };
+    Some(stops[i])
+}
+
+/// 右下角常驻设置按钮（圆形小按钮 + 三横图标），返回是否被点。
 pub fn settings_fab(ui: &mut egui::Ui, open: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(FAB, FAB), egui::Sense::click());
     let hovered = resp.hovered();
     let fill = if open || hovered { C_TEAL } else { C_CARD };
     let ink = if open || hovered { Color32::WHITE } else { C_TEAL };
-    ui.painter().rect(rect, 14.0, fill, egui::Stroke::new(1.0_f32, C_LINE));
+    // 真圆：半径 = 直径一半，不再用圆角方块
+    ui.painter().circle(rect.center(), FAB * 0.5, fill, egui::Stroke::new(1.0_f32, C_LINE));
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let cx = rect.center().x;
     for k in 0..3 {
-        let y = rect.center().y - 6.0 + k as f32 * 6.0;
+        let y = rect.center().y - SP2 + k as f32 * SP2;
         ui.painter().line_segment(
-            [egui::pos2(cx - 8.0, y), egui::pos2(cx + 8.0, y)],
+            [egui::pos2(cx - SP2, y), egui::pos2(cx + SP2, y)],
             egui::Stroke::new(1.6_f32, ink),
         );
     }
@@ -1504,6 +2097,11 @@ pub fn settings_fab(ui: &mut egui::Ui, open: bool) -> bool {
 
 /// 危险操作按钮：朱砂描边、白底。点一次只置 `armed`（进入「再点一次确认」）。
 pub fn danger_button(ui: &mut egui::Ui, text: &str, armed: bool) -> bool {
+    danger_button_resp(ui, text, armed).clicked()
+}
+
+/// 同上，但把完整 `Response` 交出去（抽屉的 Tab 焦点清单要用它的 id）。
+pub fn danger_button_resp(ui: &mut egui::Ui, text: &str, armed: bool) -> egui::Response {
     let label = if armed { format!("{text}？再点一次确认") } else { text.to_string() };
     let resp = ui.add(
         egui::Button::new(RichText::new(label).size(13.5).color(C_RED))
@@ -1514,5 +2112,90 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str, armed: bool) -> bool {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.clicked()
+    resp
+}
+
+/// 右侧滑出抽屉的外框：白底、1px 细线、左侧投影（表示压在主页上）。
+/// 抽屉里不许再套 `card_frame`——同一屏最多两级边框（页面 / 这里）。
+pub fn drawer_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(C_CARD)
+        .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+        .shadow(egui::epaint::Shadow {
+            offset: egui::vec2(-SP1, 0.0),
+            blur: 24.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(40),
+        })
+        .inner_margin(egui::Margin::symmetric(SP4, SP4))
+}
+
+/// 抽屉 / 侧栏用的一个分组小标题行（不带线，给二级标题用）。
+pub fn group_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(T_AUX).strong().color(C_GREY));
+    ui.add_space(SP2);
+}
+
+/// 设置项一行：左标签 + 右侧控件区（同一个 `H_CTRL` 高度，左右边缘对齐）。
+pub fn setting_row(ui: &mut egui::Ui, label: &str, right: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width() * 0.38, H_CTRL),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(T_BODY).color(C_INK));
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            right(ui);
+        });
+    });
+}
+
+/// 居中的阅读栏宽度：宽窗口限宽 `PAGE_MAX`，窄窗口吃满可用宽度。
+pub fn content_width(ui: &egui::Ui) -> f32 {
+    ui.available_width().min(PAGE_MAX)
+}
+
+/// 首页正文列：宽屏居中限宽 `PAGE_MAX`，窄屏吃满。页眉、消息流、输入框都走它，
+/// 这样它们的左边缘永远落在同一条竖线上。
+pub fn page_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let w = content_width(ui);
+    centered_column(ui, w, add);
+}
+
+/// 居中限宽后的一行内容（调用方在里面排版）。宽屏时左右留出对称空白。
+pub fn centered_column(ui: &mut egui::Ui, w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let pad = ((avail - w) * 0.5).max(0.0);
+    // 高度必须取「横向布局之前」的父级剩余高度：`ui.horizontal` 内部的子布局
+    // 可用高度是无限的，在里面再问 `available_height()` 会得到 0 或者一个
+    // 假的大值——滚动区就会长到屏幕顶端，把消息流压成贴着分隔线的一条缝。
+    let h = ui.available_height();
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        ui.allocate_ui_with_layout(
+            egui::vec2(w, h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| add(ui),
+        );
+        ui.add_space(pad);
+    });
+}
+
+/// 抽屉打开时的压暗层：把主区整体压到半透明墨色下，抽屉本身浮在上面。
+/// 返回被点中的空白（关闭抽屉）。点击穿透被这张全屏交互层吃掉，不会误触主页。
+pub fn scrim(ctx: &egui::Context, alpha_t: f32) -> bool {
+    let screen = ctx.screen_rect();
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new("drawer-scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let a = (alpha_t.clamp(0.0, 1.0) * 64.0) as u8;
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(a));
+            clicked = resp.clicked();
+        });
+    clicked
 }

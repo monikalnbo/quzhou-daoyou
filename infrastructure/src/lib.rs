@@ -11,6 +11,7 @@ pub mod http_client;
 #[cfg(feature = "http-server")]
 pub mod http_server;
 pub mod openai;
+pub mod prefs;
 pub mod sled_store;
 
 use serde::{Deserialize, Serialize};

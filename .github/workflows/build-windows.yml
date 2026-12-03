@@ -77,6 +77,16 @@ jobs:
       - name: Unit tests (log module)
         run: cargo test -p sanguai-infrastructure -- applog
 
+      # 设置项持久化：单测（字段级容错 / 原子写）+ 跨进程集成测试。
+      # 后者用 std::process::Command 真起两个进程，验证「改值 → 关闭 → 重开仍是新值」，
+      # 并用 SANXIAOYAO_CONFIG_DIR 指到临时目录，不碰真实用户配置。
+      - name: Unit + cross-process tests (settings persistence)
+        run: cargo test -p sanguai-infrastructure --test prefs_persist --lib prefs
+
+      # 抽屉的 Tab 焦点循环：纯函数单测（正向/反向/回绕/外来焦点进环/空环）。
+      - name: Unit tests (drawer tab focus ring)
+        run: cargo test -p sanguai-ui --lib tab_tests
+
       # 真实运行自检：从分发包里各启动一次三个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。
       # SANXIAOYAO_NO_DIALOG=1：panic 自检不要弹系统框。

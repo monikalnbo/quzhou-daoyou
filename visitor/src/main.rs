@@ -20,9 +20,11 @@ use sanguai_application::{ChatRequest, ChatResponse, SanGuaiServices, Unavailabl
 use sanguai_domain::*;
 use sanguai_infrastructure::embedded::OfflineStore;
 use sanguai_infrastructure::http_client::HttpBackendClient;
+use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::{applog, load_seed, ConnConfig, LocalStore};
 use sanguai_ui as kit;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -95,9 +97,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if kit::verify_cli() {
         return Ok(());
     }
+    // 窗口尺寸可用环境变量覆盖（截图脚本按 1180 / 860 / 720 三档拍摄）。
+    // 只影响初始窗口大小，不改变 min_inner_size 的产品下限。
+    let env_f = |k: &str, d: f32| -> f32 {
+        std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(d)
+    };
+    let init_w = env_f("SANXIAOYAO_UI_WIDTH", 1180.0);
+    let init_h = env_f("SANXIAOYAO_UI_HEIGHT", 800.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 800.0])
+            .with_inner_size([init_w, init_h])
             .with_min_inner_size([720.0, 600.0])
             .with_title("三小妖上岗 · 游客端"),
         ..Default::default()
@@ -108,7 +117,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| {
             kit::setup_fonts(&cc.egui_ctx);
             kit::setup_style(&cc.egui_ctx);
-            Ok(Box::new(VisitorApp::new(&cc.egui_ctx)))
+            let mut app = VisitorApp::new(&cc.egui_ctx);
+            // 截图脚本用：启动即展开抽屉 / 历史浮层（不影响正常使用）。
+            if std::env::var("SANXIAOYAO_UI_DRAWER").as_deref() == Ok("1") {
+                app.drawer_open = true;
+            }
+            if std::env::var("SANXIAOYAO_UI_HIST").as_deref() == Ok("1") {
+                app.hist_open = true;
+            }
+            if std::env::var("SANXIAOYAO_UI_SEED").as_deref() == Ok("1") {
+                app.seed_demo_history();
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| -> Box<dyn std::error::Error> { format!("窗口运行失败：{e}").into() })
@@ -147,8 +167,15 @@ struct VisitorApp {
     /// 设置抽屉开合 + 滑出进度（0..1）。
     drawer_open: bool,
     drawer_anim: f32,
-    /// 窄窗口下左侧历史面板的开合。
+    /// 抽屉的 Tab 焦点陷阱：按下 Tab/Shift+Tab 的这一帧先记下来，
+    /// 等抽屉画完、拿到本帧控件清单后再决定焦点给谁。
+    drawer_focus_cycle: Option<bool>, // Some(shift) = 这一帧要挪焦点
+    /// 抽屉内可聚焦控件的顺序清单（每帧按绘制顺序重建）。
+    drawer_stops: Vec<egui::Id>,
+    /// 窄窗口下左侧历史浮层的开合。
     hist_open: bool,
+    /// 宽窗口下左侧历史栏的开合（Ctrl+B / 栏头按钮）。
+    side_open: bool,
     hist_anim: f32,
     /// 设置抽屉里的「找小妖问问」自由输入。
     ask_input: String,
@@ -168,9 +195,28 @@ struct VisitorApp {
     base_url: String,
     token: String,
     conn_status: String,
-    /// 上次落盘的偏好值，避免每帧写库。
+    /// 上次落盘的偏好值，避免每帧写文件。
     last_anim_on: bool,
     last_volume: f32,
+
+    // ── 本轮新增：文件配置 / 历史列表交互 / 键盘 / 离线 / 首次引导 ──────────
+    /// 设置项（小妖 / 音量 / 动画 / 是否已完成首次引导），落本地配置文件。
+    prefs: Prefs,
+    /// 配置文件真实路径（启动时打日志，验收时直接看这一行）。
+    #[allow(dead_code)]
+    prefs_path: PathBuf,
+    /// 历史侧栏的搜索 / 筛选 / 删除确认状态。
+    hist_ui: kit::HistoryUi,
+    /// 窄窗口下历史浮层自己的搜索状态（两个入口各自独立，避免互相串味）。
+    hist_ui_narrow: kit::HistoryUi,
+    /// 首次打开（没有配置、也没有历史）→ 先选一只小妖，只出现一次。
+    guide_open: bool,
+    /// 后台探活：独立的快速 ping（1.5s 连接超时），结果走 channel 回主线程。
+    online: bool,
+    ping_tx: Sender<bool>,
+    ping_rx: Receiver<bool>,
+    ping_inflight: bool,
+    next_ping: f64,
 }
 
 fn now_secs() -> f64 {
@@ -184,6 +230,21 @@ impl VisitorApp {
     fn new(ctx: &egui::Context) -> Self {
         let store = LocalStore::open("sanguai_visitor_db");
         applog::info("配置", "本地存储已打开：sanguai_visitor_db");
+        // 设置项走独立的本地配置文件（用户配置目录，不写在 exe 旁边）。
+        let (pf, pf_path) = prefs::load("visitor");
+        let fresh_install = !pf_path.is_file();
+        applog::info(
+            "配置",
+            format!(
+                "设置文件：{}（{}）小妖={} 音量={:.2} 动画={} 引导完成={}",
+                pf_path.display(),
+                if fresh_install { "首次运行，使用默认值" } else { "已载入" },
+                pf.monster,
+                pf.volume,
+                pf.anim,
+                pf.guide_done
+            ),
+        );
         let conn: ConnConfig = store.get("conn").unwrap_or_default();
         applog::info(
             "配置",
@@ -202,6 +263,8 @@ impl VisitorApp {
             .into_iter()
             .map(|(id, monster)| SessionMeta { id, monster })
             .collect();
+        // 盘上是否有过任何会话：没有=可以走首次引导。
+        let nodata = history.is_empty();
         let mut chats: HashMap<String, kit::ChatState> = HashMap::new();
         let mut legacy_msgs: Option<Vec<ChatMessage>> = None;
         if history.is_empty() {
@@ -213,12 +276,19 @@ impl VisitorApp {
                 }
             }
         }
+        // 既没有配置也没有历史 = 真·首次打开：先让用户选一只小妖（只出现一次）。
+        let first_run = nodata && !pf_path.is_file();
+        // 设置文件里的「当前小妖」优先：重启后仍停在上次那只。
+        let cur_monster = if monsters().iter().any(|m| m.id == pf.monster) {
+            pf.monster.clone()
+        } else {
+            prefs::DEFAULT_MONSTER.to_string()
+        };
         let cur_sess = if let Some(first) = history.first() {
             first.id.clone()
         } else {
             let id = format!("sess-{}", now_secs() as i64);
-            let monster = "dujiao".to_string();
-            history.push(SessionMeta { id: id.clone(), monster: monster.clone() });
+            history.push(SessionMeta { id: id.clone(), monster: cur_monster.clone() });
             id
         };
         // 载入所有会话的消息（含旧版导入）。
@@ -238,11 +308,16 @@ impl VisitorApp {
             }
             chats.insert(meta.id.clone(), kit::ChatState { msgs, ..Default::default() });
         }
-        let cur = history
-            .iter()
-            .find(|m| m.id == cur_sess)
-            .map(|m| m.monster.clone())
-            .unwrap_or_else(|| "dujiao".to_string());
+        let cur = if first_run {
+            // 还没选过就先用默认小妖垫着，引导层会立刻盖上来。
+            cur_monster.clone()
+        } else {
+            history
+                .iter()
+                .find(|m| m.id == cur_sess)
+                .map(|m| m.monster.clone())
+                .unwrap_or(cur_monster.clone())
+        };
 
         // 设备标识：首次运行生成，之后一直复用（清库才会变）。
         let device_id: String = match store.get::<String>("device_id") {
@@ -254,7 +329,16 @@ impl VisitorApp {
             }
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut app = Self {
+        let (ping_tx, ping_rx) = std::sync::mpsc::channel::<bool>();
+        applog::info(
+            "引导",
+            if first_run {
+                "首次打开（无配置、无历史），先进入选小妖引导".to_string()
+            } else {
+                format!("非首次打开：历史 {} 条，引导已完成={}", history.len(), pf.guide_done)
+            },
+        );
+        let app = Self {
             assets: kit::Assets::load(ctx),
             store,
             device_id,
@@ -270,11 +354,14 @@ impl VisitorApp {
             offline_now: false,
             drawer_open: false,
             drawer_anim: 0.0,
+            drawer_focus_cycle: None,
+            drawer_stops: Vec::new(),
             hist_open: false,
+            side_open: true,
             hist_anim: 0.0,
             ask_input: String::new(),
-            anim_on: true,
-            volume: 0.8,
+            anim_on: pf.anim,
+            volume: pf.volume,
             confirm_clear_chat: false,
             confirm_clear_all: false,
             demo: kit::DemoPlan::from_env(),
@@ -286,15 +373,46 @@ impl VisitorApp {
             base_url: conn.base_url,
             token: conn.token,
             conn_status: String::new(),
-            last_anim_on: true,
-            last_volume: 0.8,
+            last_anim_on: pf.anim,
+            last_volume: pf.volume,
+            prefs: pf,
+            prefs_path: pf_path,
+            hist_ui: kit::HistoryUi::default(),
+            hist_ui_narrow: kit::HistoryUi::default(),
+            guide_open: first_run,
+            online: false,
+            ping_tx,
+            ping_rx,
+            ping_inflight: false,
+            // 启动后 0.4 秒做第一次探活
+            next_ping: now_secs() + 0.4,
         };
-        app.anim_on = app.store.get::<bool>("pref_anim").unwrap_or(true);
-        app.volume = app.store.get::<f64>("pref_volume").unwrap_or(0.8) as f32;
-        app.last_anim_on = app.anim_on;
-        app.last_volume = app.volume;
         app.persist_history();
         app
+    }
+
+    /// 把内存里的设置项写回本地配置文件（临时文件 + rename 的原子写法在 prefs 里）。
+    fn save_prefs(&mut self) {
+        self.prefs.monster = self.cur.clone();
+        self.prefs.volume = self.volume;
+        self.prefs.anim = self.anim_on;
+        let p = self.prefs.clone();
+        match prefs::save("visitor", &p) {
+            Ok(path) => applog::info(
+                "配置",
+                format!(
+                    "设置已保存 {}：小妖={} 音量={:.2} 动画={} 引导完成={}",
+                    path.display(),
+                    p.monster,
+                    p.volume,
+                    p.anim,
+                    p.guide_done
+                ),
+            ),
+            Err(e) => applog::warn("配置", format!("设置保存失败：{e}")),
+        }
+        self.last_anim_on = self.anim_on;
+        self.last_volume = self.volume;
     }
 
     fn conn(&self) -> ConnConfig {
@@ -356,6 +474,42 @@ impl VisitorApp {
         self.persist_history();
     }
 
+    /// 演示 / 截图用：造 4 条历史会话。标题刻意长短不一，用来核对列表行只占
+    /// 一行、超宽截断加省略号，而不是换行把行撑高。
+    fn seed_demo_history(&mut self) {
+        let now = now_secs() as i64;
+        let demos = [
+            (now - 300, "dujiao", "衢州三怪是哪三小妖？各自管什么"),
+            (now - 1800, "baibu", "白布小妖是什么来头，为什么会出现在孔庙附近的老街"),
+            (now - 7200, "yaya", "夜里十一点从水亭门走到北门街安不安全"),
+            (now - 90000, "dujiao", "住民宿要注意什么"),
+        ];
+        for (t, mon, first) in demos {
+            let id = format!("sess-{t}");
+            if self.history.iter().any(|m| m.id == id) {
+                continue;
+            }
+            self.history.push(SessionMeta { id: id.clone(), monster: mon.to_string() });
+            let mut st = kit::ChatState::default();
+            st.msgs = vec![
+                ChatMessage {
+                    role: Role::Bot,
+                    text: PersonaService::greeting(mon, None),
+                    tag: None,
+                },
+                ChatMessage { role: Role::User, text: first.to_string(), tag: None },
+                ChatMessage {
+                    role: Role::Bot,
+                    text: "这是演示用的历史记录，只为截图核对列表截断效果。".to_string(),
+                    tag: None,
+                },
+            ];
+            self.chats.insert(id, st);
+        }
+        // id 是 sess-<秒>，越大越新：新的排在上面，和「新对话在上」一致
+        self.history.sort_by(|a, b| b.id.cmp(&a.id));
+    }
+
     /// 切换小妖：优先回到这只小妖最近的会话，没有就新建一个。
     fn select_monster(&mut self, monster: String) {
         if monster == self.cur {
@@ -369,6 +523,8 @@ impl VisitorApp {
         } else {
             self.new_session(monster);
         }
+        // 当前选中的小妖是设置项：切换当场落盘，重启后仍是这只。
+        self.save_prefs();
     }
 
     fn clear_current(&mut self) {
@@ -503,6 +659,142 @@ impl VisitorApp {
         }
     }
 
+    /// 后台探活：独立的轻量线程（连接 1.5s / 整体 2s 超时），4 秒一轮。
+    /// 回来后只改状态，不重启、不重建任何界面——置灰/解除置灰都是同一帧生效。
+    fn poll_ping(&mut self, ctx: &egui::Context) {
+        while let Ok(ok) = self.ping_rx.try_recv() {
+            self.ping_inflight = false;
+            if ok != self.online {
+                applog::info(
+                    "连接",
+                    if ok { "探活成功：后台在线（输入区自动解除置灰）" } else { "探活失败：后台离线（输入区置灰）" },
+                );
+            }
+            self.online = ok;
+            if ok {
+                self.offline_now = false;
+            }
+        }
+        let now = now_secs();
+        if !self.ping_inflight && now >= self.next_ping {
+            self.ping_inflight = true;
+            self.next_ping = now + 4.0;
+            let conn = self.conn();
+            let tx = self.ping_tx.clone();
+            std::thread::spawn(move || {
+                let ok = HttpBackendClient::new(&conn).quick_ping().is_ok();
+                let _ = tx.send(ok);
+            });
+        }
+        // 探活靠时间推进，不是用户操作驱动：每秒请求一次重绘。
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    /// 键盘：Ctrl+, 抽屉 / Ctrl+B 历史 / Esc 按层级关闭。
+    ///
+    /// 修饰键组合只在「ctrl/cmd 按下」时匹配，普通字母仍照常进入输入框；
+    /// Esc 用层级栈决定关哪个（抽屉在最上、历史浮层次之），且只消化一次。
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (comma, b, esc, tab) = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            (
+                cmd && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::Comma),
+                cmd && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Tab),
+            )
+        });
+        // 抽屉打开时的 Tab：记下方向，等抽屉画完再在抽屉内部挪焦点。
+        // （egui 自己的 Tab 是按「上一帧所有控件」排序找下一个，抽屉一打开
+        //  焦点会跑到主区的控件上；这里接管，保证焦点只在抽屉里循环。）
+        if tab && self.drawer_open {
+            self.drawer_focus_cycle = Some(ctx.input(|i| i.modifiers.shift));
+        }
+        if comma {
+            self.toggle_drawer();
+        }
+        if b {
+            // 宽窗口折叠/展开左侧历史栏；窄窗口控制左上角浮层。
+            if ctx.screen_rect().width() >= kit::WIDE_MIN {
+                self.side_open = !self.side_open;
+            } else {
+                self.hist_open = !self.hist_open;
+            }
+        }
+        // ── Esc：按层级，先关最上面的那个；引导层必须选小妖，不响应 Esc ────
+        if esc && !self.guide_open {
+            if self.drawer_open {
+                self.drawer_open = false;
+                self.confirm_clear_chat = false;
+                self.confirm_clear_all = false;
+            } else if self.hist_open && ctx.screen_rect().width() < kit::WIDE_MIN {
+                self.hist_open = false;
+            }
+        }
+    }
+
+
+    /// 没配后台是产品默认的本地知识库模式（第 4 轮的语义），不该被当成离线锁死。
+    fn input_offline(&self) -> bool {
+        if self.base_url.trim().is_empty() {
+            return false;
+        }
+        self.offline_now || !self.online
+    }
+
+    /// 打开设置时（无论是 FAB / 快捷键）统一清掉二次确认状态。
+    fn toggle_drawer(&mut self) {
+        self.drawer_open = !self.drawer_open;
+        self.confirm_clear_chat = false;
+        self.confirm_clear_all = false;
+        self.drawer_focus_cycle = None;
+    }
+
+    /// 抽屉关掉后，如果焦点还停在抽屉里的控件上，释放掉（否则 Tab 会指向看不见的控件）。
+    fn release_drawer_focus(&mut self, ctx: &egui::Context) {
+        if self.drawer_open || self.drawer_stops.is_empty() {
+            return;
+        }
+        let stops = self.drawer_stops.clone();
+        ctx.memory_mut(|m| {
+            if let Some(cur) = m.focused() {
+                if stops.contains(&cur) {
+                    m.surrender_focus(cur);
+                }
+            }
+        });
+    }
+
+    /// 抽屉的 Tab 焦点陷阱（在抽屉画完之后调用）。
+    ///
+    /// egui 0.29 不公开「本帧所有可聚焦控件」，所以这里显式维护一张有序清单：
+    /// 抽屉里每个可聚焦控件画完就登记自己的 id（顺序即代码顺序 = 视觉顺序）。
+    /// 按 Tab 时取当前焦点的下一个、Shift+Tab 取上一个，到头回绕。
+    /// 焦点永远只在这张清单里，主区控件轮不到。
+    fn drawer_tab_trap(&mut self, ctx: &egui::Context) {
+        let Some(shift) = self.drawer_focus_cycle.take() else {
+            return;
+        };
+        // 基准 = 上一帧还在抽屉里的那个焦点。egui 在本帧开头已经用 Tab 挪过一次，
+        // 它可能挪去了主区的控件；用户真正看着的上一帧焦点才是起点。
+        let cur = ctx.memory(|m| {
+            self.drawer_stops
+                .iter()
+                .copied()
+                .find(|id| m.had_focus_last_frame(*id))
+        });
+        if let Some(id) = kit::tab_next(&self.drawer_stops, cur, shift) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    /// 登记一个「Tab 能停」的控件（按钮 / 输入框 / 滑条）。纯文字标题不登记。
+    fn tab_stop(&mut self, id: egui::Id) {
+        if !self.drawer_stops.contains(&id) {
+            self.drawer_stops.push(id);
+        }
+    }
+
     fn do_story(&mut self) {
         let sess = self.cur_sess.clone();
         let mid = self.cur.clone();
@@ -527,7 +819,7 @@ impl VisitorApp {
     fn presence(&self) -> kit::Presence {
         if self.thinking {
             kit::Presence::Replying
-        } else if self.offline_now {
+        } else if self.input_offline() {
             kit::Presence::Away
         } else {
             kit::Presence::Online
@@ -543,13 +835,79 @@ impl VisitorApp {
                 .find(|m| matches!(m.role, Role::User))
                 .map(|m| m.text.clone())
         });
+        // 只做一处粗上限（40 字），真正的按宽度截断交给 `kit::line_that_fits`，
+        // 避免「源码截 14 字 + 宽度再截一次」的双重省略号。
         let t = first_user.unwrap_or_else(|| "新对话".to_string());
-        let t: String = t.chars().take(14).collect();
-        if t.chars().count() >= 14 {
-            format!("{t}…")
-        } else {
-            t
+        t.chars().take(40).collect()
+    }
+
+    /// 历史侧栏的数据投影：供 `kit::history_panel` 搜索 / 筛选 / 分组 / 删除。
+    /// `date` 取会话 id 里的创建时刻，`haystack` 是该会话所有消息正文。
+    fn history_items(&self) -> Vec<kit::HistItem> {
+        self.history
+            .iter()
+            .map(|m| {
+                let hay = self
+                    .chats
+                    .get(&m.id)
+                    .map(|s| {
+                        s.msgs
+                            .iter()
+                            .map(|msg| msg.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                kit::HistItem::new(
+                    m.id.clone(),
+                    self.sess_title(&m.id),
+                    monster_by_id(&m.monster).name.to_string(),
+                    kit::sess_secs(&m.id),
+                    hay,
+                )
+            })
+            .collect()
+    }
+
+    /// 删除一条历史：盘上消息、内存会话、元信息三处一起清。
+    /// 删的是当前会话时，自动落到剩余最新的一条（没有就新建一个）。
+    fn delete_session(&mut self, id: &str) {
+        self.store.put(&format!("chat:visitor:{id}"), &Vec::<ChatMessage>::new());
+        self.store.put(&format!("session:visitor:{id}"), &String::new());
+        self.chats.remove(id);
+        self.history.retain(|m| m.id != id);
+        if self.cur_sess == id {
+            if let Some(first) = self.history.first() {
+                self.cur_sess = first.id.clone();
+                self.cur = first.monster.clone();
+                self.switch_t = now_secs();
+            } else {
+                let m = self.cur.clone();
+                self.new_session(m);
+            }
+            self.thinking = false;
         }
+        self.persist_history();
+        applog::info("历史", format!("已删除会话 {id}"));
+    }
+
+    /// 首次打开引导里选定一只小妖：切过去、记下「引导已完成」并立刻落盘，
+    /// 之后不会再出现。
+    fn finish_guide(&mut self, monster: String) {
+        self.select_monster(monster);
+        self.guide_open = false;
+        self.prefs.guide_done = true;
+        self.save_prefs();
+        applog::info("引导", format!("首次引导完成，已选小妖={}", self.cur));
+    }
+
+    /// 打开一个已有会话：切当前会话 + 把头像台切到该会话的小妖。
+    fn open_session(&mut self, id: String) {
+        self.cur_sess = id.clone();
+        if let Some(meta) = self.history.iter().find(|m| m.id == id) {
+            self.cur = meta.monster.clone();
+        }
+        self.thinking = false;
     }
 
     fn suggestions_for(&self) -> Vec<String> {
@@ -616,37 +974,55 @@ impl VisitorApp {
 }
 
 impl VisitorApp {
-    /// 设置抽屉内容：三组，留白 + 细分割线分区，不堆色块。
+    /// 设置抽屉内容：三组（小妖 / 找小妖问问 / 通用）。
+    ///
+    /// 收纳规则：整个抽屉只有 `drawer_frame` 这一级边框，组与组之间只用
+    /// SP5 留白 + 一条 hline 分隔，**不做卡片套卡片**。
     fn drawer(&mut self, ui: &mut egui::Ui) -> Option<kit::ChatAction> {
         let mut action = None;
+        // 每帧重建 Tab 焦点清单：顺序 = 下面的绘制顺序 = 视觉顺序（从上到下）。
+        self.drawer_stops.clear();
+
+        // 抽屉标题行：固定，不参与滚动。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("设置").size(19.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("设置").size(kit::T_TITLE).strong().color(kit::C_TEAL));
+            let mut close_id = None;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::ghost_button(ui, "收起").clicked() {
+                let r = kit::mini_button(ui, "收起");
+                close_id = Some(r.id);
+                if r.clicked() {
                     self.drawer_open = false;
                 }
             });
+            if let Some(id) = close_id {
+                self.tab_stop(id);
+            }
         });
-        ui.add_space(4.0);
+        ui.add_space(kit::SP3);
+        kit::hline(ui);
+        ui.add_space(kit::SP1);
 
+        let full_w = ui.available_width();
         egui::ScrollArea::vertical()
             .id_salt("drawer-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(full_w);
 
-                // ① 小妖
-                kit::setting_group(ui, "小妖");
-                let ms = monsters();
-                for m in &ms {
+                // ── ① 小妖：一行一只，行高 H_ROW，头像 32 ─────────────────
+                kit::setting_group(ui, "小妖", true);
+                for m in &monsters() {
                     let selected = m.id == self.cur;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 66.0), egui::Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), kit::H_ROW),
+                        egui::Sense::click(),
+                    );
+                    self.tab_stop(resp.id);
                     if resp.hovered() && !selected {
-                        ui.painter().rect_filled(rect, 10.0, egui::Color32::from_rgb(0xFD, 0xFB, 0xF6));
+                        ui.painter().rect_filled(rect, kit::R_SM, kit::C_FILL_HOVER);
                     }
-                    let c = egui::pos2(rect.left() + 30.0, rect.center().y);
-                    let r = 22.0;
+                    let r = kit::SP4;
+                    let c = egui::pos2(rect.left() + r + kit::SP3, rect.center().y);
                     ui.painter().circle_filled(c, r, kit::C_IMG_BG);
                     match self.assets.avatar(m.id).cloned() {
                         Some(t) => kit::circle_image(ui.painter(), &t, c, r),
@@ -655,36 +1031,39 @@ impl VisitorApp {
                                 c,
                                 egui::Align2::CENTER_CENTER,
                                 m.name.chars().next().unwrap_or('妖'),
-                                egui::FontId::new(r * 0.9, egui::FontFamily::Proportional),
+                                egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
                                 kit::C_TEAL,
                             );
                         }
                     }
-                    ui.painter().circle_stroke(
-                        c,
-                        r,
-                        egui::Stroke::new(1.0_f32, kit::C_LINE),
-                    );
+                    ui.painter()
+                        .circle_stroke(c, r, egui::Stroke::new(1.0_f32, kit::C_LINE));
+                    let text_x = c.x + r + kit::SP3;
                     ui.painter().text(
-                        egui::pos2(rect.left() + 62.0, rect.top() + 22.0),
+                        egui::pos2(text_x, rect.center().y - kit::SP3 * 0.7),
                         egui::Align2::LEFT_CENTER,
-                        m.name,
-                        egui::FontId::new(15.0, egui::FontFamily::Proportional),
+                        &m.name,
+                        egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
                         kit::C_TEAL,
                     );
                     ui.painter().text(
-                        egui::pos2(rect.left() + 62.0, rect.top() + 44.0),
+                        egui::pos2(text_x, rect.center().y + kit::SP3 * 0.85),
                         egui::Align2::LEFT_CENTER,
-                        format!("专管{}", m.role),
-                        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                        kit::line_that_fits(
+                            ui,
+                            &format!("专管{}", m.role),
+                            egui::FontId::new(kit::T_AUX, egui::FontFamily::Proportional),
+                            rect.width() - (text_x - rect.left()) - kit::SP7,
+                        ),
+                        egui::FontId::new(kit::T_AUX, egui::FontFamily::Proportional),
                         kit::C_GREY,
                     );
                     if selected {
                         ui.painter().text(
-                            egui::pos2(rect.right() - 10.0, rect.center().y),
+                            egui::pos2(rect.right() - kit::SP1, rect.center().y),
                             egui::Align2::RIGHT_CENTER,
                             "当前",
-                            egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                            egui::FontId::new(kit::T_AUX, egui::FontFamily::Proportional),
                             kit::C_TEAL,
                         );
                     }
@@ -694,87 +1073,130 @@ impl VisitorApp {
                     if resp.clicked() && !selected {
                         self.select_monster(m.id.to_string());
                     }
-                    ui.add_space(2.0);
                 }
 
-                // ② 找小妖问问
-                kit::setting_group(ui, "找小妖问问");
+                // ── ② 找小妖问问：说明 + 整行快捷问 + 输入框 + 两个次操作 ────
+                kit::setting_group(ui, "找小妖问问", false);
                 ui.label(
-                    RichText::new(format!("问{}点什么，发送后回到对话区。", monster_by_id(&self.cur).name))
-                        .size(12.5)
-                        .color(kit::C_GREY),
+                    RichText::new(format!(
+                        "问{}点什么，发送后回到对话区。",
+                        monster_by_id(&self.cur).name
+                    ))
+                    .size(kit::T_AUX)
+                    .color(kit::C_GREY),
                 );
-                ui.add_space(6.0);
+                ui.add_space(kit::SP3);
                 let presets: Vec<String> = self
                     .seed_visitor
                     .iter()
-                    .take(4)
+                    .take(3)
                     .map(|qa| qa.q.clone())
                     .collect();
                 for q in presets {
-                    if kit::chip(ui, &q) {
+                    // 整行快捷问：与输入框同高，超宽截断成一行，不换行撑高
+                    let label = kit::line_that_fits(
+                        ui,
+                        &q,
+                        egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
+                        full_w - kit::SP4 * 2.0,
+                    );
+                    let resp = ui.add_sized(
+                        [full_w, kit::H_CTRL],
+                        egui::Button::new(RichText::new(label).size(kit::T_BODY).color(kit::C_INK))
+                            .fill(kit::C_BG)
+                            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                            .rounding(egui::Rounding::same(kit::R_SM)),
+                    );
+                    self.tab_stop(resp.id);
+                    if resp.clicked() {
                         action = Some(kit::ChatAction::Send(q));
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(kit::SP1);
                 }
-                ui.add_space(6.0);
-                let w = ui.available_width();
+                ui.add_space(kit::SP2);
                 let resp = ui.add_sized(
-                    [w, 38.0],
+                    [full_w, kit::H_CTRL],
                     egui::TextEdit::singleline(&mut self.ask_input)
                         .hint_text("或者直接写你想问的…")
-                        .margin(egui::vec2(10.0, 8.0)),
+                        .margin(egui::vec2(kit::SP3, kit::SP2)),
                 );
+                self.tab_stop(resp.id);
                 let mut submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(6.0);
+                ui.add_space(kit::SP2);
+                let mut stop_ids = Vec::new();
                 ui.horizontal(|ui| {
-                    if kit::primary_button(ui, "发送", kit::C_TEAL).clicked() {
+                    let r = kit::primary_button(ui, "发送", kit::C_TEAL);
+                    stop_ids.push(r.id);
+                    if r.clicked() {
                         submit = true;
                     }
-                    if kit::ghost_button(ui, "讲个故事").clicked() {
+                    ui.add_space(kit::SP2);
+                    let r = kit::ghost_button(ui, "讲个故事");
+                    stop_ids.push(r.id);
+                    if r.clicked() {
                         action = Some(kit::ChatAction::Story);
                     }
-                    if kit::ghost_button(ui, "三小妖打卡线").clicked() {
+                    let r = kit::ghost_button(ui, "打卡线");
+                    stop_ids.push(r.id);
+                    if r.clicked() {
                         action = Some(kit::ChatAction::Route);
                     }
                 });
+                for id in stop_ids {
+                    self.tab_stop(id);
+                }
                 if submit && !self.ask_input.trim().is_empty() {
                     action = Some(kit::ChatAction::Send(self.ask_input.trim().to_string()));
                 }
 
-                // ③ 通用
-                kit::setting_group(ui, "通用");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("音量").size(13.5).color(kit::C_INK));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.volume, 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                    });
+                // ── ③ 通用：音量 / 动画 / 后台连接 / 清空 ───────────────────
+                kit::setting_group(ui, "通用", false);
+                let mut vol_id = None;
+                kit::setting_row(ui, "音量", |ui| {
+                    let r = ui.add(
+                        egui::Slider::new(&mut self.volume, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    vol_id = Some(r.id);
                 });
+                if let Some(id) = vol_id {
+                    self.tab_stop(id);
+                }
                 ui.label(
                     RichText::new("当前版本没有语音播报，音量只记录偏好。")
-                        .size(11.5)
+                        .size(kit::T_AUX)
                         .color(kit::C_GREY),
                 );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("动画").size(13.5).color(kit::C_INK));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.checkbox(&mut self.anim_on, "");
-                    });
+                ui.add_space(kit::SP3);
+                let mut anim_id = None;
+                kit::setting_row(ui, "动画", |ui| {
+                    anim_id = Some(ui.checkbox(&mut self.anim_on, "").id);
                 });
+                if let Some(id) = anim_id {
+                    self.tab_stop(id);
+                }
                 ui.label(
                     RichText::new("关掉后头像台只显示静态立绘，不再播放帧动画。")
-                        .size(11.5)
+                        .size(kit::T_AUX)
                         .color(kit::C_GREY),
                 );
-                ui.add_space(14.0);
-                ui.label(RichText::new("后台连接").size(13.5).strong().color(kit::C_INK));
-                ui.add_space(6.0);
-                if kit::conn_form(ui, &mut self.base_url, &mut self.token, &self.conn_status) {
+                ui.add_space(kit::SP5);
+                kit::group_heading(ui, "后台连接");
+                let mut conn_ids: Vec<egui::Id> = Vec::new();
+                let saved = kit::conn_form_flat_ids(
+                    ui,
+                    &mut self.base_url,
+                    &mut self.token,
+                    &self.conn_status,
+                    |ids| {
+                        conn_ids = ids.to_vec();
+                    },
+                );
+                for id in conn_ids {
+                    self.tab_stop(id);
+                }
+                if saved {
                     let conn = ConnConfig {
                         base_url: self.base_url.trim().to_string(),
                         token: self.token.trim().to_string(),
@@ -796,9 +1218,14 @@ impl VisitorApp {
                         }
                     };
                 }
-                ui.add_space(16.0);
-                ui.horizontal_wrapped(|ui| {
-                    if kit::danger_button(ui, "清空当前对话", self.confirm_clear_chat) {
+                ui.add_space(kit::SP5);
+                kit::hline(ui);
+                ui.add_space(kit::SP3);
+                let mut stop_ids = Vec::new();
+                ui.horizontal(|ui| {
+                    let rb = kit::danger_button_resp(ui, "清空当前对话", self.confirm_clear_chat);
+                    stop_ids.push(rb.id);
+                    if rb.clicked() {
                         if self.confirm_clear_chat {
                             self.clear_current();
                             self.confirm_clear_chat = false;
@@ -806,7 +1233,9 @@ impl VisitorApp {
                             self.confirm_clear_chat = true;
                         }
                     }
-                    if kit::danger_button(ui, "清空全部历史", self.confirm_clear_all) {
+                    let rb = kit::danger_button_resp(ui, "清空全部历史", self.confirm_clear_all);
+                    stop_ids.push(rb.id);
+                    if rb.clicked() {
                         if self.confirm_clear_all {
                             self.clear_all();
                             self.confirm_clear_all = false;
@@ -815,7 +1244,7 @@ impl VisitorApp {
                         }
                     }
                 });
-                ui.add_space(24.0);
+                ui.add_space(kit::SP5);
             });
         action
     }
@@ -824,6 +1253,7 @@ impl VisitorApp {
 impl eframe::App for VisitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_ping(ctx);
         self.run_demo(ctx);
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -835,103 +1265,132 @@ impl eframe::App for VisitorApp {
             target,
             if self.drawer_open { 0.18 } else { 0.14 },
         );
-        if self.anim_on != self.last_anim_on {
-            self.last_anim_on = self.anim_on;
-            self.store.put("pref_anim", &self.anim_on);
-        }
-        if (self.volume - self.last_volume).abs() > f32::EPSILON {
-            self.last_volume = self.volume;
-            self.store.put("pref_volume", &(self.volume as f64));
+        // 通用设置改动 → 当场写配置文件（同值不重复写）。
+        if self.anim_on != self.last_anim_on || (self.volume - self.last_volume).abs() > f32::EPSILON {
+            self.save_prefs();
         }
 
-        let wide = ctx.screen_rect().width() >= 900.0;
+        // ── 快捷键：Ctrl+, 设置抽屉 / Ctrl+B 历史 / Esc 分层关闭 ──
+        // 都是带修饰键的组合或 Esc，不会和正常打字冲突（Ctrl+, 打不出逗号）。
+        self.handle_shortcuts(ctx);
 
-        // ① 左侧：对话历史（宽窗口常驻；窄窗口折叠成左上角按钮）。
-        if wide {
+        // 宽窄断点：< WIDE_MIN(860) 时左侧历史收起成左上角按钮，正文列吃满。
+        // 最窄 720（窗口 min_inner_size）时，历史栏完全不占宽度。
+        let wide = ctx.screen_rect().width() >= kit::WIDE_MIN;
+
+        // ① 左侧：对话历史（宽窗口常驻，可折叠；窄窗口折叠成左上角按钮）。
+        //    exact_width 固定，resizable(false)：窄窗口下不会被压缩变形。
+        if wide && self.side_open {
             egui::SidePanel::left("visitor-history")
-                .exact_width(236.0)
+                .exact_width(kit::HISTORY_W)
                 .resizable(false)
                 .frame(
                     egui::Frame::none()
                         .fill(kit::C_BG)
-                        .inner_margin(egui::Margin::symmetric(16.0, 16.0)),
+                        .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP4)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("对话历史").size(14.0).strong().color(kit::C_TEAL));
+                        ui.label(RichText::new("对话历史").size(kit::T_BODY).strong().color(kit::C_TEAL));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if kit::ghost_button(ui, "＋ 新对话").clicked() {
+                            // 折叠成一条窄栏：只留左上角一个按钮（Ctrl+B 同效）
+                            if kit::mini_button(ui, "‹").clicked() {
+                                self.side_open = false;
+                            }
+                            ui.add_space(kit::SP1);
+                            if kit::mini_button(ui, "＋ 新对话").clicked() {
                                 let m = self.cur.clone();
                                 self.new_session(m);
                             }
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(kit::SP2);
                     let now = now_secs();
-                    let items: Vec<(String, String, String)> = self
-                        .history
-                        .iter()
-                        .map(|m| {
-                            let title = self.sess_title(&m.id);
-                            let mon = monster_by_id(&m.monster).name.to_string();
-                            (m.id.clone(), title, mon)
-                        })
-                        .collect();
-                    if let Some(id) = kit::history_list(ui, &items, &self.cur_sess, now) {
-                        self.cur_sess = id.clone();
-                        if let Some(meta) = self.history.iter().find(|m| m.id == id) {
-                            self.cur = meta.monster.clone();
-                        }
-                        self.thinking = false;
+                    let items = self.history_items();
+                    let out = kit::history_panel(ui, &mut self.hist_ui, &items, &self.cur_sess, now);
+                    if let Some(id) = self.hist_ui.delete.take() {
+                        self.delete_session(&id);
+                    }
+                    if let Some(id) = out.picked {
+                        self.open_session(id);
                     }
                 });
         }
 
-        // ② 顶部固定：页眉 + 头像台。首页不再有「选择小妖 / 找小妖问问」入口。
+        // ② 顶部：页眉 + 身份行（圆头像 + 名字 + 状态一行小字）。
         let monster = monster_by_id(&self.cur);
+        let presence = self.presence();
         egui::TopBottomPanel::top("visitor-top")
-            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 10.0)))
+            .frame(
+                egui::Frame::none()
+                    .fill(kit::C_BG)
+                    .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP2)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if !wide {
-                        if kit::ghost_button(ui, "☰ 历史").clicked() {
-                            self.hist_open = !self.hist_open;
+                // 页眉与身份行走同一个限宽正文列，左边缘对齐。
+                kit::page_column(ui, |ui| {
+                    // 页眉行：窄窗口时高度固定成 H_SM，和宽窗口的纯文字标题同高，
+                    // 避免「☰ 历史」按钮把整块往下撑、通知气泡顶到顶部。
+                    ui.horizontal(|ui| {
+                        if !wide || !self.side_open {
+                            // 历史收起后的入口：左上角一个小按钮，不挤压头像行
+                            ui.add_sized(
+                                [ui.available_width().min(72.0), kit::H_SM],
+                                egui::Button::new(
+                                    RichText::new("☰ 历史").size(kit::T_AUX).color(kit::C_TEAL),
+                                )
+                                .fill(kit::C_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                                .rounding(egui::Rounding::same(kit::R_PILL)),
+                            )
+                            .clicked()
+                            .then(|| self.hist_open = !self.hist_open);
+                            ui.add_space(kit::SP2);
                         }
-                        ui.add_space(6.0);
-                    }
-                    ui.label(RichText::new("三小妖上岗").size(20.0).strong().color(kit::C_TEAL));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.offline_now {
-                            ui.label(
-                                RichText::new("离线模式")
-                                    .size(11.5)
-                                    .color(kit::C_GREY),
-                            );
-                        }
-                        ui.label(RichText::new("游客端 · 导览").size(12.0).color(kit::C_GREY));
+                        ui.label(RichText::new("三小妖上岗").size(kit::T_BODY).strong().color(kit::C_TEAL));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.input_offline() {
+                                ui.label(RichText::new("后台离线").size(kit::T_AUX).color(kit::C_GOLD));
+                            } else if self.offline_now {
+                                // 本轮这一句是离线回答的标注（后台请求失败、走了本地知识库）
+                                ui.label(RichText::new("离线模式").size(kit::T_AUX).color(kit::C_GREY));
+                            }
+                            ui.label(RichText::new("游客端 · 导览").size(kit::T_AUX).color(kit::C_GREY));
+                        });
                     });
+                    ui.add_space(kit::SP3);
+                    // 头像台：圆头像 + 名字 + 状态，一行高度 H_ROW = 56
+                    kit::avatar_header(ui, &self.assets, &monster, presence, kit::H_ROW);
+                    // 顶部与中部之间的分隔线：只用 1px 细线，不用色块/卡片
+                    ui.add_space(kit::SP3);
+                    kit::hline(ui);
                 });
-                ui.add_space(4.0);
-                kit::avatar_stage2(
-                    ui,
-                    &self.assets,
-                    &monster,
-                    self.thinking,
-                    self.anim_on,
-                    self.switch_t,
-                    if self.offline_now { Some("离开") } else { None },
-                );
             });
 
-        // ③ 底部固定：输入框。先声明，中间区域吃剩余高度。
+        // ③ 底部：输入框。先声明，中间区域吃剩余高度。
         let mut action = None;
         let sess = self.cur_sess.clone();
         egui::TopBottomPanel::bottom("visitor-compose")
-            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 10.0)))
+            .frame(
+                egui::Frame::none()
+                    .fill(kit::C_BG)
+                    // 右边多留一格「设置按钮」通道，输入行和右下角圆按钮不并排挤在一起
+                    .inner_margin(egui::Margin {
+                        left: kit::SP4,
+                        right: kit::SP4 + kit::FAB + kit::SP2,
+                        top: kit::SP2,
+                        bottom: kit::SP2,
+                    }),
+            )
             .show(ctx, |ui| {
-                if let Some(st) = self.chats.get_mut(&sess) {
-                    action = kit::chat_compose(ui, st, &self.seed_visitor, true);
-                }
+                kit::page_column(ui, |ui| {
+                    kit::hline(ui);
+                    ui.add_space(kit::SP2);
+                    let offline = self.input_offline();
+                    if let Some(st) = self.chats.get_mut(&sess) {
+                        action = kit::chat_compose(ui, st, &self.seed_visitor, true, offline);
+                    }
+                });
             });
         match action {
             Some(kit::ChatAction::Send(t)) => {
@@ -950,60 +1409,55 @@ impl eframe::App for VisitorApp {
             None => {}
         }
 
-        // ④ 中间：空态（放大当前小妖 + 引导语 + 建议问题）或消息流。
+        // ④ 中间：消息流 / 空态。不套卡片——气泡本身就是卡片，再包一层就是
+        //    「卡片里套卡片」的视觉噪音。
         let avatar = self.assets.avatar(&self.cur).cloned();
-        let presence = self.presence();
         let empty = self.is_empty_chat();
         let mut from_suggestion = None;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 8.0)))
+            .frame(
+                egui::Frame::none()
+                    .fill(kit::C_BG)
+                    .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP2)),
+            )
             .show(ctx, |ui| {
-                ui.set_width(ui.available_width());
-                if empty {
-                    let qs = self.suggestions_for();
-                    from_suggestion =
-                        kit::empty_state(ui, &self.assets, &monster, presence, &qs);
-                } else if let Some(st) = self.chats.get_mut(&sess) {
-                    kit::card_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                kit::page_column(ui, |ui| {
+                    if empty {
+                        let qs = self.suggestions_for();
+                        from_suggestion = kit::empty_state(ui, &self.assets, &monster, presence, &qs);
+                    } else if let Some(st) = self.chats.get_mut(&sess) {
                         kit::chat_history(
                             ui,
                             &format!("visitor-{sess}"),
                             st,
                             avatar.as_ref(),
                             self.thinking,
-                            12.0,
+                            kit::SP3,
                         );
-                    });
-                }
+                    }
+                });
             });
         if let Some(q) = from_suggestion {
             self.do_send(q);
         }
 
         let screen = ctx.screen_rect();
+        let narrow = screen.width() < kit::WIDE_MIN;
 
-        // ⑤ 窄窗口：左上角按钮打开左侧浮层历史（不占对话宽度）。
+        // ⑤ 窄窗口：左上角按钮打开左侧浮层历史（不占正文宽度）。
         self.hist_anim = ctx.animate_value_with_time(
             egui::Id::new("hist-anim"),
-            if self.hist_open && !wide { 1.0 } else { 0.0 },
+            if self.hist_open && narrow { 1.0 } else { 0.0 },
             0.16,
         );
         if self.hist_anim > 0.001 {
-            let w = 260.0_f32.min(screen.width() - 48.0);
+            let w = kit::HISTORY_W.min(screen.width() - kit::SP7);
             let x = screen.left() - w + w * self.hist_anim;
             let mut picked = None;
+            let mut deleted = None;
             let mut fresh = false;
             let now = now_secs();
-            let items: Vec<(String, String, String)> = self
-                .history
-                .iter()
-                .map(|m| {
-                    let title = self.sess_title(&m.id);
-                    let mon = monster_by_id(&m.monster).name.to_string();
-                    (m.id.clone(), title, mon)
-                })
-                .collect();
+            let items = self.history_items();
             egui::Area::new(egui::Id::new("history-drawer"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(x, screen.top()))
@@ -1012,25 +1466,35 @@ impl eframe::App for VisitorApp {
                         .fill(kit::C_CARD)
                         .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
                         .shadow(egui::epaint::Shadow {
-                            offset: egui::vec2(4.0, 0.0),
-                            blur: 18.0,
+                            offset: egui::vec2(kit::SP1, 0.0),
+                            blur: 24.0,
                             spread: 0.0,
-                            color: egui::Color32::from_black_alpha(28),
+                            color: egui::Color32::from_black_alpha(40),
                         })
-                        .inner_margin(egui::Margin::symmetric(14.0, 14.0))
+                        .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP4))
                         .show(ui, |ui| {
-                            ui.set_width(w - 28.0);
-                            ui.set_min_height(screen.height() - 28.0);
+                            ui.set_width(w - kit::SP4 * 2.0);
+                            ui.set_min_height(screen.height() - kit::SP4 * 2.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("对话历史").size(14.0).strong().color(kit::C_TEAL));
+                                ui.label(
+                                    RichText::new("对话历史").size(kit::T_BODY).strong().color(kit::C_TEAL),
+                                );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if kit::ghost_button(ui, "＋").clicked() {
+                                    if kit::mini_button(ui, "＋").clicked() {
                                         fresh = true;
                                     }
                                 });
                             });
-                            ui.add_space(8.0);
-                            picked = kit::history_list(ui, &items, &self.cur_sess, now);
+                            ui.add_space(kit::SP2);
+                            let out = kit::history_panel(
+                                ui,
+                                &mut self.hist_ui_narrow,
+                                &items,
+                                &self.cur_sess,
+                                now,
+                            );
+                            picked = out.picked;
+                            deleted = self.hist_ui_narrow.delete.take();
                         });
                 });
             if fresh {
@@ -1038,49 +1502,52 @@ impl eframe::App for VisitorApp {
                 self.new_session(m);
                 self.hist_open = false;
             }
+            if let Some(id) = deleted {
+                // 浮层里删完不自动收起：可能还要接着删下一条。
+                self.delete_session(&id);
+            }
             if let Some(id) = picked {
-                self.cur_sess = id.clone();
-                if let Some(meta) = self.history.iter().find(|m| m.id == id) {
-                    self.cur = meta.monster.clone();
-                }
-                self.thinking = false;
+                self.open_session(id);
                 self.hist_open = false;
             }
         }
 
-        // ⑥ 右下角常驻设置按钮 + 右侧滑出抽屉。
+        // ⑥ 抽屉打开时：主区压暗（全屏 scrim，顺带吃掉误触主区的点击）。
+        //    放在抽屉之前声明，保证抽屉画在它上面（Order::Foreground > Middle）。
+        if self.drawer_anim > 0.001 {
+            if kit::scrim(ctx, self.drawer_anim) {
+                self.drawer_open = false;
+                self.confirm_clear_chat = false;
+                self.confirm_clear_all = false;
+            }
+        }
+
+        // ⑦ 右下角常驻圆形设置按钮 + 右侧滑出抽屉。
         egui::Area::new(egui::Id::new("settings-fab"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(screen.right() - 68.0, screen.bottom() - 68.0))
+            .fixed_pos(egui::pos2(
+                screen.right() - kit::FAB - kit::SP4,
+                screen.bottom() - kit::FAB - kit::SP4,
+            ))
             .show(ctx, |ui| {
                 if kit::settings_fab(ui, self.drawer_open) {
-                    self.drawer_open = !self.drawer_open;
-                    self.confirm_clear_chat = false;
-                    self.confirm_clear_all = false;
+                    self.toggle_drawer();
                 }
             });
 
         if self.drawer_anim > 0.001 {
-            let w = 380.0_f32.min(screen.width() - 24.0);
+            // 抽屉宽度：400 上限；最窄 720 时仍是 400，内容靠 ScrollArea 纵向滚动。
+            let w = kit::DRAWER_W.min(screen.width() - kit::SP5);
             let x = screen.right() - w * self.drawer_anim;
             let mut drawer_action = None;
             egui::Area::new(egui::Id::new("settings-drawer"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(x, screen.top()))
                 .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .fill(kit::C_CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                        .shadow(egui::epaint::Shadow {
-                            offset: egui::vec2(-4.0, 0.0),
-                            blur: 18.0,
-                            spread: 0.0,
-                            color: egui::Color32::from_black_alpha(28),
-                        })
-                        .inner_margin(egui::Margin::symmetric(20.0, 16.0))
+                    kit::drawer_frame()
                         .show(ui, |ui| {
-                            ui.set_width(w - 40.0);
-                            ui.set_min_height(screen.height() - 32.0);
+                            ui.set_width(w - kit::SP4 * 2.0);
+                            ui.set_min_height(screen.height() - kit::SP4 * 2.0);
                             drawer_action = self.drawer(ui);
                         });
                 });
@@ -1100,6 +1567,130 @@ impl eframe::App for VisitorApp {
                 }
                 None => {}
             }
+        }
+        // 抽屉画完了：Tab 的焦点在这里结算（只能在抽屉内循环）。
+        if self.drawer_open {
+            self.drawer_tab_trap(ctx);
+        } else {
+            self.release_drawer_focus(ctx);
+        }
+
+        // ⑧ 首次打开引导：没有配置也没有历史时，直接用一层选小妖。
+        //    选完写 guide_done=true，之后不再出现（只出现一次）。
+        if self.guide_open {
+            self.guide(ctx);
+        }
+    }
+}
+
+impl VisitorApp {
+    /// 首次打开引导：居中一层，三只小妖各一张卡，点哪只就用哪只开始。
+    /// 这一层没有「跳过」——产品要求是「直接引导到选小妖」。
+    fn guide(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let mut chosen: Option<String> = None;
+        egui::Area::new(egui::Id::new("guide-layer"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                // 背景压暗（比抽屉的 scrim 更深：这是全屏引导，不是侧栏）
+                ui.painter()
+                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(90));
+                let card_w = (screen.width() - kit::SP6 * 2.0).min(520.0);
+                let center = screen.center();
+                let area = egui::Rect::from_center_size(
+                    center,
+                    egui::vec2(card_w, kit::SP7 * 4.6),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(area)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                );
+                egui::Frame::none()
+                    .fill(kit::C_CARD)
+                    .rounding(egui::Rounding::same(kit::R_MD))
+                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, kit::SP1),
+                        blur: 32.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(60),
+                    })
+                    .inner_margin(egui::Margin::symmetric(kit::SP5, kit::SP5))
+                    .show(&mut child, |ui| {
+                        ui.set_width(card_w - kit::SP5 * 2.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("先选一只小妖")
+                                    .size(kit::T_TITLE)
+                                    .strong()
+                                    .color(kit::C_TEAL),
+                            );
+                            ui.add_space(kit::SP1);
+                            ui.label(
+                                RichText::new("三只小妖分管不同的事，选好就能直接开聊。之后随时能在设置里换。")
+                                    .size(kit::T_AUX)
+                                    .color(kit::C_GREY),
+                            );
+                        });
+                        ui.add_space(kit::SP4);
+                        let row_w = ui.available_width();
+                        ui.horizontal(|ui| {
+                            let gap = kit::SP3;
+                            let cw = (row_w - gap * 2.0) / 3.0;
+                            for m in &monsters() {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(cw, kit::SP7 * 2.4),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                ui.painter().rect(
+                                    r,
+                                    kit::R_SM,
+                                    if hovered { kit::C_FILL_HOVER } else { kit::C_BG },
+                                    egui::Stroke::new(1.0_f32, if hovered { kit::C_TEAL } else { kit::C_LINE }),
+                                );
+                                let c = egui::pos2(r.center().x, r.top() + kit::H_CTRL);
+                                let rad = kit::SP5 * 0.7;
+                                ui.painter().circle_filled(c, rad, kit::C_IMG_BG);
+                                if let Some(t) = self.assets.avatar(m.id).cloned() {
+                                    kit::circle_image(ui.painter(), &t, c, rad);
+                                }
+                                ui.painter().text(
+                                    egui::pos2(r.center().x, c.y + rad + kit::SP3),
+                                    egui::Align2::CENTER_CENTER,
+                                    m.name,
+                                    egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
+                                    kit::C_TEAL,
+                                );
+                                let role = kit::line_that_fits(
+                                    ui,
+                                    &format!("专管{}", m.role),
+                                    egui::FontId::new(kit::T_AUX, egui::FontFamily::Proportional),
+                                    cw - kit::SP2,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r.center().x, c.y + rad + kit::SP3 + kit::SP4),
+                                    egui::Align2::CENTER_CENTER,
+                                    role,
+                                    egui::FontId::new(kit::T_AUX, egui::FontFamily::Proportional),
+                                    kit::C_GREY,
+                                );
+                                if hovered {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(m.id.to_string());
+                                }
+                                ui.add_space(gap);
+                            }
+                        });
+                    });
+            });
+        if let Some(id) = chosen {
+            self.finish_guide(id);
         }
     }
 }

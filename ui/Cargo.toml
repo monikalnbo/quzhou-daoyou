@@ -6,6 +6,9 @@ description = "三小妖上岗 — 共享 egui 设计系统与聊天组件（接
 
 [dependencies]
 eframe = "0.29"
+# 抽屉里 Tab 焦点陷阱的纯函数需要 egui 的 Id 类型（eframe 已间接引入同一版本）。
+egui = "0.29"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sanguai-domain = { path = "../domain" }
 sanguai-infrastructure = { path = "../infrastructure" }
