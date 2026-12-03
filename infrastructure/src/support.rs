@@ -587,6 +587,10 @@ impl SupportStore {
 
     /// 客服回复：必须是自己接单的 `human` 会话。
     /// 返回带 seq 的回复对象，游客端按 seq 增量拉取。
+    ///
+    /// 错误优先级：先看状态机（未接单 / 已关闭 → [`code::HANDOFF_ILLEGAL_STATE`]），
+    /// 再看归属（别人接的单 → [`code::SUPPORT_FORBIDDEN_SESSION`]）。这样「还没接单就回复」
+    /// 报的是状态问题，而不是误导成「不属于当前客服」。
     pub fn reply(
         &self,
         session_id: &str,
@@ -603,14 +607,14 @@ impl SupportStore {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        if s.state != SessionState::Human {
+            return Err(illegal(s.state, SessionState::Human));
+        }
         if s.assigned_to.as_deref() != Some(username) {
             return Err(ApiError::forbidden(
                 code::SUPPORT_FORBIDDEN_SESSION,
                 "这条会话不属于当前客服",
             ));
-        }
-        if s.state != SessionState::Human {
-            return Err(illegal(s.state, SessionState::Human));
         }
         let seq = next_seq(&s.replies);
         let reply = SupportReplyResponse {
@@ -1158,6 +1162,9 @@ mod tests {
         // 直接给 bot 会话回消息：不存在会话 → 404 而不是静默
         let e = store.reply("missing", "kefu", "hi").unwrap_err();
         assert_eq!(e.code, code::SUPPORT_SESSION_NOT_FOUND);
+        // 未接单（waiting_human）就回复：状态先于归属，409 而不是 403。
+        let e = store.reply("s1", "kefu", "hi").unwrap_err();
+        assert_eq!(e.code, code::HANDOFF_ILLEGAL_STATE);
     }
 
     #[test]

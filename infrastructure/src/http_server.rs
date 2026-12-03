@@ -661,14 +661,14 @@ struct SupportCaller(String);
 async fn support_login(
     State(st): State<ServerState>,
     Json(req): Json<SupportLoginRequest>,
-) -> Result<Json<crate::api_contract::SupportLoginResponse>, (StatusCode, String)> {
+) -> Response {
     match st.support.login(&req) {
         Ok(resp) => {
             crate::telemetry::track(EventProps::SupportLogin(SupportLoginProps {
                 site: "support".to_string(),
                 outcome: "ok".to_string(),
             }));
-            Ok(Json(resp))
+            Json(resp).into_response()
         }
         Err(e) => {
             crate::telemetry::track(EventProps::SupportLogin(SupportLoginProps {
@@ -676,10 +676,12 @@ async fn support_login(
                 outcome: "failed".to_string(),
             }));
             // 登录失败**不进 applog**（日志里不碰密码，连用户名都不写，避免被当成账号枚举线索）。
-            Err((
-                StatusCode::from_u16(e.status).unwrap_or(StatusCode::UNAUTHORIZED),
-                e.message,
-            ))
+            //
+            // 必须是统一外壳：之前这里返回 `(StatusCode, String)`，文本被外壳中间件
+            // 当成「非 JSON 旧端点错误」按 HTTP 状态反推 code，401 一律变成 40101，
+            // 把 `SUPPORT_LOGIN_FAILED(40102)` 吞掉了。改走 [`api_err`] 后
+            // 状态 / code / message 与其余客服端点完全一致。
+            api_err(e)
         }
     }
 }

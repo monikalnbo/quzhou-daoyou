@@ -160,6 +160,8 @@ fn do_read(resp: Result<ureq::Response, ureq::Error>) -> (u16, serde_json::Value
 }
 
 fn login(addr: &str, user: &str, pass: &str) -> (u16, serde_json::Value) {
+    // 登录成功 / 失败都必须走统一外壳（`{code,message,data,request_id}`）；
+    // 若拿到非 JSON 响应，这里会直接 panic，把响应体打出来。
     post(
         addr,
         "/v1/support/login",
@@ -259,15 +261,15 @@ fn illegal_state_transitions_are_rejected_with_codes() {
     assert_eq!(s, 409);
     assert_eq!(v["code"], code::HANDOFF_ILLEGAL_STATE);
 
-    // 未接单就回复（waiting_human）：403 不属于当前客服。
+    // 未接单就回复（waiting_human）：409 非法迁移（状态先于归属判断）。
     let (s, v) = post_support(
         &srv.addr,
         "/v1/support/sess-illegal-1/reply",
         &tok,
         serde_json::json!({ "text": "还没接单就回" }),
     );
-    assert_eq!(s, 403);
-    assert_eq!(v["code"], code::SUPPORT_FORBIDDEN_SESSION);
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["code"], code::HANDOFF_ILLEGAL_STATE);
 
     // 接单后结束：200；再回复 → 409 非法迁移。
     let (_, _) = post_support(
@@ -290,6 +292,7 @@ fn illegal_state_transitions_are_rejected_with_codes() {
         serde_json::json!({ "text": "已关闭还回" }),
     );
     assert_eq!(s, 409, "{v}");
+    assert_eq!(v["code"], code::HANDOFF_ILLEGAL_STATE);
 }
 
 #[test]
@@ -298,9 +301,12 @@ fn mock_pay_is_idempotent_credits_once() {
     // 计费管理是管理动作：先拿客服 token（游客端连调用面都没有）。
     let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
     let tok = token_of(&va);
-    let (s, v) = post(
+    // 下单也是管理动作（support_admin_routes 内），必须带客服 token；
+    // 只带 X-App-Token 会按设计返回 401 + SUPPORT_TOKEN_INVALID。
+    let (s, v) = post_support(
         &srv.addr,
         "/v1/billing/orders",
+        &tok,
         serde_json::json!({ "plan_id": "pro" }),
     );
     assert_eq!(s, 200, "{v}");
