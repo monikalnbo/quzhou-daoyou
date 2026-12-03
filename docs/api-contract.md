@@ -118,7 +118,7 @@
 | GET | `/storage/info` | 存储概览 | `SchemaInfo` |
 | GET / POST | `/handoffs` | 待处理转人工工单 / 发起转人工 | `[HandoffTicket]` / `HandoffTicket` |
 | POST | `/handoffs/accept` | 商家接受工单 | `HandoffTicket` |
-| POST | `/events` | 埋点批量上报 | `{accepted: n}` |
+| POST | `/events` | 埋点批量上报（服务端逐条落盘 `received-events.jsonl`） | `{accepted: n, request_id, stored_path}` |
 | POST | `/support/login` | 客服登录（用户名 + 密码） | `{token, username, display_name, role}` |
 | POST | `/support/request` | 游客 / 商家转人工 `bot → waiting_human` | `SupportSessionView` |
 | GET | `/support/pending` | **需客服 token**：待接待列表（按等待时长倒序） | `[SupportPendingItem]` |

@@ -135,7 +135,8 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 6) { throw "契约测试只跑了 $n 个，少于预期的 6 个" }
+          # 现在文件里共 7 个用例（本轮新增「关键：上报正向路径（开关打开 → 真发 → 服务端落盘 → 同 request_id 可查）」）。
+          if ($n -lt 7) { throw "契约测试只跑了 $n 个，少于预期的 7 个" }
           Write-Host "API 契约集成测试通过：$n 个"
 
       # 客服 / 计费集成测试（第 16~30 项）：真起服务覆盖客服登录鉴权、抢单互斥、
@@ -322,6 +323,89 @@ jobs:
           Remove-Item Env:SANXIAOYAO_EVENT_DIR -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $evt, $cfgid -ErrorAction SilentlyContinue
           Write-Host "==== 已清理临时目录与环境变量 ===="
+
+      # 上报链路正向路径（商业化硬要求）：真起分发包里的 server 二进制，打开上报，
+      # 造真实事件，确认 server 端「真收到 + 真落盘 + 同一 request_id 写进日志」。
+      # 这条补的是之前只证过的「默认关闭」反面：开关打开后到底通不通。
+      - name: Upload chain e2e (server binary, telemetry on, persisted + request_id in log)
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $evt  = Join-Path $env:RUNNER_TEMP "upload-e2e-events"
+          $recv = Join-Path $env:RUNNER_TEMP "upload-e2e-received"
+          $cfgid = Join-Path $env:RUNNER_TEMP "upload-e2e-config"
+          foreach ($d in @($evt, $recv, $cfgid)) { New-Item -ItemType Directory -Force $d | Out-Null }
+
+          $port = Get-Random -Minimum 18000 -Maximum 28000
+          $env:SANXIAOYAO_CONFIG_DIR = $cfgid
+          $env:SANXIAOYAO_EVENT_DIR = $evt
+          $env:SANXIAOYAO_RECEIVED_EVENT_DIR = $recv
+          $env:SANGUAI_HEADLESS = "1"
+          $env:SANGUAI_PORT = "$port"
+
+          Write-Host "==== 启动 dist/server/sanguai-server.exe（--headless，端口 $port） ===="
+          $srv = Start-Process -FilePath ".\sanguai-server.exe" -WorkingDirectory (Resolve-Path "dist/server").Path -ArgumentList "--headless" -PassThru -NoNewWindow
+          $deadline = (Get-Date).AddSeconds(30)
+          $ready = $false
+          while ((Get-Date) -lt $deadline) {
+            try {
+              $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 1
+              if ($h.code -eq 0) { $ready = $true; break }
+            } catch { }
+            Start-Sleep -Milliseconds 300
+          }
+          if (-not $ready) { try { $srv.Kill() } catch {} ; throw "server 30 秒内没起来（端口 $port）" }
+          Write-Host "==== server 已监听 $port（SANGUAI_PORT 覆盖默认端口生效） ===="
+
+          # 客户端真实发一批事件（与游客端同形的 4 个事件），走统一外壳。
+          $body = @{
+            events = @(
+              @{ event = "app_start";   ts = 1764672000000; session_id = "run-e2e-upload"; user_pseudo_id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"; app_version = "1.0.0"; platform = "windows"; props = @{ site = "visitor" } },
+              @{ event = "role_select"; ts = 1764672000100; session_id = "run-e2e-upload"; user_pseudo_id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"; app_version = "1.0.0"; platform = "windows"; props = @{ role = "baibu"; previous = "dujiao" } },
+              @{ event = "chat_send";   ts = 1764672000200; session_id = "run-e2e-upload"; user_pseudo_id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"; app_version = "1.0.0"; platform = "windows"; props = @{ role = "visitor"; channel = "visitor"; length = 12; offline = $false } },
+              @{ event = "app_exit";    ts = 1764672000300; session_id = "run-e2e-upload"; user_pseudo_id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"; app_version = "1.0.0"; platform = "windows"; props = @{ site = "visitor"; uptime_ms = 300 } }
+            )
+          } | ConvertTo-Json -Depth 8
+          $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v1/events" -Method Post `
+            -Headers @{ "X-App-Token" = "sanguai-demo" } -Body $body -ContentType "application/json" -UseBasicParsing
+          $hdrRid = [string]$resp.Headers["x-request-id"]
+          if (-not $hdrRid) { throw "上报响应缺 X-Request-Id" }
+          $j = $resp.Content | ConvertFrom-Json
+          Write-Host "==== 上报响应：code=$($j.code) accepted=$($j.data.accepted) request_id=$($j.data.request_id) ===="
+          if ($j.code -ne 0) { throw "上报响应 code 非 0：$($resp.Content)" }
+          if ($j.data.accepted -ne 4) { throw "server 只确认了 $($j.data.accepted) 条，应为 4" }
+          if ($j.data.request_id -ne $hdrRid) { throw "信封 request_id($($j.data.request_id)) 与响应头($hdrRid) 不一致" }
+
+          # 真落盘断言。
+          $recvFile = Join-Path $recv "received-events.jsonl"
+          if (-not (Test-Path $recvFile)) { throw "server 没有落盘事件文件：$recvFile" }
+          $rows = Get-Content $recvFile | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }
+          Write-Host "==== server 落盘 $($rows.Count) 行（received-events.jsonl 真实内容） ===="
+          $rows | ForEach-Object { $_ | ConvertTo-Json -Depth 6 -Compress | Write-Host }
+          if ($rows.Count -ne 4) { throw "落盘行数 $($rows.Count)，应为 4" }
+          foreach ($r in $rows) {
+            if ($r.request_id -ne $hdrRid) { throw "落盘行 request_id($($r.request_id)) 与响应($hdrRid) 不一致" }
+          }
+          $got = $rows | ForEach-Object { $_.event.event }
+          foreach ($need in @("app_start", "role_select", "chat_send", "app_exit")) {
+            if ($got -notcontains $need) { throw "落盘事件缺少 $need" }
+          }
+          if ($rows | Where-Object { $_.event.session_id -ne "run-e2e-upload" }) { throw "落盘事件 session_id 被改写" }
+
+          # 同一个 request_id 必须能在 server 的运行日志里查到（访问日志 + 落盘日志）。
+          $logDir = "dist/server/logs"
+          if (-not (Test-Path $logDir)) { throw "server 没写运行日志：$logDir" }
+          $logText = (Get-ChildItem $logDir -Filter *.log | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          if ($logText -notmatch [regex]::Escape($hdrRid)) { throw "server 日志里查不到 request_id=$hdrRid" }
+          if ($logText -notmatch "收到事件批次 4 条") { throw "server 日志里没有「收到事件批次 4 条」" }
+          Write-Host "==== server 日志命中 request_id=$hdrRid 与「收到事件批次 4 条」 ===="
+
+          try { $srv.Kill() } catch {}
+          Remove-Item Env:SANXIAOYAO_CONFIG_DIR, Env:SANXIAOYAO_EVENT_DIR, Env:SANXIAOYAO_RECEIVED_EVENT_DIR, Env:SANGUAI_HEADLESS, Env:SANGUAI_PORT -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $evt, $recv, $cfgid -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "dist/server/logs" -ErrorAction SilentlyContinue
+          Write-Host "==== 上报链路端到端通过（4 条真收到、真落盘、request_id 日志可查），环境已清理 ===="
 
       # Windows 上真实走一遍「改值 → 关闭 → 重开仍是新值」：用产品同一套 prefs::load / save_to。
       # 断言文件落在用户配置目录（%APPDATA%\SanXiaoYao），而不是 exe 同目录。

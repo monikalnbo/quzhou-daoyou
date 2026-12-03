@@ -128,6 +128,31 @@
 
 关闭上报后，缓冲会被清空（本地文件不受影响），不会偷偷继续发。
 
+### 服务端收到之后（商业化分析用的数据底座）
+
+- `POST /v1/events` 每收到一批，就**逐条**追加到服务端目录下的
+  `received-events.jsonl`（默认 `<server exe 同目录>/logs/`，可用环境变量
+  `SANXIAOYAO_RECEIVED_EVENT_DIR` 指到别的目录）。
+- 每行格式：
+
+  ```json
+  {"received_ms":1764672000500,"request_id":"req-1764672000499-0001","event":{ "...客户端原始事件..." }}
+  ```
+
+  `request_id` 与 HTTP 响应头 `X-Request-Id`、响应体 `data.request_id`、
+  后台运行日志里的那一行是**同一个值**，可用来把「一批上报」和「一条访问日志」对上号。
+- 响应体：`data = {accepted, request_id, stored_path}`；落盘失败返回 500（不静默丢数据）。
+- 服务端不再二次脱敏（客户端上传前已跑过 `redact`），`event` 字段就是客户端那份。
+
+链路验证（都跑在 GitHub Actions 上，非本地推断）：
+
+- 集成测试 `upload_enabled_client_reaches_server_and_server_persists`
+  （`infrastructure/tests/api_contract.rs`）：开关打开 → 真发 HTTP → 断言服务端落盘
+  两条事件、`request_id` 一端一致。
+- CI 步骤 `Upload chain e2e (server binary, ...)`：真起 `dist/server/sanguai-server.exe`
+  （`SANGUAI_PORT` 指定端口），造 4 条真实事件打 `/v1/events`，断言
+  `accepted=4`、落盘 4 行、`request_id` 在 server 日志里查得到。
+
 ---
 
 ## 6. 怎么验证（都在 GitHub Actions 上跑）

@@ -20,6 +20,15 @@ use sanguai_infrastructure::sled_store::SledPlatformStore;
 
 const TOKEN: &str = sanguai_infrastructure::DEFAULT_TOKEN;
 
+/// 两个用例都要改进程级环境变量 `SANXIAOYAO_RECEIVED_EVENT_DIR`；测试默认并行，
+/// 不串行的话可能读到对方指过去的目录（CI 上会偶发红）。这把锁只影响本文件。
+static RECV_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_recv_env() -> std::sync::MutexGuard<'static, ()> {
+    // 前一个持锁用例 panic 了也照常取锁（不影响本用例断言）。
+    RECV_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 测试服务：后台线程跑自己的 tokio 运行时，进程退出时自然结束
 /// （不 join，避免测试卡在永不返回的 `axum::serve` 上）。
 struct TestServer {
@@ -220,8 +229,12 @@ fn handoff_roundtrip_and_events_ingest() {
     assert_eq!(s2, 400);
     assert_eq!(bad["code"], code::BAD_REQUEST, "{bad}");
 
-    // 埋点批次
-    let (s3, ev, _) = post(
+    // 埋点批次：服务端必须真的把事件落盘，且 `data.request_id` 与响应头同一个值。
+    // 落盘目录用环境变量指到临时目录（不污染 dist / 真实日志目录）。
+    let evt_dir = tmp_db("events_recv");
+    let _guard = lock_recv_env();
+    std::env::set_var("SANXIAOYAO_RECEIVED_EVENT_DIR", &evt_dir);
+    let (s3, ev, ev_rid) = post(
         &srv.addr,
         "/v1/events",
         serde_json::json!({ "events": [ {"event":"app_start"}, {"event":"chat_send"} ] }),
@@ -229,6 +242,27 @@ fn handoff_roundtrip_and_events_ingest() {
     assert_eq!(s3, 200);
     assert_eq!(ev["code"], 0);
     assert_eq!(ev["data"]["accepted"], 2, "{ev}");
+    let rid = ev_rid.expect("上报响应必须带 X-Request-Id");
+    assert_eq!(
+        ev["data"]["request_id"].as_str(),
+        Some(rid.as_str()),
+        "信封 request_id、响应头、落盘 request_id 必须是同一个：{ev}"
+    );
+    let stored = std::fs::read_to_string(evt_dir.join("received-events.jsonl"))
+        .expect("服务端必须真的把上报事件落盘（received-events.jsonl）");
+    let lines: Vec<serde_json::Value> = stored
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("每行必须是一条 JSON"))
+        .collect();
+    assert_eq!(lines.len(), 2, "收到 2 条就该落 2 行：{stored}");
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(l["request_id"].as_str(), Some(rid.as_str()), "第 {i} 行 request_id 对不上：{l}");
+        assert!(l["received_ms"].as_i64().unwrap_or(0) > 1_600_000_000_000, "{l}");
+    }
+    assert_eq!(lines[0]["event"]["event"], "app_start", "{}", lines[0]);
+    assert_eq!(lines[1]["event"]["event"], "chat_send", "{}", lines[1]);
+    std::env::remove_var("SANXIAOYAO_RECEIVED_EVENT_DIR");
 }
 
 #[test]
@@ -247,4 +281,84 @@ fn busy_port_error_is_readable_not_panicking() {
     let msg = res.unwrap_err();
     assert!(msg.contains("端口已被占用"), "{msg}");
     assert!(msg.contains("SANGUAI_PORT"), "错误里要告诉用户怎么换端口：{msg}");
+}
+
+/// 上报链路正向路径（商业化）：客户端把「打开开关 → 事件进缓冲 → 真发 HTTP」
+/// 走完整一遍，服务端真实收到并落盘，同一 request_id 两端能对上。
+///
+/// 之前只证了默认关闭（`disabled_config_sends_nothing`）；这里补的是开着的时候。
+#[test]
+fn upload_enabled_client_reaches_server_and_server_persists() {
+    use sanguai_infrastructure::telemetry::event::{
+        ChatSendProps, EventProps, TelemetryEvent,
+    };
+    use sanguai_infrastructure::telemetry::uploader::{send_batch, UploadConfig};
+
+    let srv = start_server("upload_ok");
+    let evt_dir = tmp_db("upload_recv");
+    let _guard = lock_recv_env();
+    std::env::set_var("SANXIAOYAO_RECEIVED_EVENT_DIR", &evt_dir);
+
+    // 构造两条真实事件（与游客端会发的那两种同形）。
+    let e1 = TelemetryEvent::build(
+        &EventProps::AppStart(sanguai_infrastructure::telemetry::event::AppStartProps {
+            site: "visitor".to_string(),
+        }),
+        1_700_000_000_001,
+        "run-upload-1",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "1.0.0",
+    );
+    let e2 = TelemetryEvent::build(
+        &EventProps::ChatSend(ChatSendProps {
+            role: "visitor".to_string(),
+            channel: "visitor".to_string(),
+            length: 12,
+            offline: false,
+        }),
+        1_700_000_000_002,
+        "run-upload-1",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "1.0.0",
+    );
+
+    // 客户端真实序列化 + 脱敏 + POST（走 ureq，真网络）。
+    let cfg = UploadConfig::from_parts(
+        true,
+        &format!("http://{}", srv.addr),
+        sanguai_infrastructure::DEFAULT_TOKEN,
+    );
+    let lines: Vec<String> = [&e1, &e2]
+        .iter()
+        .map(|e| serde_json::to_string(e).unwrap())
+        .collect();
+    let parsed: Vec<TelemetryEvent> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    send_batch(&cfg, &parsed).expect("上报必须成功（服务端 code==0）");
+
+    // 服务端真实落盘：2 行，字段没走样，request_id 形状正确。
+    let stored = std::fs::read_to_string(evt_dir.join("received-events.jsonl"))
+        .expect("服务端必须收到并落盘");
+    let rows: Vec<serde_json::Value> = stored
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "客户端发了 2 条，服务端就该落 2 行：{stored}");
+    assert_eq!(rows[0]["event"]["event"], "app_start", "{}", rows[0]);
+    assert_eq!(rows[1]["event"]["event"], "chat_send", "{}", rows[1]);
+    assert_eq!(rows[1]["event"]["session_id"], "run-upload-1", "{}", rows[1]);
+    let rid = rows[0]["request_id"].as_str().unwrap_or("");
+    assert!(rid.starts_with("req-"), "落盘行必须带 request_id：{rid:?}");
+    assert_eq!(
+        rows[1]["request_id"].as_str(),
+        Some(rid),
+        "同一批次的落盘行必须是同一个 request_id"
+    );
+
+    // 「同一个 request_id 能从服务端日志查到」由 CI 用真二进制的日志文件做
+    // （本用例进程不初始化 applog，硬读日志是假证据）。
+    std::env::remove_var("SANXIAOYAO_RECEIVED_EVENT_DIR");
 }

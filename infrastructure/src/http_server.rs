@@ -9,7 +9,6 @@
 //!   `request_id` 同时写进响应头 `X-Request-Id` 和后台日志。
 
 use axum::{
-    body::Bytes,
     extract::{Path, Query, State},
     http::{header, HeaderValue, Request, StatusCode},
     middleware::{self, Next},
@@ -34,6 +33,10 @@ use crate::telemetry::event::{
     OrderFailedProps, OrderPaidProps, PlanChangedProps, QuotaExhaustedProps, SupportLoginProps,
     SupportReplySentProps, SupportSessionRequeuedProps,
 };
+
+/// 请求级 id（由 [`envelope`] 中间件写入请求扩展；端点和落盘文件共用同一个值）。
+#[derive(Clone, Debug)]
+pub struct ReqId(pub String);
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -79,6 +82,10 @@ async fn envelope(req: Request<axum::body::Body>, next: Next) -> Response {
     let rid = new_request_id();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let mut req = req;
+    // 把请求 id 放进 extensions：需要把「同一个 id」回给调用方 / 写进落盘文件的
+    // 端点（如 /v1/events）能直接取到，而不是各自再生成一个。
+    req.extensions_mut().insert(ReqId(rid.clone()));
     let resp = next.run(req).await;
     let status = resp.status();
     let (mut parts, body) = resp.into_parts();
@@ -209,17 +216,85 @@ struct HandoffQuery {
     shop_id: Option<String>,
 }
 
-/// 接收上报批次：计数后落「事件」日志（不保存聊天原文，隐私详见 docs/privacy）。
+/// 服务端接收事件落盘目录（环境变量覆盖；默认 `<exe 同目录>/logs`）。
+///
+/// 落地一份原始事件文件，商业分析才有真数据可查：默认 `received-events.jsonl`，
+/// 可用 `SANXIAOYAO_RECEIVED_EVENT_DIR` 把目录换到别处（CI 指 RUNNER_TEMP）。
+pub const RECEIVED_EVENT_DIR_ENV: &str = "SANXIAOYAO_RECEIVED_EVENT_DIR";
+
+fn received_event_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os(RECEIVED_EVENT_DIR_ENV) {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    crate::applog::dir()
+}
+
+/// 追加一行到 `received-events.jsonl`；失败返回中文错误（调用方转 500，不静默丢数据）。
+fn append_received_event(dir: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("received-events.jsonl");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.flush()
+}
+
+/// 接收上报批次：逐条追加到 `received-events.jsonl`，再计数。
+///
+/// 每行是 `{"received_ms": ..., "request_id": "...", "event": {...}}`，
+/// 其中 `event` 就是客户端上报上来的原始事件（服务端不再二次脱敏，客户端已做）。
+/// 响应把服务端 `request_id` 一并回给调用方，可由它去日志里逐条对上。
 async fn ingest_events(
     State(_st): State<ServerState>,
-    body: Bytes,
+    req: Request<axum::body::Body>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // 鉴权已由中间件完成；这里只做计数 + 落一行日志。
+    // 鉴权已由中间件完成。
+    // 用 envelope 中间件放进来的同一个 request_id：落盘行、响应 data、
+    // 响应头 X-Request-Id、后台访问日志四处是同一个值，日志可逐条对上。
+    let rid = req
+        .extensions()
+        .get::<ReqId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_else(crate::api_contract::new_request_id);
+    let body = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("上报体读取失败：{e}")))?;
     let batch: EventBatch = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("上报体解析失败：{e}")))?;
     let n = batch.events.len();
-    crate::applog::info("埋点", format!("收到事件批次 {n} 条"));
-    Ok(Json(serde_json::json!({ "accepted": n })))
+    let received_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let dir = received_event_dir();
+    for ev in &batch.events {
+        let line = serde_json::json!({
+            "received_ms": received_ms,
+            "request_id": rid,
+            "event": ev,
+        });
+        append_received_event(&dir, &line.to_string()).map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("事件落盘失败：{e}"))
+        })?;
+    }
+    crate::applog::info(
+        "埋点",
+        format!(
+            "收到事件批次 {n} 条 落盘={} request_id={rid}",
+            dir.join("received-events.jsonl").display()
+        ),
+    );
+    Ok(Json(serde_json::json!({
+        "accepted": n,
+        "request_id": rid,
+        "stored_path": dir.join("received-events.jsonl").display().to_string(),
+    })))
 }
 
 fn err_status(msg: String) -> (StatusCode, String) {
