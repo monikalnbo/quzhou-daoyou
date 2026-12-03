@@ -122,7 +122,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -197,6 +197,25 @@ jobs:
             if ($txt -notmatch [regex]::Escape($need)) { throw "指标日志里没看到：$need" }
           }
           Write-Host "漏斗指标测试通过：$n 个"
+
+      # 脱敏**反证**（用户第 3 条）：构造含手机号 / 身份证 / 经纬度 / 密钥 /
+      # 长十六进制串的事件，走真实 `send_batch` 发包到一个假的接收端，断言
+      # **真正发出去的请求体**里搜不到任何原文、且有 [phone]/[id_card]/[geo]/[secret]
+      # 占位符；再把这份真实 payload 投给**真服务**，断言服务端落盘的
+      # received-events.jsonl 里同样搜不到原文。
+      - name: Redaction counter-proof (upload payload + server file)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test redact_counter --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "脱敏反证测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "脱敏反证测试只跑了 $n 个" }
+          Write-Host "脱敏反证测试通过：$n 个"
 
       # 真实运行自检：从分发包里各启动一次四个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。
