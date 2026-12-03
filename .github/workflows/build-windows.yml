@@ -36,13 +36,41 @@ jobs:
           Copy-Item target/release/sanguai-merchant.exe  dist/merchant/
           Copy-Item target/release/sanguai-server.exe    dist/server/
 
-          $sysroot = rustc --print sysroot
-          $stdDll = Get-ChildItem "$sysroot/lib/rustlib/*/lib/std-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $stdDll) { throw "找不到 Rust std 动态库 std-*.dll" }
+          # 必须用宿主三元组的 lib 目录：rustlib/ 下同时存在 i686-pc-windows-msvc，
+          # 用 `*/lib/std-*.dll` 通配会先匹配到 32 位那份（坑过：exe 导入表里要的
+          # std-1f18....dll 没被打进包，只有一份 32 位 std-3b7b....dll，Windows 上起不来）。
+          $libdir = (rustc --print target-libdir).Trim()
+          Write-Host "host target libdir: $libdir"
+          $stdDll = Get-ChildItem "$libdir/std-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $stdDll) { throw "找不到 Rust std 动态库 std-*.dll（$libdir）" }
+          Write-Host "std dll: $($stdDll.FullName)"
 
           foreach ($d in @("visitor", "merchant", "server")) {
             Copy-Item target/release/*.dll "dist/$d/"
             Copy-Item $stdDll.FullName "dist/$d/"
+          }
+
+          # 硬校验：exe/业务 dll/std dll 必须都是 x86-64，且每个 exe 导入表里点名的
+          # 那份 std-<hash>.dll 必须真的躺在它自己文件夹里（名字要对上，不是「有个 std 就行」）。
+          function Get-PeMachine($p) {
+            $fs = [IO.File]::OpenRead($p); $br = New-Object IO.BinaryReader($fs)
+            $fs.Position = 0x3c; $lfanew = $br.ReadInt32()
+            $fs.Position = $lfanew + 4; $m = $br.ReadUInt16()
+            $br.Close(); $fs.Close(); return $m
+          }
+          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server")) {
+            $d = $t.Split(':')[0]; $exe = "$($t.Split(':')[1]).exe"; $path = "dist/$d/$exe"
+            $machine = Get-PeMachine $path
+            if ($machine -ne 0x8664) { throw "$path 不是 x86-64 PE（machine=0x$($machine.ToString('x4'))）" }
+            $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+            $want = [regex]::Matches($ascii, 'std-[0-9a-f]{16}\.dll') | ForEach-Object { $_.Value } | Select-Object -First 1
+            if (-not $want) { throw "$path 导入表里没有 std-*.dll" }
+            if (-not (Test-Path "dist/$d/$want")) { throw "$path 需要 $want，但 dist/$d/ 里没有" }
+            foreach ($x in @($path, "dist/$d/$want", "dist/$d/sanguai_domain.dll", "dist/$d/sanguai_application.dll", "dist/$d/sanguai_infrastructure.dll")) {
+              $m = Get-PeMachine $x
+              if ($m -ne 0x8664) { throw "$x 不是 x86-64 PE（machine=0x$($m.ToString('x4'))）" }
+            }
+            Write-Host "OK $path -> $want"
           }
 
       # 资源随包：动画帧已 include_bytes! 编进 exe，这里再附带源视频、
