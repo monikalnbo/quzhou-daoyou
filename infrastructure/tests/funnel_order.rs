@@ -309,6 +309,12 @@ fn funnel_steps_share_one_session_id_and_restore_in_order() {
     assert_eq!(s, 200, "{v}");
 
     // ---- 断言：只读服务端落盘文件，按 session_id 分组、ts 升序还原 ----
+    // 服务端补记走的也是**有界队列 + 后台线程**落盘，请求返回 ≠ 已经写完；
+    // 这里先显式 flush（最多等 5 秒），否则会读到「只有 /v1/events 直写那几行」。
+    let flushed = telemetry::global()
+        .map(|t| t.flush(Duration::from_secs(5)))
+        .unwrap_or(false);
+    assert!(flushed, "服务端埋点队列 5 秒内没刷完盘");
     let rows = read_received(&recv_dir);
     assert!(
         rows.len() >= 5,
