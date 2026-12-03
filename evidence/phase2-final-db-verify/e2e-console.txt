@@ -1,0 +1,84 @@
+BIN=f944b7cb0162c281993865085a0a6e9d4f2c39e2cafd2b44419c9f025bc115c5
+DB_BEFORE_EXISTS=no
+ping={"ok":true,"service":"sanguai-server"}  pid=950542
+NETNS_CHECK=lo UNKNOWN 127.0.0.1/8 ::1/128  
+DAY=2026-12-03 TODAY_START=1796227200000
+
+===== S1 咨询增长（阶段1兼容路径，不带 device/session） =====
+{"total":0,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":0},{"monster":"yaguai","count":0}],"shop_total":null}
+{"answer":"本小妖答你：门票和开放时间会随季节与官方政策调整，衢州还推出过“全球免费游衢州”活动、部分景区在活动日免门票，建议出发前看江郎山景区官方公告确认当天政策，我这里不报死数，免得误导你。","source":"local","suggestions":[],"session_id":null,"topic":"ticket"}
+
+{"answer":"这个问题我这匹布暂时裹不住，怕答错了误导您。您看看下面这几个问题，是我最拿手的；实在急的话，也可以转人工处理。","source":"local","suggestions":["衢州三怪是哪三小妖？","独角小妖是什么来头？","白布小妖是什么来头？"],"session_id":null,"topic":"route"}
+
+{"total":2,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"shop_total":null}
+OK   S1 stats.total(全站,2 次提问) = 2
+OK   S1 chat1.session_id = None
+OK   S1 chat2.session_id = None
+OK   S1 chat1.topic = ticket
+OK   S1 chat2.topic = route
+
+===== S2 按店铺（含未绑定 shop_id:null）+ S6 店铺拆分 =====
+{"answer":"包在布上：三招：掂重量，同大小选沉的，水分足；看表皮，光滑细腻、颜色均匀的好；捏一捏，结实有弹性的新鲜。店里发货都是人工挑过的，收到有问题拍照给我，包处理。","source":"local","suggestions":[],"session_id":null,"topic":"shopping"}
+
+{"answer":"呱，这题我熟——中小型宠物可以带，提前告诉我一声，我给你安排一楼带院子的房。宠物别上床就行，其他随意。","source":"local","suggestions":[],"session_id":null,"topic":"stay"}
+
+{"answer":"亲子房和双床房可以加一张床，加床80元/晚含早餐。下单前告诉我，我提前铺好。呱，就这么定。","source":"local","suggestions":[],"session_id":null,"topic":"stay"}
+
+{"total":5,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":1},{"monster":"yaguai","count":0}],"shop_total":1}
+{"total":5,"by_monster":[{"monster":"dujiao","count":0},{"monster":"baibu","count":0},{"monster":"yaguai","count":2}],"shop_total":2}
+{"total":5,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":2},{"monster":"yaguai","count":2}],"shop_total":null}
+aggregate(days=7): total=5 shops=[(None, 2), ('minsu', 2), ('techang', 1)]
+aggregate(shop_id=techang): total=1 by_monster=[('dujiao', 0), ('baibu', 1), ('yaguai', 0)]
+aggregate(shop_id=minsu): total=2 by_monster=[('dujiao', 0), ('baibu', 0), ('yaguai', 2)]
+OK   S2/S6 aggregate.shops(全站拆分) = [(None, 2), ('minsu', 2), ('techang', 1)]
+OK   S2 stats(shop=techang).total(全站口径) = 5
+OK   S2 stats(shop=techang).shop_total = 1
+OK   S2 stats(shop=techang).by_monster(店铺小妖 baibu) = [('dujiao', 0), ('baibu', 1), ('yaguai', 0)]
+OK   S2 stats(shop=minsu).shop_total = 2
+OK   S2 stats(shop=minsu).by_monster = [('dujiao', 0), ('baibu', 0), ('yaguai', 2)]
+OK   S2 stats 无 shop_id 时 shop_total = None
+shop 不存在 HTTP=404 body=店铺不存在：no-such-shop
+OK   S2 店铺不存在 HTTP 状态 = 404
+
+===== S3 按时间窗（今天 vs 2020 空窗） =====
+NOW(写入后取样)=1796243827215
+window today: total=5 daily=[{'day': '2026-12-03', 'total': 5}]
+window 2020: total=0 shops=[] daily=[]
+OK   S3 今天窗口 total = 5
+OK   S3 2020 空窗 total = 0
+OK   S3 2020 空窗 shops = []
+OK   S3 今日 daily = [{'day': '2026-12-03', 'total': 5}]
+
+===== S4 按提问主题与 heat =====
+topics: [('stay', 2, 1.0), ('route', 1, 0.5), ('shopping', 1, 0.5), ('ticket', 1, 0.5), ('family', 0, 0.0), ('food', 0, 0.0), ('hours', 0, 0.0), ('invoice', 0, 0.0), ('legend', 0, 0.0), ('other', 0, 0.0), ('weather', 0, 0.0)]
+logs?topic=ticket -> 1 [('dujiao', '江郎山门票多少钱')]
+logs?topic=route -> 1 [('baibu', '廿八都古镇怎么走')]
+logs?topic=stay -> 2 [('yaguai', '加床多少钱'), ('yaguai', '民宿能不能带宠物')]
+logs?topic=shopping -> 1 [('baibu', '你们的胡柚怎么卖？')]
+OK   S4 topics.asked(ticket) = 1
+OK   S4 topics.asked(route) = 1
+OK   S4 topics.asked(stay) = 2
+OK   S4 topics.asked(shopping) = 1
+OK   S4 heat(ticket)=1/2 = 0.5
+OK   S4 heat(stay)=1.0 = 1.0
+OK   S4 topic 检索 ticket 条数 = 1
+OK   S4 topic 检索 stay 条数 = 2
+OK   S4 topic 检索 shopping 条数 = 1
+
+===== S5 迁移幂等（重启后条数与 migrated_at_ms 不变） =====
+{"version":2,"server_id":"srv-1a23879a372-0000","migrated_at_ms":1796243825522,"logs":5,"sessions":0,"devices":0,"shop_identities":2}
+logs_before=5
+{"version":2,"server_id":"srv-1a23879a372-0000","migrated_at_ms":1796243825522,"logs":5,"sessions":0,"devices":0,"shop_identities":2}
+{"total":5,"by_monster":[{"monster":"dujiao","count":1},{"monster":"baibu","count":2},{"monster":"yaguai","count":2}],"shop_total":null}
+logs_after=5
+OK   S5 重启后 logs 条数 = 5
+OK   S5 重启后 migrated_at_ms = 1796243825522
+OK   S5 重启后 schema version = 2
+OK   S5 重启后 stats.total = 5
+OK   S5 重启后 storage.logs = 5
+
+===== 汇总 =====
+DAY=2026-12-03
+FAIL_COUNT=0
+OVERALL_FAIL=False
+port freed

@@ -1,0 +1,18 @@
+# 采集时间 2026-12-03 04:42:40 +0800
+## df -h / (删除 target 后)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   29G   12G  71% /
+
+## find -type d -name release（clone + 全部运行目录）
+count=0
+
+## du -sh
+223M	/root/db-final-verify
+314M	/root/db-final-verify-e2e
+314M	/root/db-final-verify-e2e-bin
+315M	/root/db-final-verify-real
+314M	/root/db-final-verify-dbg2
+224K	/root/db-final-verify-evidence
+
+## target 是否还在
+TARGET_ABSENT

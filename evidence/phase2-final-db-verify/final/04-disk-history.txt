@@ -1,0 +1,16 @@
+# 磁盘与 release 检查时间线
+
+## 开工前（克隆前，2026-12-03 04:2x）
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G   25G   15G  63% /
+
+## 克隆后（04:29 前后）
+/dev/vda1        40G   26G   15G  63% /
+
+## debug 构建 + 全部 E2E 跑完、target 未删（04:41）
+/dev/vda1        40G   31G  9.6G  77% /
+target=2.4G
+
+## 删除 target 后（04:42）
+/dev/vda1        40G   29G   12G  71% /
+clone=223M TARGET_ABSENT

@@ -1,0 +1,17 @@
+chatlog:2026-12-02 len=13
+  [0000] id=null ts="20:43:31" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0001] id=null ts="20:43:31" monster="yaguai" shop=null user="衢州有什么好吃的"
+  [0002] id=null ts="20:43:31" monster="baibu" shop="techang" user="胡柚怎么保存"
+  [0003] id=null ts="20:43:31" monster="dujiao" shop=null user="江郎山门票多少钱"
+  [0004] id=null ts="20:48:14" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0005] id=null ts="20:48:43" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0006] id=null ts="20:48:43" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0007] id=null ts="20:48:43" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0008] id=null ts="21:40:16" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0009] id=null ts="21:43:34" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0010] id=null ts="21:53:19" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0011] id=null ts="21:54:02" monster="dujiao" shop=null user="衢州有什么好玩的"
+  [0012] id=null ts="22:02:47" monster="dujiao" shop=null user="衢州有什么好玩的"
+TOTAL_LEGACY_RECORDS=13
+COUNT_KEYS=6
+P2_LOGS_TREE_EXISTS=true
