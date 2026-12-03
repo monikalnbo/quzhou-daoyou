@@ -204,7 +204,7 @@ jobs:
           # 不许弹黑色控制台窗口：从 PE 头直接读，exe 必须是 GUI 子系统（2），
           # 且不得导入 GetConsoleWindow / AllocConsole 这类控制台 API。
           python3 - <<'PYCHECK'
-          import glob, struct, sys
+          import glob, os, struct, sys
           bad = []
           for p in sorted(glob.glob("dist/*/*.exe")):
               d = open(p, "rb").read()
@@ -217,7 +217,8 @@ jobs:
               for api in (b"GetConsoleWindow", b"AllocConsole", b"AttachConsole"):
                   if api in d:
                       bad.append("%s imports console API %s" % (p, api.decode()))
-              if len(glob.glob(p.rsplit('/', 1)[0] + "/std-*.dll")) != 1:
+              # Windows 下路径分隔符是反斜杠，必须用 os.path.dirname。
+              if len(glob.glob(os.path.join(os.path.dirname(p), "std-*.dll"))) != 1:
                   bad.append("%s: unexpected std dll count next to exe" % p)
           if bad:
               print("\n".join(bad))
