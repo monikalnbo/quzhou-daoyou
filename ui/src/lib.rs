@@ -1128,7 +1128,7 @@ pub fn avatar_stage2(
         egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + SP5),
         egui::Align2::CENTER_CENTER,
         monster.name,
-        egui::FontId::new(20.0, egui::FontFamily::Proportional),
+        egui::FontId::new(T_TITLE, egui::FontFamily::Proportional),
         C_TEAL,
     );
     // 状态：在线 / 回复中… / 离开，只用黛青与灰，不闪。
@@ -1286,7 +1286,7 @@ pub fn monster_cards(
                     img_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     m.name.chars().next().unwrap_or('妖'),
-                    egui::FontId::new(22.0, egui::FontFamily::Proportional),
+                    egui::FontId::new(T_TITLE, egui::FontFamily::Proportional),
                     C_GREY,
                 );
             }
@@ -1294,14 +1294,14 @@ pub fn monster_cards(
                 egui::pos2(rect.center().x, rect.top() + 72.0),
                 egui::Align2::CENTER_TOP,
                 m.name,
-                egui::FontId::new(15.5, egui::FontFamily::Proportional),
+                egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
                 C_TEAL,
             );
             painter.text(
                 egui::pos2(rect.center().x, rect.top() + 94.0),
                 egui::Align2::CENTER_TOP,
                 m.role,
-                egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
                 C_GREY,
             );
             // 选中标记：右上角小圆点
@@ -1993,7 +1993,7 @@ fn history_row(
                 egui::pos2(c.x, btn.bottom() + SP1),
                 egui::Align2::CENTER_TOP,
                 "再点删除",
-                egui::FontId::new(10.5, egui::FontFamily::Proportional),
+                egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
                 C_RED,
             );
         }
@@ -2105,10 +2105,10 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str, armed: bool) -> bool {
 pub fn danger_button_resp(ui: &mut egui::Ui, text: &str, armed: bool) -> egui::Response {
     let label = if armed { format!("{text}？再点一次确认") } else { text.to_string() };
     let resp = ui.add(
-        egui::Button::new(RichText::new(label).size(13.5).color(C_RED))
+        egui::Button::new(RichText::new(label).size(T_AUX).color(C_RED))
             .fill(if armed { Color32::from_rgb(0xFB, 0xEE, 0xEB) } else { C_CARD })
             .stroke(egui::Stroke::new(1.0_f32, C_RED))
-            .rounding(egui::Rounding::same(10.0)),
+            .rounding(egui::Rounding::same(R_SM)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
