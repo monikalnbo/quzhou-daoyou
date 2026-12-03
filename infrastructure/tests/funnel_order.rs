@@ -157,6 +157,43 @@ fn get_support(addr: &str, path: &str, token: &str) -> (u16, serde_json::Value) 
     )
 }
 
+/// 读服务端本机埋点落盘（`telemetry` sink 的 `events-*.jsonl`，可能是多个分卷 /
+/// 多天的文件），返回与 [`read_received`] 同形状的列表。
+fn read_local_events(dir: &std::path::Path) -> Vec<(String, i64, String, serde_json::Value)> {
+    let mut out = Vec::new();
+    let Ok(it) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut files: Vec<std::path::PathBuf> = it
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|x| x.to_str()) == Some("jsonl")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("events-"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(l) {
+                out.push((
+                    ev["event"].as_str().unwrap_or_default().to_string(),
+                    ev["ts"].as_i64().unwrap_or(0),
+                    ev["session_id"].as_str().unwrap_or_default().to_string(),
+                    ev["props"].clone(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// 读服务端落盘的事件行，返回 `(event_name, ts, session_id, props)` 列表。
 fn read_received(dir: &std::path::Path) -> Vec<(String, i64, String, serde_json::Value)> {
     let path = dir.join("received-events.jsonl");
@@ -309,38 +346,30 @@ fn funnel_steps_share_one_session_id_and_restore_in_order() {
     );
     assert_eq!(s, 200, "{v}");
 
-    // ---- 断言：只读服务端落盘文件，按 session_id 分组、ts 升序还原 ----
-    // 服务端补记走的也是**有界队列 + 后台线程**落盘，请求返回 ≠ 已经写完；
-    // 这里先显式 flush（最多等 5 秒），否则会读到「只有 /v1/events 直写那几行」。
+    // ---- 断言：读「客户端上报落盘」+「服务端本机埋点落盘」两份真实文件，合并还原 ----
+    // 客户端事件（chat_send / session_end）经 /v1/events 落到 received-events.jsonl；
+    // 服务端补记的漏斗事件走 telemetry 有界队列，落到服务端本机 events-*.jsonl。
+    // 两者都按事件顶层 session_id 关联——这正是分析侧的真实取数方式。
+    // 服务端补记是异步写盘，请求返回 ≠ 已经写完，所以先显式 flush（最多 5 秒）。
     let flushed = telemetry::global()
         .map(|t| t.flush(Duration::from_secs(5)))
         .unwrap_or(false);
     assert!(flushed, "服务端埋点队列 5 秒内没刷完盘");
     if let Some(t) = telemetry::global() {
         let c = t.counters();
-        // 把「事件到底写没写」摊开：written 是成功落盘数，write_fails/dropped 是丢失原因。
         eprintln!(
             "埋点落盘计数：written={} write_fails={} dropped={}",
             c.written, c.write_fails, c.dropped
         );
-        let local = std::fs::read_dir(&evt_dir)
-            .map(|it| {
-                it.filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        eprintln!("埋点目录 {evt_dir:?} 文件：{local:?}");
-        for f in &local {
-            if let Ok(txt) = std::fs::read_to_string(evt_dir.join(f)) {
-                eprintln!("埋点 {f} 内容概览：{txt}");
-            }
-        }
+        assert_eq!(c.write_fails, 0, "服务端埋点写盘失败：{c:?}");
     }
-    let rows = read_received(&recv_dir);
+    let mut rows = read_received(&recv_dir);
+    let local_rows = read_local_events(&evt_dir);
+    eprintln!("客户端上报落盘 {} 行；服务端本机埋点 {} 行", rows.len(), local_rows.len());
+    rows.extend(local_rows);
     assert!(
         rows.len() >= 5,
-        "服务端落盘行数太少：{rows:#?}"
+        "两份事件文件合计行数太少：{rows:#?}"
     );
 
     // 全部转人工/接单/回复事件都必须带同一个客户端 session_id（顶层）。
@@ -362,6 +391,17 @@ fn funnel_steps_share_one_session_id_and_restore_in_order() {
     // 按 ts 升序还原顺序（同一时刻用原始落盘先后兜底）。
     let mut ordered = funnel.clone();
     ordered.sort_by_key(|r| r.1);
+    // 只看漏斗要点；support_login 之类属于客服自己的会话，不在这条游客会话的时间线上。
+    ordered.retain(|r| {
+        matches!(
+            r.0.as_str(),
+            "chat_send"
+                | "handoff_to_human_requested"
+                | "handoff_accepted"
+                | "support_reply_sent"
+                | "session_end"
+        )
+    });
     let names: Vec<&str> = ordered.iter().map(|r| r.0.as_str()).collect();
     assert_eq!(
         names,
