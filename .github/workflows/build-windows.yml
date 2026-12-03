@@ -223,6 +223,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $evt = Join-Path $env:RUNNER_TEMP "events-ci"
           New-Item -ItemType Directory -Force $evt | Out-Null
+          # 匿名标识写的是「用户配置目录」（SANXIAOYAO_CONFIG_DIR，否则 %APPDATA%\SanXiaoYao），
+          # 不是事件目录。这里单独指一个空目录，既不污染真实 APPDATA，也不和事件文件混在一起。
+          $cfgid = Join-Path $env:RUNNER_TEMP "events-ci-config"
+          New-Item -ItemType Directory -Force $cfgid | Out-Null
+          $env:SANXIAOYAO_CONFIG_DIR = $cfgid
           $env:SANXIAOYAO_EVENT_DIR = $evt
           $env:SANXIAOYAO_EVENT_SELFTEST = "1"
           $env:SANXIAOYAO_NO_DIALOG = "1"
@@ -293,8 +298,8 @@ jobs:
             if ($all -match [regex]::Escape($bad)) { throw "事件日志里出现聊天原文类字段 $bad" }
           }
 
-          # 匿名标识单独落盘，重开要复用（同目录再读一次，形状与文件内容一致）。
-          $pid1 = Join-Path $evt "pseudo_id.txt"
+          # 匿名标识单独落盘在配置目录（identity_dir()），重开要复用。
+          $pid1 = Join-Path $cfgid "pseudo_id.txt"
           if (-not (Test-Path $pid1)) { throw "没有生成 pseudo_id.txt" }
           $id = (Get-Content $pid1 -Raw).Trim()
           if ($id.Length -ne 36) { throw "pseudo_id.txt 内容不是 36 字符：$id" }
