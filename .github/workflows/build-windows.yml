@@ -147,6 +147,51 @@ jobs:
           }
           Write-Host "==== 日志自检通过，dist 下的 logs 已清理 ===="
 
+      # Windows 上真实走一遍「改值 → 关闭 → 重开仍是新值」：用产品同一套 prefs::load / save_to。
+      # 断言文件落在用户配置目录（%APPDATA%\SanXiaoYao），而不是 exe 同目录。
+      - name: Settings persistence on Windows (real process restart)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $probe = Get-ChildItem "target/release/prefs_probe.exe" -Recurse | Select-Object -First 1
+          if (-not $probe) { throw "找不到 prefs_probe.exe" }
+          $probe = $probe.FullName
+          $cfg = Join-Path $env:RUNNER_TEMP "prefs-ci"
+          New-Item -ItemType Directory -Force $cfg | Out-Null
+          $env:SANXIAOYAO_CONFIG_DIR = $cfg
+
+          Write-Host "==== 第一次启动（应为默认值） ===="
+          $out1 = & $probe show
+          $out1 | Write-Host
+          if ($out1 -notmatch "exists=false") { throw "首次运行不该已有配置文件" }
+          if ($out1 -notmatch "monster=dujiao") { throw "默认小妖不是 dujiao" }
+          $path = ($out1 | Select-String "^path=").Line.Substring(5)
+          if (-not $path.StartsWith($cfg)) { throw "配置路径不在预期目录：$path" }
+          if ((Split-Path $path -Parent) -eq (Get-Location).Path) { throw "配置写到了当前工作目录" }
+
+          Write-Host "==== 改值（monster=baibu volume=0.35 anim=false guide_done=true） ===="
+          & $probe set monster baibu | Write-Host
+          & $probe set volume 0.35 | Write-Host
+          & $probe set anim false | Write-Host
+          & $probe set guide_done true | Write-Host
+          if (-not (Test-Path $path)) { throw "改值后配置文件不存在" }
+
+          Write-Host "==== 第二次启动（新进程，应读到新值） ===="
+          $out2 = & $probe show
+          $out2 | Write-Host
+          if ($out2 -notmatch "exists=true") { throw "第二次启动没读到配置文件" }
+          if ($out2 -notmatch "monster=baibu") { throw "monster 没有持久化" }
+          if ($out2 -notmatch "volume=0.350") { throw "volume 没有持久化" }
+          if ($out2 -notmatch "anim=false") { throw "anim 没有持久化" }
+          if ($out2 -notmatch "guide_done=true") { throw "guide_done 没有持久化" }
+
+          Write-Host "==== 配置文件原始内容 ===="
+          Get-Content $path | Write-Host
+          $leftover = Get-ChildItem $cfg -Filter *.tmp
+          if ($leftover) { throw "目录里残留临时文件" }
+          Write-Host "==== 配置路径：$path ===="
+          Remove-Item Env:SANXIAOYAO_CONFIG_DIR
+
       # 资源随包：动画帧已 include_bytes! 编进 exe，这里再附带源视频、
       # 帧图目录、抽帧脚本，便于复现和核对，并生成 sha256 资源清单。
       - name: Stage resources + manifest
