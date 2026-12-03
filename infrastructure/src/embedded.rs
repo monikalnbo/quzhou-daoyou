@@ -128,10 +128,17 @@ impl SessionRepository for OfflineStore {
         } else {
             start.device_id.trim().to_string()
         };
-        let monster = if start.monster.trim().is_empty() {
-            "dujiao".to_string()
+        // 显式指定的小妖参与会话归属：换小妖 = 换会话；未指定（空串）时不参与匹配，
+        // 仍按设备·渠道·店铺·天复用，并与店铺配置一致。
+        let requested_monster = start.monster.trim().to_string();
+        let monster = if requested_monster.is_empty() {
+            self.shops
+                .iter()
+                .find(|s| start.shop_id.as_deref() == Some(s.id.as_str()))
+                .map(|s| s.monster.clone())
+                .unwrap_or_else(|| "dujiao".to_string())
         } else {
-            start.monster.trim().to_string()
+            requested_monster.clone()
         };
         if monster_by_id(&monster).id != monster {
             return Err(StoreError::invalid(format!("未知小妖：{monster}")));
@@ -145,6 +152,8 @@ impl SessionRepository for OfflineStore {
                 && s.channel == channel
                 && s.shop_id == start.shop_id
                 && s.day == day
+                // 显式小妖不同 → 不复用，另开一段会话（同小妖同设备同店铺当天仍复用）
+                && (requested_monster.is_empty() || s.monster == requested_monster)
         }) {
             s.turn_count += 1;
             s.last_active_ms = now;

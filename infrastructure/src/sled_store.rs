@@ -510,7 +510,10 @@ impl SessionRepository for SledPlatformStore {
         } else {
             start.device_id.trim().to_string()
         };
-        let mut monster = start.monster.trim().to_string();
+        // 显式指定的小妖参与会话归属：换小妖 = 换会话；未指定（空串）时不参与匹配，
+        // 仍按设备·渠道·店铺·天复用，并与店铺配置一致。
+        let requested_monster = start.monster.trim().to_string();
+        let mut monster = requested_monster.clone();
         if monster.is_empty() {
             monster = match &start.shop_id {
                 Some(id) => self
@@ -538,6 +541,8 @@ impl SessionRepository for SledPlatformStore {
                     && s.channel == channel
                     && s.shop_id == start.shop_id
                     && s.day == day
+                    // 显式小妖不同 → 不复用，另开一段会话（同小妖同设备同店铺当天仍复用）
+                    && (requested_monster.is_empty() || s.monster == requested_monster)
             })
             .max_by_key(|s| s.last_active_ms);
 
@@ -1233,6 +1238,62 @@ mod tests {
         assert_eq!(
             store.close("sess-missing").unwrap_err().code,
             StoreErrorCode::NotFound
+        );
+        close_store(store, dir);
+    }
+
+    #[test]
+    fn monster_switch_starts_new_session_same_monster_reuses() {
+        let (store, dir) = open_store("session-monster");
+        let start = SessionStart {
+            channel: "visitor".to_string(),
+            device_id: "dev-monster".to_string(),
+            shop_id: Some("techang".to_string()),
+            monster: "dujiao".to_string(),
+            device_name: String::new(),
+        };
+        let s1 = store.start_or_resume(&start).unwrap();
+        let s_other = store
+            .start_or_resume(&SessionStart {
+                monster: "baibu".to_string(),
+                ..start.clone()
+            })
+            .unwrap();
+        let s1_again = store.start_or_resume(&start).unwrap();
+        let s_other_again = store
+            .start_or_resume(&SessionStart {
+                monster: "baibu".to_string(),
+                ..start.clone()
+            })
+            .unwrap();
+        assert_ne!(s1.id, s_other.id, "换小妖应开新会话");
+        assert_eq!(s1.id, s1_again.id, "同一小妖同设备同店铺当天复用");
+        assert_eq!(s_other.id, s_other_again.id, "同上");
+        assert_eq!(s1_again.turn_count, 2);
+        assert_eq!(s_other_again.turn_count, 2);
+        assert_eq!(s_other.monster, "baibu");
+        assert_eq!(
+            SessionRepository::list(&*store, &SessionQuery::default())
+                .unwrap()
+                .len(),
+            2,
+            "两段会话，不是一问一段"
+        );
+        // 不带 monster 时仍按设备·渠道·店铺·天复用（兼容旧客户端）：
+        // 空 monster 按店铺配置取 baibu，因此落回已存在的 baibu 会话，不新开。
+        let s_empty = store
+            .start_or_resume(&SessionStart {
+                monster: String::new(),
+                ..start.clone()
+            })
+            .unwrap();
+        assert_eq!(s_empty.monster, "baibu");
+        assert_eq!(s_empty.id, s_other.id);
+        assert_eq!(
+            SessionRepository::list(&*store, &SessionQuery::default())
+                .unwrap()
+                .len(),
+            2
         );
         close_store(store, dir);
     }

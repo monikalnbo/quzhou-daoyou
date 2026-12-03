@@ -138,7 +138,7 @@ pub struct ChatSession {
     pub id: String,            // sess-{ms:x}-{seq:x}
     pub channel: String,       // visitor | shop
     pub device_id: String,
-    pub shop_id: Option<String>, // 游客导览为 None
+    pub shop_id: Option<String>, // 请求所带店铺；纯导览（未带店铺）为 None
     pub monster: String,       // dujiao | baibu | yaguai
     pub started_at_ms: i64,
     pub last_active_ms: i64,
@@ -174,11 +174,18 @@ pub trait SessionRepository: Send + Sync {
 }
 ```
 
-`start_or_resume` 语义：同 `device_id + channel + shop_id + day` 且未关闭 → 复用
+`start_or_resume` 语义：同 `device_id + channel + shop_id + day + monster` 且未关闭 → 复用
 （`turn_count += 1`、刷新 `last_active_ms`）；否则新建。小妖优先级：
 入参 `monster` > 店铺配置 `Shop.monster` > `dujiao`（店铺 id 不存在时也回退 `dujiao`，
 真正的「店铺不存在」`NotFound` 由应用层 `ask_shop_session` 返回）。
-`close` 幂等；关闭后再 `start_or_resume` 会新建会话（同一「设备·店铺·天」只保留一段活跃会话）。
+
+会话归属按小妖区分（2026-12-03 修正）：
+- **入参 `monster` 非空**（游客在头像台切了某只小妖，或商家端指定）：`monster` 参与复用键，
+  **换小妖即开新会话**，会话 id 随之改变；
+- **入参 `monster` 为空**（旧客户端未带小妖）：不参与复用键，按上面的优先级解析出实际小妖后
+  照旧按「设备·渠道·店铺·天」复用（结果与店铺配置一致）；
+- 因此同一小妖 · 同设备 · 同渠道 · 同店铺 · 当天仍只有一段活跃会话（不会退化成一问一段），
+  不同小妖各自一段。`close` 幂等；关闭后再 `start_or_resume` 会新建会话。
 
 `SledPlatformStore` 的实现位置：`infrastructure/src/sled_store.rs`（`impl SessionRepository`）。
 `OfflineStore`（`embedded.rs`）提供内存等价实现（会话仅存内存，进程退出即失）。
@@ -418,6 +425,14 @@ impl SanGuaiServices {
 `weekly_report()` / `weekly_items()` 的样例回退规则：窗口内真实咨询为 0 且未带
 店铺/小妖过滤时，才回退阶段 1 的样例条目（`asked = 0`），避免把样例误当某店真实数据。
 
+游客会话的店铺归属（2026-12-03 修正）：`ask_visitor_session` 把入参 `SessionStart.shop_id`
+原样落到**会话与咨询记录**（`ChatSession.shop_id` / `ConsultationRecord.shop_id`）；
+只有 `shop_id` 缺失或为空白串时才记 `null`（纯导览），**不强制必填**、不影响提问。
+因此游客在某店铺（游客端配置 / 自动发现所选店铺）提问时，该店按店铺筛选的周报
+（`weekly_aggregate(shop_id)`）与今日统计（`today_shop_total`）能看到这条咨询。
+并非调用方 `ask_visitor_session` 的旧行为——旧实现在应用层把 `shop_id` 写死为 `None`，
+导致游客咨询永远归到 `(null)` 桶。
+
 ### 4.6 HTTP 接口（`infrastructure/src/http_server.rs`）
 
 除 `GET /api/ping` 外均要求请求头 `X-App-Token`（默认 `sanguai-demo`，可后台修改）。
@@ -447,6 +462,8 @@ impl SanGuaiServices {
   `session_id` 为 `null`；旧客户端零改动。
 - 带了任一个：走会话用例（自动开始/恢复会话、登记设备、记录咨询并回填
   `session_id` 与 `topic`）；只给 `session_id` 时用会话里的设备/店铺/小妖补全入参。
+- 游客（`context=visitor`）显式带 `shop_id`：落到会话与咨询记录（`shop_id` 可空不强制）；
+  `monster` 非空时参与会话归属，换小妖即换会话（见 §4.1）。
 
 ---
 
@@ -532,6 +549,7 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 | --- | --- |
 | `fresh_store_migrates_and_seeds_shops` | 首次打开自动迁移、种子店铺写入 `p2_shops`、`schema_version=2` |
 | `session_reuses_per_device_shop_day` | 同设备·店铺·天复用会话，`turn_count` 累加 |
+| `monster_switch_starts_new_session_same_monster_reuses` | 换小妖开新会话；同小妖同设备同店铺当天复用；不带小妖仍复用 |
 | `closed_session_starts_a_new_one` | 关闭后同设备新建会话；店铺小妖以店铺配置为准 |
 | `touch_updates_session_counters` | `touch` 更新 `last_active_ms`/`turn_count`/monster；不存在报错 |
 | `consultation_record_lands_in_new_keyspace_and_legacy_keys` | 新旧键双写、`query` 去重、`today_stats` 兼容 |
@@ -545,7 +563,7 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 运行：
 
 ```bash
-~/.cargo/bin/cargo test -p sanguai-infrastructure --lib
+~/.cargo/bin/cargo test -p sanguai-infrastructure --lib -- --test-threads=1
 ```
 
 ---
@@ -636,8 +654,9 @@ weekly_aggregate / query_consultations / schema_info / server_id`。
 1. 启动：`GET /api/discovery/info` 取 `server_id + shops`，展示“已自动连接后台”。
 2. 游客首次运行：本地持久化 `device_id`（`dev-*`），之后 `POST /api/chat` 带上
    `device_id + device_name`，从响应取 `session_id` 继续会话。
-3. 头像台切小妖：下一步提问直接换 `monster`；会话按 `device + channel + shop + day`
-   自动复用，无需手动开新会话。
+3. 头像台切小妖：下一步提问直接换 `monster`；**换小妖会开新会话**（会话 id 变化），
+   同一小妖连续提问按 `device + channel + shop + day + monster` 自动复用，无需手动开
+   新会话；客户端以响应里的 `session_id` 为准即可。
 4. 统计面板：`GET /api/report/aggregate?days=7`（按店铺看 `shops[]`，按主题看
    `topics[]`，按时间窗传 `from_ms/to_ms`）。
 5. 会话/设备调试页：`GET /api/sessions`、`GET /api/devices`。
