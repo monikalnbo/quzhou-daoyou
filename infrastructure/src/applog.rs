@@ -365,6 +365,13 @@ pub fn install_panic_hook(app: &'static str) {
             .or_else(|| p.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "（无法读取 panic 内容）".to_string());
         let bt = std::backtrace::Backtrace::force_capture();
+        // 埋点旁路：只记 app + 错误类别，绝不带上 panic 原文（可能含用户输入）。
+        crate::telemetry::track(crate::telemetry::event::EventProps::AppError(
+            crate::telemetry::event::AppErrorProps {
+                module: app.to_string(),
+                kind: "panic".to_string(),
+            },
+        ));
         error("异常", format!("程序异常退出：{msg}"));
         error("异常", format!("出错位置：{loc}"));
         info("异常", "以下是调用堆栈，发给开发者时连同上面几行一起发：");

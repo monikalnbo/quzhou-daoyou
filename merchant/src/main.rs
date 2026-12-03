@@ -677,6 +677,13 @@ impl MerchantApp {
                         match result {
                             Ok(updated) => {
                                 self.shop_full = Some(updated);
+                                // 埋点旁路：商家回答访客问题（只记长度，不记原文）。
+                                telemetry::track(EventProps::MerchantReplySent(
+                                    MerchantReplySentProps {
+                                        shop_id: shop_id.clone(),
+                                        length: qa.a.chars().count() as u64,
+                                    },
+                                ));
                                 self.qa_status = "已保存到后台，本店客服即时生效。".to_string();
                                 self.qa_q.clear();
                                 self.qa_k.clear();

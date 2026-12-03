@@ -702,6 +702,16 @@ impl VisitorApp {
             length: text.chars().count() as u64,
             offline: false,
         }));
+        // 埋点旁路：访客话里明确要人工（含「人工/真人/找老板」），
+        // 访客端不知道店铺 id，这里留空，服务端收到转人工请求时会带真实 shop_id。
+        if text.contains("人工") || text.contains("真人") || text.contains("找老板") {
+            telemetry::track(EventProps::HandoffToHumanRequested(
+                HandoffToHumanRequestedProps {
+                    role: "visitor".to_string(),
+                    shop_id: String::new(),
+                },
+            ));
+        }
         self.thinking = true;
         let conn = self.conn();
         let services = self.services.clone();

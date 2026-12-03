@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex};
 use crate::api_contract::{
     envelope_bytes, new_request_id, AcceptHandoff, EventBatch, HandoffRequest, HandoffTicket,
 };
+use crate::telemetry::event::{
+    EventProps, HandoffAcceptedProps, HandoffToHumanRequestedProps,
+};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -133,6 +136,13 @@ async fn request_handoff(
         "转人工",
         format!("新工单 {} 店铺={}", ticket.ticket_id, ticket.shop_id),
     );
+    // 埋点旁路：只记结构化字段，队列满/未初始化都会静默忽略，不影响请求。
+    crate::telemetry::track(EventProps::HandoffToHumanRequested(
+        HandoffToHumanRequestedProps {
+            role: "visitor".to_string(),
+            shop_id: ticket.shop_id.clone(),
+        },
+    ));
     Ok(Json(ticket))
 }
 
@@ -170,6 +180,11 @@ async fn accept_handoff(
     t.status = "accepted".to_string();
     let out = t.clone();
     crate::applog::info("转人工", format!("工单已接受 {}", out.ticket_id));
+    // 埋点旁路：商家接受工单。
+    crate::telemetry::track(EventProps::HandoffAccepted(HandoffAcceptedProps {
+        ticket_id: out.ticket_id.clone(),
+        shop_id: out.shop_id.clone(),
+    }));
     Ok(Json(out))
 }
 
