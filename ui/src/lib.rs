@@ -1195,7 +1195,7 @@ fn chip_rows(
             ui.label(RichText::new("试试问：").size(FS_SUB).color(C_GREY));
             for q in &suggestions {
                 if chip(ui, q) {
-                    action = Some(ChatAction::Send(q.clone()));
+                    *action = Some(ChatAction::Send(q.clone()));
                 }
             }
         });
@@ -1205,15 +1205,15 @@ fn chip_rows(
     ui.horizontal_wrapped(|ui| {
         for qa in chips_qa.iter().take(6) {
             if chip(ui, &qa.q) {
-                action = Some(ChatAction::Send(qa.q.clone()));
+                *action = Some(ChatAction::Send(qa.q.clone()));
             }
         }
         if show_tools {
             if ghost_button(ui, "讲个故事").clicked() {
-                action = Some(ChatAction::Story);
+                *action = Some(ChatAction::Story);
             }
             if ghost_button(ui, "三小妖打卡线").clicked() {
-                action = Some(ChatAction::Route);
+                *action = Some(ChatAction::Route);
             }
         }
     });
