@@ -21,7 +21,7 @@
 | 2. 事件按天 / 按 5MB 滚动写文件 | 做到 | `telemetry/sink.rs:23 MAX_FILE_BYTES=5MB`、`:25 KEEP_FILES=30`；单测 `size_cap_rolls_to_next_shard`、`daily_rollover_uses_ts_date` | 看 Actions 的 `Unit tests (telemetry)` 步骤是否通过（见运行记录） |
 | 3. 写事件不卡界面：有界队列满就丢并计数 | 做到 | `sink.rs:27 DEFAULT_CAPACITY=1024`；单测 `queue_full_drops_and_counts` | 同上步骤；这个用例灌 201 条进容量 1 的队列，断言丢 200 条 |
 | 4. 写文件失败只降级，不崩、不影响聊天 | 做到 | `sink.rs` `writer_loop()` 写失败只 `write_fails += 1`；单测 `write_failure_degrades_without_panic` | 同上步骤 |
-| 5. 事件日志可以导出成文件 | 做到 | `telemetry/sink.rs:361 export_copy()` | 双击 `visitor\sanguai-visitor.exe`（用 `SANXIAOYAO_DEV=1` 起，见第三节），设置抽屉里点「导出」 |
+| 5. 事件日志可以导出成文件 | 做到 | `telemetry/sink.rs:361 export_copy()`；设置抽屉「隐私与日志」→「事件日志 · 导出」 | 双击 `visitor\sanguai-visitor.exe`，右下角设置 → 「事件日志」那一行点「导出」，出现「已导出到 …」 |
 | 6. 数据上报**默认关闭**，可以手动开 | 做到 | `prefs.rs:55 telemetry_enabled: false`；`uploader.rs:42 UploadConfig::disabled()`；CI「Runtime telemetry check」断言默认关闭时不生成 `pending-events.jsonl` | 解压包后随便聊聊，看 `visitor\logs` 旁边的数据目录里没有 `pending-events.jsonl` 即可（默认不发） |
 | 7. 接口契约只有一份文档 | 做到 | `docs/api-contract.md` 是唯一一份；工作流只把它和 `docs/telemetry.md` 拷进 `dist/docs/` | 解压包 `docs\` 里只有这两份 |
 | 8. 所有接口统一外壳 `{code,message,data,request_id}` | 做到 | `api_contract.rs:109 struct Envelope`；中间件 `http_server.rs:76` | 浏览器开 `http://127.0.0.1:8642/api/ping`，返回体四个字段齐全 |
@@ -75,24 +75,21 @@
 
 | 条目 | 状态 | 证据 | 怎么自己验 |
 | --- | --- | --- | --- |
-| 只保留头像台 / 聊天区 / 输入框 / 必要的状态与额度提示 | 做到 | `visitor/src/main.rs:1841`（头像台）、`:1900`（聊天区）、`:1851/:1871`（输入框）、`:1819/:1822`（连不上 / 离线）、`:1828/:1830`（剩余次数） | 双击 `visitor\sanguai-visitor.exe`，界面上从上到下就是：历史按钮、名字与状态、头像台、聊天气泡、输入框 |
-| 不出现套餐 / 价格 / 充值 / 会员 | 做到 | 源码里 `充值 / 会员 / 价格 / 专业版` 命中 0 处；`套餐` 只剩 `:1825` 一句注释 | 自己看界面：没有任何价格、套餐、购买入口 |
+| 只保留头像台 / 聊天区 / 输入框 / 必要的状态与额度提示 | 做到 | `visitor/src/main.rs`：历史栏 `SidePanel("visitor-history")`、头像台 `kit::avatar_header`（`visitor-top` 面板内）、聊天区 `CentralPanel` → `kit::chat_history`、输入框 `TopBottomPanel("visitor-compose")` → `kit::chat_compose`；状态/额度在页眉右侧 | 双击 `visitor\sanguai-visitor.exe`，界面上从上到下就是：历史按钮、名字与状态、头像台、聊天气泡、输入框 |
+| 不出现套餐 / 价格 / 充值 / 会员 | 做到 | 源码里 `充值 / 会员 / 价格 / 专业版` 命中 0 处；`套餐` 只在页眉那行注释里出现（UI 不渲染） | 自己看界面：没有任何价格、套餐、购买入口 |
 | 不出现客服工作台 / 工单 | 做到 | 源码 `工单 / support/pending` 命中 0 处 | 界面上没有「工单」「待接待」这些词 |
 | 不出现商家管理项 | 做到 | 游客端只有 `VisitorClient` 那 5 个接口（`http_client.rs:318`） | 游客端界面上没有店铺、商品、报表 |
-| 不出现健康检查 / 接口调试 | 做到 | `healthz` 在游客端源码命中 0 处；`/healthz` 也不在白名单里 | 界面上没有「检查后台」「测试连接」之类按钮（只有 `SANXIAOYAO_DEV=1` 时才出现） |
-| 不出现埋点开关 / 事件字典 | 做到 | 上传开关与导出按钮都在 `if self.dev_mode`（`:1590`–`:1680`）里，默认不画 | 正常双击打开，设置抽屉里没有「上传使用数据」「导出事件」 |
-| 不出现端口号 / 接口地址 / request_id / 日志路径 | 做到 | 源码 `端口 / 8642 / request_id / 127.0.0.1:8642` 命中 0 处 | 界面上（含错误提示）搜不到 `8642` 或 `http://` |
-| 开发者项收进 `SANXIAOYAO_DEV=1`，界面无入口 | 做到 | `visitor/src/main.rs:281 dev_mode`、`:479` 读环境变量、`:1590` 起才画 | 见下方「开发者模式怎么开」 |
+| 不出现健康检查 / 接口调试 | 做到 | `healthz` 在游客端源码命中 0 处；`/healthz` 也不在白名单里；抽屉里**没有**任何「测试连接」控件（连接表单已整段删除，不是门控） | 界面上没有「检查后台」「测试连接」之类按钮，任何环境变量都变不出来 |
+| 游客端只有上报开关 + 隐私说明 + 版本信息 | 做到 | `visitor/src/main.rs` `fn drawer` 的「隐私与日志」组：`上传使用数据` 开关、隐私说明一句、`事件日志 · 导出`、`版本 v… · 游客端` | 双击打开 → 右下角设置 → 「隐私与日志」里就这四项 |
+| 不出现开发者区块（不是灰掉/折叠/门控，而是不渲染） | 做到 | 连接表单（原 `if self.dev_mode` 段）已从源码**整体删除**；`dev_mode` 字段与 `SANXIAOYAO_DEV` 读取一并删除，源码里已无 `dev_mode` / `SANXIAOYAO_DEV` | 用 `set SANXIAOYAO_DEV=1` 再启动，抽屉里也不会出现「后台连接」或日志目录 |
+| 不出现端口号 / 接口地址 / request_id / 日志路径 | 做到 | 抽屉里不再渲染 `telemetry::sink::default_dir()` 路径；`token` 表单已删除；源码 `8642 / request_id / http://` 仅出现在网络层（`conn()` 等），不出现在任何 UI 文案 | 界面上（含错误提示）搜不到 `8642`、`http://` 或 `%APPDATA%` |
 | 游客端接口收窄到 5 条白名单，且真访问不到管理接口 | 做到 | `http_client.rs:318 ALLOWED_PATHS`（5 条）；`:334 assert_whitelisted`；用例 `visitor_token_cannot_reach_admin_endpoints`（10 个管理端点全 401+40103）、`visitor_surface_equals_whitelist` | 看 `Integration tests (support + billing)` 里这两条通过 |
 | `/v1/quota` 对游客只回 `remaining`，不泄露已用次数与套餐 | 做到 | `api_contract.rs:564 VisitorQuotaView`（唯一字段 `remaining`）；`http_server.rs:873 quota_get` 按 token 分叉 | 浏览器带 `X-App-Token: sanguai-demo` 开 `/v1/quota`，`data` 里只有 `remaining` |
 | 额度用尽不绕过计费 | 做到 | `visitor/src/main.rs:811` 只提示一句人话，不再切离线知识库 | 把额度聊完，看到提示后继续发还是同样的提示，不会「绕过」得到回答 |
 
-开发者模式怎么开（只在需要给别人演示日志时用）：
-
-```bat
-set SANXIAOYAO_DEV=1
-sanguai-visitor.exe
-```
+游客端没有开发者模式：源码里没有 `dev_mode` 字段，也不读 `SANXIAOYAO_DEV`。
+设置抽屉固定只有「小妖 / 找小妖问问 / 通用 / 隐私与日志」四组，连接表单与日志目录
+路径都不渲染。日志需要人工排查时，直接看 `%APPDATA%\SanXiaoYao\logs\`。
 
 ---
 
@@ -179,13 +176,9 @@ SanXiaoYao-Windows\
 
 ### 4. 看埋点（可选，给技术同学看）
 
-```bat
-set SANXIAOYAO_DEV=1
-sanguai-visitor.exe
-```
-
-打开设置抽屉 → 「隐私与日志」→ 能看到事件日志目录，点「导出」会复制一份事件文件。
-默认上报是**关闭**的，不会往外发任何数据。
+直接双击 `visitor\sanguai-visitor.exe` → 右下角设置 → 「隐私与日志」→ 「事件日志」点「导出」，
+会复制一份事件文件并显示导出路径。默认上报是**关闭**的，不会往外发任何数据。
+设置抽屉里不显示日志目录，也没有任何开发者开关。
 
 ### 5. 常见问题
 

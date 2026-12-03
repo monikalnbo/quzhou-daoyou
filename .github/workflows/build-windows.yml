@@ -433,9 +433,8 @@ jobs:
               printf '   需要拷给别人时，整个 %s/ 文件夹一起拷。\n' "$dir"
               printf '3. 首次运行若被 SmartScreen 拦截，点「更多信息 -> 仍要运行」。\n'
               if [ "$dir" = visitor ]; then
-                printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置；\n'
-                printf '   只有开发者才需要改地址/token：设环境变量 SANXIAOYAO_DEV=1 启动后，\n'
-                printf '   设置抽屉里才会出现「后台连接」一项。\n\n'
+                printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置。\n'
+                printf '   界面上没有地址 / token 的填写入口，也没有开发者开关。\n\n'
               else
                 printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
               fi
@@ -448,8 +447,8 @@ jobs:
               printf '6. 隐私：程序会在 %%APPDATA%%\\SanXiaoYao\\logs\\events-YYYYMMDD.jsonl 记匿名事件日志\n'
               printf '   （不含聊天原文 / 手机号 / 身份证 / 位置）。默认只存本地、不上报。\n'
               if [ "$dir" = visitor ]; then
-                printf '   游客界面上不显示日志路径与埋点开关；开发者设 SANXIAOYAO_DEV=1 后\n'
-                printf '   才会出现「隐私与日志」（可关上报、可导出）。详见 docs/telemetry.md。\n\n'
+                printf '   设置抽屉「隐私与日志」里可关上报、可导出事件日志；\n'
+                printf '   游客界面上不显示日志目录路径。详见 docs/telemetry.md。\n\n'
               else
                 printf '   设置页「隐私与日志」可关上报、可导出日志。详见 docs/telemetry.md。\n\n'
               fi

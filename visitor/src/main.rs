@@ -270,15 +270,12 @@ struct VisitorApp {
     demo_busy_until: f64,
     tx: Sender<Pending>,
     rx: Receiver<Pending>,
-    // 后台连接表单
+    /// 后台地址：只从配置文件读取，游客界面上没有任何入口
+    /// （不渲染连接表单，也没有 `SANXIAOYAO_DEV` 之类的开关）。
+    /// token 和它一起存在配置里，由 `conn()` 直接读，不留在 UI 状态上。
     base_url: String,
-    token: String,
-    conn_status: String,
     /// 「隐私与日志」里导出结果的一行提示。
     log_status: String,
-    /// 隐藏的开发者开关（`SANXIAOYAO_DEV=1`）：默认关，界面上完全看不见。
-    /// 打开后才出现「后台连接」与「隐私与日志」（埋点开关 / 事件日志路径）两组。
-    dev_mode: bool,
     /// 上次落盘的偏好值，避免每帧写文件。
     last_anim_on: bool,
     last_volume: f32,
@@ -473,10 +470,7 @@ impl VisitorApp {
             tx,
             rx,
             base_url: conn.base_url,
-            token: conn.token,
-            conn_status: String::new(),
             log_status: String::new(),
-            dev_mode: std::env::var("SANXIAOYAO_DEV").ok().as_deref() == Some("1"),
             last_anim_on: pf.anim,
             last_volume: pf.volume,
             last_telemetry: pf.telemetry_enabled,
@@ -1583,48 +1577,10 @@ impl VisitorApp {
                         .size(kit::T_AUX)
                         .color(kit::C_GREY),
                 );
-                // 后台连接与上面两项同属「通用」组：不再单独起一节标题，
-                // 否则抽屉里会出现「通用 / 后台连接」两个同级小节，层级多一级。
-                // 只有隐藏开发者开关打开时才画：正常游客看不到接口地址 / token 表单，
-                // 也看不到埋点开关与日志路径。
-                if self.dev_mode {
-                ui.add_space(kit::SP3);
-                let mut conn_ids: Vec<egui::Id> = Vec::new();
-                let saved = kit::conn_form_flat_ids(
-                    ui,
-                    &mut self.base_url,
-                    &mut self.token,
-                    &self.conn_status,
-                    |ids| {
-                        conn_ids = ids.to_vec();
-                    },
-                );
-                for id in conn_ids {
-                    self.tab_stop(id);
-                }
-                if saved {
-                    let conn = ConnConfig {
-                        base_url: self.base_url.trim().to_string(),
-                        token: self.token.trim().to_string(),
-                    };
-                    self.store.put("conn", &conn);
-                    applog::info(
-                        "配置",
-                        format!("保存连接配置：{}，token {}", conn.base_url, applog::mask(&conn.token)),
-                    );
-                    self.conn_status = match VisitorClient::new(&conn).quick_ping() {
-                        Ok(()) => {
-                            self.offline_now = false;
-                            applog::info("连接", "后台连接成功");
-                            "连接成功：后台在线，聊天将走后台。".to_string()
-                        }
-                        Err(e) => {
-                            applog::warn("连接", format!("后台连接失败：{e}（将用离线模式）"));
-                            format!("已保存，但暂时连不上：{e}（聊天时会自动切离线模式）")
-                        }
-                    };
-                }
-                // ── ④ 隐私与日志：埋点上报开关（默认关） + 导出事件日志 ─────
+                // ── ④ 隐私与日志：游客可见的上报开关 / 隐私说明 / 版本信息 ───
+                //    后台地址与 token 在游客界面上没有入口：这里**不画**「后台连接」
+                //    表单，也没有任何开发者开关（不是隐藏、折叠或门控，而是代码里
+                //    根本不存在这些区块）。游客端只用配置文件里的默认连接。
                 ui.add_space(kit::SP5);
                 kit::hline(ui);
                 ui.add_space(kit::SP1);
@@ -1664,20 +1620,20 @@ impl VisitorApp {
                 if let Some(id) = exp_id {
                     self.tab_stop(id);
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "事件日志目录：{}",
-                        telemetry::sink::default_dir().display()
-                    ))
-                    .size(kit::T_AUX)
-                    .color(kit::C_GREY),
-                );
                 if !self.log_status.is_empty() {
                     ui.label(
                         RichText::new(&self.log_status).size(kit::T_AUX).color(kit::C_GREY),
                     );
                 }
-                } // dev_mode：开发者开关关闭时不画连接表单与隐私日志
+                ui.add_space(kit::SP3);
+                // 版本信息：游客唯一需要知道的版本号，不带任何运维信息。
+                kit::setting_row(ui, "版本", |ui| {
+                    ui.label(
+                        RichText::new(format!("v{} · 游客端", env!("CARGO_PKG_VERSION")))
+                            .size(kit::T_AUX)
+                            .color(kit::C_GREY),
+                    );
+                });
                 ui.add_space(kit::SP5);
                 kit::hline(ui);
                 ui.add_space(kit::SP3);
