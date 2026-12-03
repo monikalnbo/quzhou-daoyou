@@ -76,11 +76,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // API 在后台线程跑，管理窗口在主线程
+    // API 在后台线程跑，管理窗口在主线程。
+    // 端口被占用等启动失败会通过 `api_err` 回传，概览页直接把这个框标红，
+    // 不再只写一行日志、窗口上还挂着「运行中」。
+    let api_err: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
     {
         let services = services.clone();
         applog::info("启动", "API 服务在后台线程启动，管理窗口在主线程");
         let api_addr = addr.clone();
+        let api_err_thread = api_err.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
             if let Err(e) = rt.block_on(
@@ -90,7 +95,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shutdown_hook,
                 ),
             ) {
-                applog::error("服务", format!("API 服务退出：{e}"));
+                let msg = format!("{e}");
+                applog::error("服务", format!("API 服务退出：{msg}"));
+                if let Ok(mut g) = api_err_thread.lock() {
+                    *g = Some(msg);
+                }
             }
         });
     }
@@ -109,7 +118,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| {
             kit::setup_fonts(&cc.egui_ctx);
             kit::setup_style(&cc.egui_ctx);
-            Ok(Box::new(AdminApp::new(&cc.egui_ctx, app_services, store)))
+            Ok(Box::new(AdminApp::new(
+                &cc.egui_ctx,
+                app_services,
+                store,
+                api_err,
+            )))
         }),
     );
     if let Some(t) = telemetry::global() {
@@ -147,10 +161,17 @@ struct AdminApp {
     status: String,
     /// 实际监听地址（由 `http_server::resolve_addr()` 算出，界面只显示不写死）。
     api_addr: String,
+    /// API 服务启动失败原因（端口被占用等）；`Some` 时概览页标红。
+    api_err: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl AdminApp {
-    fn new(ctx: &egui::Context, services: Arc<SanGuaiServices>, store: Arc<SledPlatformStore>) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        services: Arc<SanGuaiServices>,
+        store: Arc<SledPlatformStore>,
+        api_err: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
         let settings = store.ai_settings();
         Self {
             advertise_addr: store.advertise_addr(),
@@ -165,6 +186,7 @@ impl AdminApp {
             view: View::Overview,
             status: String::new(),
             api_addr: sanguai_infrastructure::http_server::resolve_addr(),
+            api_err,
         }
     }
 
@@ -284,10 +306,23 @@ impl AdminApp {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("服务状态").size(19.0).strong().color(kit::C_TEAL));
             ui.add_space(8.0);
-            ui.label(format!(
-                "● API 服务运行中：监听 {}，业务接口统一 /v1 前缀（旧 /api 兼容），校验 X-App-Token；/healthz 无需鉴权。",
-                self.api_addr
-            ));
+            match self.api_err.lock().ok().and_then(|g| g.clone()) {
+                Some(err) => {
+                    ui.label(
+                        RichText::new("● API 服务没起来，客户端连不上")
+                            .strong()
+                            .color(egui::Color32::from_rgb(200, 60, 50)),
+                    );
+                    ui.label(RichText::new(err).color(egui::Color32::from_rgb(200, 60, 50)));
+                    ui.label("处理完后关掉本窗口重新打开即可；端口冲突也可以改用 SANGUAI_PORT 指定别的端口。");
+                }
+                None => {
+                    ui.label(format!(
+                        "● API 服务运行中：监听 {}，业务接口统一 /v1 前缀（旧 /api 兼容），校验 X-App-Token；/healthz 无需鉴权。",
+                        self.api_addr
+                    ));
+                }
+            }
             ui.label(format!("今日咨询总量：{} 次", stats.total));
             for mc in &stats.by_monster {
                 ui.label(format!("· {}：{} 次", monster_name(&mc.monster), mc.count));

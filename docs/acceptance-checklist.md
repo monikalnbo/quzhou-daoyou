@@ -17,7 +17,7 @@
 
 | 条目 | 状态 | 证据 | 怎么自己验 |
 | --- | --- | --- | --- |
-| 1. 事件字典只有一处定义，19 个事件一个不少 | 做到 | `infrastructure/src/telemetry/event.rs:27`（`enum EventId`）、`:53`（`ALL: [EventId; 19]`）；`docs/telemetry.md` 第 3 节同源 | 打开 `docs/telemetry.md` 第 3 节，数一遍是不是 19 行；再搜 `enum EventId`，只此一处 |
+| 1. 事件字典只有一处定义，19 个事件一个不少 | 做到 | `infrastructure/src/telemetry/event.rs:27`（`enum EventId`）、`:53`（`ALL: [EventId; 19]`）；每行统一 7 个字段 `event/ts/session_id/user_pseudo_id/app_version/platform/props`（`:361 TelemetryEvent`），`:393 is_complete()` 必填自检；`docs/telemetry.md` 第 3 节同源 | 打开 `docs/telemetry.md` 第 3 节，数一遍是不是 19 行；再搜 `enum EventId`，只此一处；随便看一条 `events-YYYYMMDD.jsonl`，7 个字段齐全 |
 | 2. 事件按天 / 按 5MB 滚动写文件 | 做到 | `telemetry/sink.rs:23 MAX_FILE_BYTES=5MB`、`:25 KEEP_FILES=30`；单测 `size_cap_rolls_to_next_shard`、`daily_rollover_uses_ts_date` | 看 Actions 的 `Unit tests (telemetry)` 步骤是否通过（见运行记录） |
 | 3. 写事件不卡界面：有界队列满就丢并计数 | 做到 | `sink.rs:27 DEFAULT_CAPACITY=1024`；单测 `queue_full_drops_and_counts` | 同上步骤；这个用例灌 201 条进容量 1 的队列，断言丢 200 条 |
 | 4. 写文件失败只降级，不崩、不影响聊天 | 做到 | `sink.rs` `writer_loop()` 写失败只 `write_fails += 1`；单测 `write_failure_degrades_without_panic` | 同上步骤 |
@@ -27,9 +27,9 @@
 | 8. 所有接口统一外壳 `{code,message,data,request_id}` | 做到 | `api_contract.rs:109 struct Envelope`；中间件 `http_server.rs:76` | 浏览器开 `http://127.0.0.1:8642/api/ping`，返回体四个字段齐全 |
 | 9. 错误码集中在 `code::` 常量里，不散落字面量 | 做到 | `api_contract.rs:25 pub mod code` | 上面那次 `ping` 返回 `"code":0`；乱打一个不存在路径看是不是 `40401` |
 | 10. 每次请求都有 `request_id`（响应头 + 响应体一致） | 做到 | `api_contract.rs:145 new_request_id()`；`http_server.rs` 中间件写 `X-Request-Id` | 浏览器 F12 → Network 看 `/api/ping` 的响应头 `X-Request-Id` 与响应体里的 `request_id` 一模一样 |
-| 11. 端口只有一个来源（8642） | 做到 | `infrastructure/src/lib.rs:42 pub const SERVER_PORT: u16 = 8642`；`http_server.rs:1147` 唯一读取点 | 起后台，浏览器开 `http://127.0.0.1:8642/api/ping` 能通；换别的端口不通 |
+| 11. 端口只有一个来源（8642）；被占用时给可读中文错误、不 panic | 做到 | `infrastructure/src/lib.rs:42 pub const SERVER_PORT: u16 = 8642`；`http_server.rs:1144 resolve_port()`（唯一读取点，可用 `SANGUAI_PORT` 覆盖）；绑定失败走 `:1165 bind_error_text()` 返回「端口已被占用…请设 SANGUAI_PORT」；后台窗口不只在日志里写，概览页也会标红显示原因（`server/src/main.rs:82`、`:309`）；用例 `busy_port_error_is_readable_not_panicking` | 先开一个后台占住 8642，再双击第二个 `server\sanguai-server.exe`：概览页红字写「端口已被占用」并提示换端口，不会闪退；`--headless` 模式则打印同一句后退出 |
 | 12. `/healthz` 只对本机开放，且不吐版本号 | 做到 | `http_server.rs:111`（`:114 ConnectInfo` 判回环） | 本机开 `http://127.0.0.1:8642/healthz` 返回 `{"data":{"ok":true}}`；用手机通过局域网访问同一个地址应拿不到 200 |
-| 13. 新路径 `/v1` 与旧 `/api` 同时可用 | 做到 | `http_server.rs:997 business_routes()` | `http://127.0.0.1:8642/v1/ping` 和 `http://127.0.0.1:8642/api/ping` 都返回同样的东西 |
+| 13. 新路径 `/v1` 与旧 `/api` 同时可用 | 做到 | `http_server.rs:999 business_routes()`（同时挂 `/v1` 与 `/api`） | `http://127.0.0.1:8642/v1/ping` 和 `http://127.0.0.1:8642/api/ping` 都返回同样的东西 |
 | 14. 编译、测试、打包全在 Actions 上真跑，四个一级文件夹各自独立 | 做到 | `.github/workflows/build-windows.yml`：`Build release` → `Stage distribution files (four folders)` → 8 个测试/自检步骤 → `Upload exes + dlls`；每步都用 pwsh 断言「真有输出 / 用例数够」，0 用例也算失败 | 打开 Actions → 最新一次绿色运行，逐步骤看是不是全是绿勾 |
 | 15. artifact 解压后贴真实目录树 | 做到 | 本次运行 `Upload exes + dlls` 步骤 + 下方「三、artifacts 真实目录树」 | 自己下一次 `SanXiaoYao-Windows` artifact 解压，对照第三节 |
 
@@ -43,11 +43,11 @@
 | 17. `GET /v1/support/pending` 按等待时长倒序 | 部分 | 形状断言在 `tests/support_billing.rs:570 pending_list_shape_is_stable`；**精确排序**只在 `support.rs` 单测里，CI 集成没硬断言（Windows 计时抖动） | 客服端登录后看「待接待」列表；但「先来的一定在前」这一条 CI 没有硬证据 |
 | 18. 转人工状态机 + 非法迁移返回确定错误码 | 做到 | `api_contract::code::{HANDOFF_ILLEGAL_STATE 40902, HANDOFF_ALREADY_CLAIMED 40903}`；用例 `illegal_state_transitions_are_rejected_with_codes` | 看 `Integration tests (support + billing)` 步骤通过即可 |
 | 19. 客服回复能推回游客端 | 做到 | `/v1/support/{session_id}/reply` → 游客端 `/v1/visitor/messages`；用例 `full_chain_visitor_handoff_support_reply_visitor_receives` | 按第四节演示：游客说「转人工」，客服端接单后回一句，游客端 2 秒内出现「人工客服」气泡 |
-| 20. 一个会话只能一个客服接单；客服离线/超时自动回到待接待 | 做到 | `support.rs:23 CLAIM_TIMEOUT_MS=5min`、`:711 reap_offline()`；用例 `claim_is_mutually_exclusive_across_two_agents`、单测 `offline_support_is_requeued_not_stuck` | 开两个客服端接同一个会话，第二个点「接单」会失败并给提示 |
+| 20. 一个会话只能一个客服接单；客服离线/超时自动回到待接待 | 做到 | `support.rs:23 CLAIM_TIMEOUT_MS=5min`、`:715 reap_offline()`；用例 `claim_is_mutually_exclusive_across_two_agents`、单测 `offline_support_is_requeued_not_stuck` | 开两个客服端接同一个会话，第二个点「接单」会失败并给提示 |
 | 21. 第四个一级文件夹 `support\`：登录 / 待接待 / 对话 / 状态 | 做到 | `support/src/main.rs:373 view_login`、`:454 view_desk`、`:467 待接待`、`:541 接单`、`:612 view_conversation`、`:708 先接单才能回复` | 解压后应该看到四个文件夹 `visitor\ merchant\ server\ support\`（不是三个） |
-| 22. 套餐 free(20 次) / pro(2000 次, 99 元)；额度在服务端算；用尽给确定错误码 | 做到 | `support.rs:777 default_plans()`、`:916 consume_one()`；`code::QUOTA_EXHAUSTED 40201`；用例 `quota_exhausted_returns_central_code` | 游客端连续聊到额度用完，会看到「今天的免费次数用完了，明天再来吧。」 |
+| 22. 套餐 free(20 次) / pro(2000 次, 99 元)；额度在服务端算；用尽给确定错误码 | 做到 | `support.rs:781 default_plans()`、`:920 consume_one()`；`code::QUOTA_EXHAUSTED 40201`；用例 `quota_exhausted_returns_central_code` | 游客端连续聊到额度用完，会看到「今天的免费次数用完了，明天再来吧。」 |
 | 23. 订单状态 pending→paid→refunded/cancelled 写进契约 | 做到 | `docs/api-contract.md` §3.6「订单状态机」 | 打开 `docs/api-contract.md` 搜「订单状态机」 |
-| 24. `mock-pay` 幂等（连点只入账一次）+ `mock-fail` | 做到 | `support.rs:987 mock_pay()` 返回 `(OrderView, bool)`；用例 `mock_pay_is_idempotent_credits_once` | 看 `Integration tests (support + billing)` 步骤通过 |
+| 24. `mock-pay` 幂等（连点只入账一次）+ `mock-fail` | 做到 | `support.rs:991 mock_pay()` 返回 `(OrderView, bool)`；用例 `mock_pay_is_idempotent_credits_once` | 看 `Integration tests (support + billing)` 步骤通过 |
 | 25. 额度入账与回调原子，重复回调安全 | 做到 | `mock_pay` 在 `Mutex` 内先读订单状态再改；第二次调用走「已支付」分支 | 同 24 |
 | 26. 计费埋点 5 个事件（下单 / 支付 / 失败 / 额度用尽 / 换套餐），金额用整数分 | 做到 | `telemetry/event.rs:27/:53`；金额字段 `i64` 分 | 见 `docs/telemetry.md` 第 3 节 |
 | 27. 契约文档与实现同步，不许第二份 | 做到 | `docs/api-contract.md` §3.5 客服、§3.6 计费；`dist/docs/` 只放这一份 | 解压包 `docs\` 里只有 `api-contract.md` 和 `telemetry.md` |
@@ -98,7 +98,38 @@ sanguai-visitor.exe
 
 ## 四、artifacts 真实目录树
 
-见本次运行 `Upload exes + dlls` 步骤与下方贴出的 `dist/` 列表。
+来自 run **47149424418**（提交 `02d9ca7`，结论 **success**，24 个步骤全绿，含上传 artifact）的
+`SanXiaoYao-Windows` artifact，解压后逐项 `find`/`ls` 的**真实结果**（本地证据文件：
+`evidence/artifact-tree-47149424418.txt`、`evidence/run-47149424418-full.log`；
+更早一次同结构全绿运行的完整列表见 `evidence/artifact-tree-47147918844.txt`）。
+
+```
+SanXiaoYao-Windows/
+├── visitor/     sanguai-visitor.exe   30352384 B
+│                sanguai_domain.dll     2006528 B
+│                sanguai_application.dll  111104 B
+│                sanguai_infrastructure.dll 13277184 B
+│                std-1f187c4060916d30.dll  863744 B
+│                怎么运行.txt             1717 B
+├── merchant/    sanguai-merchant.exe + 同四件 dll + 怎么运行.txt
+├── server/      sanguai-server.exe   + 同四件 dll + 怎么运行.txt
+├── support/     sanguai-support.exe  + 同四件 dll + 怎么运行.txt
+├── docs/        api-contract.md、telemetry.md
+├── assets/      videos/、frames-dujiao/、frames-baibu/、frames-yaguai/
+├── scripts/     extract_frames.sh、gen_resource_manifest.sh
+├── README.md、README-WINDOWS-快速开始.md、resource-manifest.txt
+```
+
+- 四个 exe 的 PE `subsystem=2`（GUI，双击不弹黑窗），PE machine=`0x8664`（x86-64）。
+- 每个子文件夹里各自带 **3 个业务 dll + 1 个 `std-<hash>.dll`**，且 exe 导入表点名的
+  那份 std dll 名字对得上（工作流 `Stage distribution files` 硬校验）。
+- 共 **94 个文件**、解压后约 **188 MB**（run 47149424418 实测）。
+- **分发包已无 CI 运行残留**：这份包里 `visitor/` 下**没有** `logs/`、`*.log`、
+  `sanguai_*_db`（本地 `find` 命中 0 条）。早期 run 47147918844 的包曾混进
+  自检产生的 `sanguai_visitor_db/`，提交 `02d9ca7` 新增 `Strip CI run state from dist`
+  步骤显式删除并列入自检黑名单；run 47149424418 第 18 步输出
+  `dist/visitor/sanguai_visitor_db` → `==== dist 已清理：无 logs / *.log / sanguai_*_db ====`，
+  整次运行 `completed success`。**明天演示请下载 47149424418 这一包。**
 
 ---
 
@@ -107,7 +138,7 @@ sanguai-visitor.exe
 ### 1. 下载安装包
 
 1. 浏览器打开 `https://github.com/monikalnbo/quzhou-daoyou/actions`。
-2. 点**最新一次带绿色对勾**的 `Build Windows`。
+2. 点最新一次带绿色对勾的 `Build Windows`（**run 47149424418**，提交 `02d9ca7`，`completed success`）。
 3. 页面拉到最下面 **Artifacts** → 点 **SanXiaoYao-Windows** 下载。
 4. 解压到全英文无空格路径，例如 `D:\sanxiaoyao`（必须整个压缩包解压，不要只拖 exe）。
 
@@ -185,4 +216,10 @@ sanguai-visitor.exe
 
 | run | 提交 | 结论 |
 | --- | --- | --- |
-| 本次验收运行 | 见仓库 `main` 最新提交 | 见下方「最终结论」 |
+| 47074244714 | f9d21fa | ✅ 第 1~15 项全绿（历史） |
+| 47145607899 | e68cf6d | ❌ failure（但第 1~17 步全绿，含「埋点真跑 5 条事件」；第 19 步分发自检挂在 dist 里混进 logs） |
+| 47146336297 / 47146418993 / 47146937330 | 913797e / 2e7033d / 3194c11 | ⏹ 中途取消（已由后续提交取代） |
+| 47147176251 | 2023231 | ❌ 第 19 步：业务 dll 检查找错位置（查到 dist 根目录） |
+| 47147918844 | c001226 | ✅ success：20 个步骤全绿，产出 artifact（该包 `visitor/` 里混了 `sanguai_visitor_db/`，已由 02d9ca7 修掉） |
+| **47149424418** | **02d9ca7** | ✅ **success：24 个步骤全绿（`completed success`），第 18 步 `Strip CI run state from dist` 通过，artifact 94 个文件、无 logs/*.log/sanguai_*_db。本文第四节即此包，明天演示用它** |
+| 47138055625 / 47139589067 / 47140742182 / 47142730657 / 47143844145 / 47144696080 | — | ❌ 失败，逐条原因见验收报告「六、运行记录」 |
