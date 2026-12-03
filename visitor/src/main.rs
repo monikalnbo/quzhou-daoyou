@@ -910,24 +910,6 @@ impl VisitorApp {
         self.thinking = false;
     }
 
-    fn suggestions_for(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .seed_visitor
-            .iter()
-            .take(3)
-            .map(|qa| qa.q.clone())
-            .collect();
-        if let Some(st) = self.chats.get(&self.cur_sess) {
-            for s in st.suggestions.iter().take(3) {
-                if !v.contains(s) {
-                    v.push(s.clone());
-                }
-            }
-        }
-        v.truncate(3);
-        v
-    }
-
     /// 当前会话是否还没开始聊（只有小妖的问候）。
     fn is_empty_chat(&self) -> bool {
         self.chats
@@ -1093,25 +1075,34 @@ impl VisitorApp {
                     .map(|qa| qa.q.clone())
                     .collect();
                 for q in presets {
-                    // 整行快捷问：与输入框同高，超宽截断成一行，不换行撑高
+                    // 整行快捷问：与输入框同高（H_CTRL），超宽截断成一行不换行。
+                    // 抽屉本身已经是一层卡片边框，这行不再加描边——只在悬停时铺一层
+                    // 淡底，避免「卡片里再套一格卡片」，也少一道视觉噪点。
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(full_w, kit::H_CTRL),
+                        egui::Sense::click(),
+                    );
+                    self.tab_stop(resp.id);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(rect, kit::R_SM, kit::C_FILL_HOVER);
+                    }
                     let label = kit::line_that_fits(
                         ui,
                         &q,
                         egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
-                        full_w - kit::SP4 * 2.0,
+                        rect.width() - kit::SP4 * 2.0,
                     );
-                    let resp = ui.add_sized(
-                        [full_w, kit::H_CTRL],
-                        egui::Button::new(RichText::new(label).size(kit::T_BODY).color(kit::C_INK))
-                            .fill(kit::C_BG)
-                            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                            .rounding(egui::Rounding::same(kit::R_SM)),
+                    ui.painter().text(
+                        egui::pos2(rect.left() + kit::SP2, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
+                        kit::C_INK,
                     );
-                    self.tab_stop(resp.id);
                     if resp.clicked() {
                         action = Some(kit::ChatAction::Send(q));
                     }
-                    ui.add_space(kit::SP1);
                 }
                 ui.add_space(kit::SP2);
                 let resp = ui.add_sized(
@@ -1181,8 +1172,9 @@ impl VisitorApp {
                         .size(kit::T_AUX)
                         .color(kit::C_GREY),
                 );
-                ui.add_space(kit::SP5);
-                kit::group_heading(ui, "后台连接");
+                // 后台连接与上面两项同属「通用」组：不再单独起一节标题，
+                // 否则抽屉里会出现「通用 / 后台连接」两个同级小节，层级多一级。
+                ui.add_space(kit::SP3);
                 let mut conn_ids: Vec<egui::Id> = Vec::new();
                 let saved = kit::conn_form_flat_ids(
                     ui,
@@ -1359,8 +1351,9 @@ impl eframe::App for VisitorApp {
                         });
                     });
                     ui.add_space(kit::SP3);
-                    // 头像台：圆头像 + 名字 + 状态，一行高度 H_ROW = 56
-                    kit::avatar_header(ui, &self.assets, &monster, presence, kit::H_ROW);
+                    // 头像台：小圆头像 + 名字 + 状态，全部挤在同一行（高度 H_CTRL=40）。
+                    // 名字与状态并排，窄窗口不会出现「名字压在头像上」或顶部被撑高。
+                    kit::avatar_header(ui, &self.assets, &monster, presence, kit::H_CTRL);
                     // 顶部与中部之间的分隔线：只用 1px 细线，不用色块/卡片
                     ui.add_space(kit::SP3);
                     kit::hline(ui);
@@ -1413,7 +1406,6 @@ impl eframe::App for VisitorApp {
         //    「卡片里套卡片」的视觉噪音。
         let avatar = self.assets.avatar(&self.cur).cloned();
         let empty = self.is_empty_chat();
-        let mut from_suggestion = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1423,8 +1415,8 @@ impl eframe::App for VisitorApp {
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
                     if empty {
-                        let qs = self.suggestions_for();
-                        from_suggestion = kit::empty_state(ui, &self.assets, &monster, presence, &qs);
+                        // 空态只有一句提示，不再有「建议问题」按钮（入口统一收进设置抽屉）。
+                        let _ = kit::empty_state(ui, &self.assets, &monster, presence, &[]);
                     } else if let Some(st) = self.chats.get_mut(&sess) {
                         kit::chat_history(
                             ui,
@@ -1437,9 +1429,6 @@ impl eframe::App for VisitorApp {
                     }
                 });
             });
-        if let Some(q) = from_suggestion {
-            self.do_send(q);
-        }
 
         let screen = ctx.screen_rect();
         let narrow = screen.width() < kit::WIDE_MIN;
@@ -1474,6 +1463,8 @@ impl eframe::App for VisitorApp {
                         .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP4))
                         .show(ui, |ui| {
                             ui.set_width(w - kit::SP4 * 2.0);
+                            // 浮层是 Area，不参与 panel 布局：高度按整屏减去自身内边距算，
+                            // 不能用 ui.available_height()（它已经被面板吃掉一部分）。
                             ui.set_min_height(screen.height() - kit::SP4 * 2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1547,6 +1538,8 @@ impl eframe::App for VisitorApp {
                     kit::drawer_frame()
                         .show(ui, |ui| {
                             ui.set_width(w - kit::SP4 * 2.0);
+                            // 抽屉内容是 ScrollArea：高度按整屏减去自身内边距给，
+                            // 720px 矮窗口里也能一路滚到底，不会把「清空历史」裁掉。
                             ui.set_min_height(screen.height() - kit::SP4 * 2.0);
                             drawer_action = self.drawer(ui);
                         });

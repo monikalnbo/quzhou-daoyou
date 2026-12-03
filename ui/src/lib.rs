@@ -962,10 +962,11 @@ pub fn avatar_stage(
     avatar_stage2(ui, assets, monster, busy, true, -1.0, extra_status);
 }
 
-/// 首页顶部的一行身份：小圆头像（走 `avatar_in_circle`）+ 名字 + 状态小字。
+/// 首页顶部的一行身份：小圆头像（走 `avatar_in_circle`）+ 名字 + 状态，**同一行**。
 ///
-/// 这是「首页只留三块」里的第一块。宽窗口也用它，只是头像小一圈；
-/// 名字与状态都从同一条左边缘起排，窄窗口不会和头像重叠。
+/// 这是「首页只留三块」里的第一块：头像直径压在行高之内，名字是正文字号、
+/// 状态是紧跟其后的三级小字；两者从同一条左边缘起排，中间只隔一个 `SP2`。
+/// 窄窗口下先截断状态，再截断名字，绝不折行把顶部撑高。
 /// 返回这一行占用的矩形（外层据此收高）。
 pub fn avatar_header(
     ui: &mut egui::Ui,
@@ -979,10 +980,18 @@ pub fn avatar_header(
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    let r = size * 0.5;
+    // 头像直径压在行高之内（最多 44），剩余高度留给上下留白，不撑破顶部区。
+    let r = ((size - SP2) * 0.5).min(22.0);
     let c = egui::pos2(rect.left() + r, rect.center().y);
     match assets.avatar(monster.id) {
-        Some(t) => avatar_in_circle(&painter, t.id(), egui::Rect::from_center_size(c, egui::vec2(r * 2.0, r * 2.0)), c, r - 0.5, Color32::WHITE),
+        Some(t) => avatar_in_circle(
+            &painter,
+            t.id(),
+            egui::Rect::from_center_size(c, egui::vec2(r * 2.0, r * 2.0)),
+            c,
+            r - 0.5,
+            Color32::WHITE,
+        ),
         None => {
             painter.circle_filled(c, r, C_IMG_BG);
             painter.text(
@@ -999,35 +1008,44 @@ pub fn avatar_header(
         r,
         egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 170)),
     );
-    // 名字 + 状态：同一行、同一基线。名字是一级标题，状态是紧跟其后的三级小字。
-    // 状态起点按名字的真实排版宽度算，窄窗口下字重变化也不会压字。
+    // 名字 + 状态合成一行：名字正文字号，状态接在后面当三级小字。
+    // 整行垂直居中；宽度不够时状态先被省略号截断，绝不折行把顶部撑高。
     let text_x = c.x + r + SP3;
-    let name_font = egui::FontId::new(T_TITLE, egui::FontFamily::Proportional);
+    let text_w = (rect.right() - text_x).max(40.0);
+    // 状态至少要留 `SP6` 的位置：名字再长也只占 `text_w - SP6`，保证窄窗口下
+    // 「名字 + 状态」仍是一行，且状态不被压成一个孤零零的「…」。
+    let name_font = egui::FontId::new(T_BODY, egui::FontFamily::Proportional);
+    let name = line_that_fits(ui, &monster.name, name_font.clone(), (text_w - SP6).max(20.0));
+    let name_w = ui
+        .ctx()
+        .fonts(|f| f.layout_no_wrap(name.clone(), name_font.clone(), C_TEAL).size().x);
     painter.text(
         egui::pos2(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        &monster.name,
-        name_font.clone(),
+        name,
+        name_font,
         C_TEAL,
     );
-    let name_w = ui
-        .ctx()
-        .fonts(|f| f.layout_no_wrap(monster.name.to_string(), name_font, C_TEAL).size().x);
-    painter.text(
-        egui::pos2(text_x + name_w + SP2, rect.center().y + 1.0),
-        egui::Align2::LEFT_CENTER,
+    // 状态起点 = 名字真实排版宽度 + `SP2`；放不下时按真实字体度量截断成省略号。
+    let status_x = text_x + name_w + SP2;
+    let status_font = egui::FontId::new(T_AUX, egui::FontFamily::Proportional);
+    let status = line_that_fits(
+        ui,
         presence.text(),
-        egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+        status_font.clone(),
+        (rect.right() - status_x - SP2).max(0.0),
+    );
+    painter.text(
+        egui::pos2(status_x, rect.center().y + 1.0),
+        egui::Align2::LEFT_CENTER,
+        status,
+        status_font,
         presence.color(),
     );
     rect
 }
 
-/// 头像台：**只有一个圆框，角色在圆里**，挂在页面顶部（商户端等旧页面在用）。
-///
-/// - 圆外不画任何底板/卡片/色块，直接露页面米白 `C_BG`；
-/// - 圆内只放角色画面（素材本身是透明底），并用圆形网格把圆外部分裁掉；
-/// - 圆框只用 1px 金线描边，不填充。
+/// 头像台主体：圆框动画 + 圆下名字/状态。
 ///
 /// 状态：空闲时静态立绘轻微浮动；`busy`（回复中）按约 7fps 循环播放 10 秒动画；
 /// `switch_t` 为切换开始时刻（秒），<0 表示不在切换态，切换后 0.45 秒淡入；
@@ -1609,56 +1627,39 @@ impl Presence {
     }
 }
 
-/// 首页空态：还没开始聊时，只在正文列里给一句引导 + 最多 3 个建议问题。
+/// 首页空态：还没开始聊时，只在正文列里给一句引导。
 ///
-/// 不放大立绘（顶部身份行已经有大头像，再画一个就是重复），
-/// 也不铺大片底色；空态和其它消息一样落在页面米白上。
+/// 首页只留三块（身份行 / 消息流 / 输入框），所以这里**不放**按钮式入口：
+/// 「选小妖」在设置抽屉的「小妖」组，「问一问」在设置抽屉的「找小妖问问」组，
+/// 空态再放一遍就是重复入口。不放大立绘（顶部身份行已经有大头像）。
+/// 返回 `Option<String>` 只为兼容调用方签名，恒为 `None`。
 pub fn empty_state(
     ui: &mut egui::Ui,
     _assets: &Assets,
     monster: &Monster,
     _presence: Presence,
-    questions: &[String],
+    _questions: &[String],
 ) -> Option<String> {
-    let mut picked = None;
-    let w = content_width(ui);
-    // 垂直居中偏上：整块约 200px 高，按可用高度算起点，最少留 SP5。
-    let block_h = SP7 + H_CTRL * 3.0 + SP2 * 3.0 + SP5;
+    // 首页只留三块：中间空态不放任何按钮/入口。
+    // 「选小妖 / 问一问」都在右下角设置抽屉里，这里只在没选中时给一句提示，
+    // 不重复造入口。
+    let block_h = SP7 + H_CTRL * 2.0;
     let top = ((ui.available_height() - block_h) * 0.42).max(SP5);
     ui.add_space(top);
     ui.vertical_centered(|ui| {
         ui.label(
-            RichText::new(format!("我是{}，{}的活儿归我。想先问点什么？", monster.name, monster.role))
+            RichText::new(format!("我是{}，{}的活儿归我。", monster.name, monster.role))
                 .size(T_BODY)
                 .color(C_INK),
         );
-        ui.add_space(SP5);
-        let btn_w = w.min(420.0);
-        for q in questions.iter().take(3) {
-            // 建议问题：与输入框同高 H_CTRL，超宽按真实字体度量截断成一行
-            let label = line_that_fits(
-                ui,
-                q,
-                egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
-                btn_w - SP4 * 2.0,
-            );
-            let resp = ui.add_sized(
-                [btn_w, H_CTRL],
-                egui::Button::new(RichText::new(label).size(T_BODY).color(C_TEAL))
-                    .fill(C_CARD)
-                    .stroke(egui::Stroke::new(1.0_f32, C_LINE))
-                    .rounding(egui::Rounding::same(R_PILL)),
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                picked = Some(q.clone());
-            }
-            ui.add_space(SP2);
-        }
+        ui.add_space(SP2);
+        ui.label(
+            RichText::new("想聊什么，直接在下面说就行。")
+                .size(T_AUX)
+                .color(C_GREY),
+        );
     });
-    picked
+    None
 }
 
 /// 历史列表里的一条（由调用方从业务数据投影出来，界面层不再回查业务）。
