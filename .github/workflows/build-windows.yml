@@ -81,7 +81,9 @@ jobs:
       # 后者用 std::process::Command 真起两个进程，验证「改值 → 关闭 → 重开仍是新值」，
       # 并用 SANXIAOYAO_CONFIG_DIR 指到临时目录，不碰真实用户配置。
       - name: Unit + cross-process tests (settings persistence)
-        run: cargo test -p sanguai-infrastructure --test prefs_persist --lib prefs
+        run: |
+          cargo test -p sanguai-infrastructure --lib prefs
+          cargo test -p sanguai-infrastructure --test prefs_persist
 
       # 抽屉的 Tab 焦点循环：纯函数单测（正向/反向/回绕/外来焦点进环/空环）。
       - name: Unit tests (drawer tab focus ring)
