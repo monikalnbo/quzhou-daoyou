@@ -69,10 +69,14 @@ impl Prefs {
     }
 }
 
-/// 应用配置目录（不存在则创建）。
-pub fn prefs_dir(app: &str) -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA")
+/// 应用配置根目录（不含 app 名，不做任何 IO）。
+///
+/// 和 [`prefs_dir`] 分开是为了能单测：在 Windows 上把 `APPDATA` 指到临时目录，
+/// 直接断言「偏好落在 `%APPDATA%\SanXiaoYao`，而不是 exe 同目录」。
+/// `appdata = None` 表示环境变量缺失（此时才降级到 exe 同目录）。
+pub fn prefs_base(appdata: Option<&std::ffi::OsStr>) -> PathBuf {
+    if cfg!(windows) {
+        appdata
             .map(PathBuf::from)
             // APPDATA 理论上一定存在；真没有就退回 exe 同目录，宁可降级也不能 panic
             .unwrap_or_else(|| crate::db_path(""))
@@ -85,8 +89,13 @@ pub fn prefs_dir(app: &str) -> PathBuf {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."))
-    };
-    let dir = base.join(app);
+    }
+}
+
+/// 应用配置目录（不存在则创建）。
+pub fn prefs_dir(app: &str) -> PathBuf {
+    let appdata = std::env::var_os("APPDATA");
+    let dir = prefs_base(appdata.as_deref()).join(app);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -346,5 +355,42 @@ mod tests {
         };
         assert_eq!(prefs, Prefs::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 配置目录必须是「用户配置目录」，不能是 exe 同目录。
+    ///
+    /// Windows（Actions 上就是 windows-latest）：`%APPDATA%\SanXiaoYao\visitor.json`。
+    /// 这条是产品最关心的「写入位置」证据：`prefs_base` 只做路径拼接、不碰环境变量
+    /// 之外的东西，所以能把 APPDATA 指到任意目录再断言。
+    #[cfg(windows)]
+    #[test]
+    fn default_location_is_appdata_not_exe_dir() {
+        use std::ffi::OsStr;
+        let fake = PathBuf::from(r"C:\Users\tester\AppData\Roaming");
+        let base = prefs_base(Some(OsStr::new(fake.as_os_str())));
+        assert_eq!(base, fake, "Windows 下必须用 %APPDATA% 作为根，不能是 exe 同目录");
+
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap();
+        assert_ne!(base, exe_dir, "配置根不得落在 exe 所在目录");
+        // `.json` 文件名由 prefs_path 拼，这里只断言根 + app 名。
+        assert_eq!(base.join("SanXiaoYao"), fake.join("SanXiaoYao"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn default_location_is_user_config_not_exe_dir() {
+        let base = prefs_base(None);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap();
+        assert_ne!(base, exe_dir, "配置根不得落在 exe 所在目录");
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() || std::env::var_os("HOME").is_some() {
+            let s = base.to_string_lossy();
+            assert!(s.contains(".config") || s.contains("Application Support"), "{s}");
+        }
     }
 }
