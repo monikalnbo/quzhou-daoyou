@@ -24,9 +24,9 @@ use sanguai_domain::{
 use std::sync::{Arc, Mutex};
 
 use crate::api_contract::{
-    envelope_bytes, new_request_id, AcceptHandoff, ApiError, CreateOrderRequest, Envelope,
-    EventBatch, HandoffRequest, HandoffTicket, PlanChangeRequest, SupportClaimRequest,
-    SupportLoginRequest, SupportReplyRequest, VisitorMessagesResponse,
+    envelope_bytes, new_request_id, AcceptHandoff, ApiError, CreateOrderRequest, EventBatch,
+    HandoffRequest, HandoffTicket, PlanChangeRequest, SupportClaimRequest, SupportLoginRequest,
+    SupportReplyRequest, VisitorMessagesResponse,
 };
 use crate::support::{BillingStore, SupportStore};
 use crate::telemetry::event::{

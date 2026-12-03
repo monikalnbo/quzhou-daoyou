@@ -12,7 +12,7 @@ use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
 use sanguai_domain::*;
 use sanguai_infrastructure::api_contract::VisitorQuotaView;
-use sanguai_infrastructure::http_client::HttpBackendClient;
+use sanguai_infrastructure::http_client::{HttpBackendClient, VisitorClient};
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry;
 use sanguai_infrastructure::telemetry::event::*;
@@ -289,7 +289,9 @@ impl MerchantApp {
             let conn: ConnConfig = self.store.get("conn").unwrap_or_default();
             let tx = self.quota_tx.clone();
             std::thread::spawn(move || {
-                if let Ok(q) = HttpBackendClient::new(&conn).quota() {
+                // 商家端顶部只显示「今天还能问几次」这种游客同款视图，
+                // 所以走 VisitorClient 的收窄接口，不碰管理视图。
+                if let Ok(q) = VisitorClient::new(&conn).quota() {
                     let _ = tx.send(q);
                 }
             });

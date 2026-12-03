@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     applog::log_startup("visitor", env!("CARGO_PKG_VERSION"));
     // 埋点（旁路）：本地事件日志永远可用；是否上报由设置文件决定（默认关）。
     let tel = telemetry::init("visitor", env!("CARGO_PKG_VERSION"));
-    let (tel_prefs, tel_path) = prefs::load("visitor");
+    let (tel_prefs, _tel_path) = prefs::load("visitor");
     let tel_conn: ConnConfig = LocalStore::open("sanguai_visitor_db")
         .get("conn")
         .unwrap_or_default();
