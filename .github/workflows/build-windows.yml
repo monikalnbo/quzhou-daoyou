@@ -153,7 +153,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $found = Get-ChildItem "target/release/prefs_probe.exe" -Recurse | Select-Object -First 1
+          $found = Get-ChildItem "target/release/prefs_probe.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $found) { throw "找不到 prefs_probe.exe" }
           # 动态链接：把 probe 放进 dist/visitor（那里已经备齐三层 dll 与 std dll）再跑。
           Copy-Item $found.FullName "dist/visitor/prefs_probe.exe" -Force
@@ -173,7 +173,8 @@ jobs:
           $txt1 = $out1 -join "`n"
           if ($txt1 -notmatch "exists=false") { throw "首次运行不该已有配置文件" }
           if ($txt1 -notmatch "monster=dujiao") { throw "默认小妖不是 dujiao" }
-          $path = ($out1 | Where-Object { $_ -match "^path=" } | Select-Object -First 1) -replace "^path=",
+          if ($txt1 -notmatch "path=(.+)") { throw "没有输出配置路径" }
+          $path = $Matches[1].Trim()
           if (-not $path.StartsWith($cfg)) { throw "配置路径不在预期目录：$path" }
           if ((Split-Path $path -Parent) -eq $appdir) { throw "配置写到了 exe 同目录" }
 
