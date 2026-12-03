@@ -422,17 +422,6 @@
 
 ---
 
-## 6. 上线前必须处理的演示项
-
-| 项目 | 现状 | 上线前 |
-| --- | --- | --- |
-| 客服演示账号 `kefu` / `sanxiao123` | 硬编码在 `support.rs` | 换成真实账号管理，删除硬编码 |
-| `mock-pay` / `mock-fail` | 需客服 token；无独立开关，直接可用 | 删除或加开关（默认关） |
-| 客服 token | 内存态，进程重启失效 | 换成持久化会话 / 刷新机制 |
-| 套餐额度 | 内存态 | 落库 + 计费对账 |
-
----
-
 ## 4.1 游客端接口白名单（visitor）
 
 游客端程序（`visitor/`）只用 [`VisitorClient`](../infrastructure/src/http_client.rs)，
@@ -452,6 +441,8 @@
 这些**服务端同样会拒**：管理端点缺客服 token 返回 `401 / 40103`，`/healthz` 非本机
 一律 404。测试用例 `visitor_token_cannot_reach_admin_endpoints`
 （`infrastructure/tests/support_billing.rs`）逐条打了一遍。
+
+---
 
 ## 5. 契约测试（在 GitHub Actions 上真跑）
 
@@ -485,3 +476,14 @@ cargo test -p sanguai-infrastructure --test support_billing --features http-serv
 ```powershell
 cargo test -p sanguai-infrastructure --test api_contract --features http-server
 ```
+
+---
+
+## 6. 上线前必须处理的演示项
+
+| 项目 | 现状 | 上线前 |
+| --- | --- | --- |
+| 客服演示账号 `kefu` / `sanxiao123` | 硬编码在 `support.rs` | 换成真实账号管理，删除硬编码 |
+| `mock-pay` / `mock-fail` | 需客服 token；无独立开关，直接可用 | 删除或加开关（默认关） |
+| 客服 token | 内存态，进程重启失效 | 换成持久化会话 / 刷新机制 |
+| 套餐额度 | 内存态 | 落库 + 计费对账 |
