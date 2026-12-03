@@ -108,10 +108,12 @@ jobs:
           $latest = Get-ChildItem dist/visitor/logs -Filter *.log | Sort-Object LastWriteTime | Select-Object -Last 1
           Get-Content $latest.FullName
           $text = Get-Content $latest.FullName -Raw
-          foreach ($need in @("日志文件：", "程序路径：", "工作目录：", "发起提问", "回答返回", "素材", "token ******")) {
+          foreach ($need in @("日志文件：", "程序路径：", "工作目录：", "发起提问", "回答返回", "素材", "已脱敏")) {
             if ($text -notmatch [regex]::Escape($need)) { throw "日志缺少必要内容：$need" }
           }
-          if ($text -match "sanguai-demo") { throw "日志里出现了明文 token" }
+          # 脱敏：sk-demo-123456 -> sk******56，首尾各留两位，中间打星。
+          if ($text -notmatch "token sk\*{6}56") { throw "token 没有按约定脱敏" }
+          if ($text -match "sk-demo-123456") { throw "日志里出现了明文 token" }
 
           Write-Host "==== panic hook 自检（故意崩溃，验证堆栈落盘） ===="
           $env:SANXIAOYAO_LOG_PANIC = "1"
