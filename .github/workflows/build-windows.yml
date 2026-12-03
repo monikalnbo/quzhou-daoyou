@@ -122,7 +122,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -175,6 +175,28 @@ jobs:
           $n = [int]$Matches[1]
           if ($n -lt 1) { throw "漏斗串联测试只跑了 $n 个" }
           Write-Host "漏斗串联测试通过：$n 个"
+
+      # 商业化指标**从真实事件算**（用户第 2 条）：先跑四个会话的真实业务
+      # （两个转人工并真等 650/900ms 再回复、一个只聊天、一个转人工没人回），
+      # 再把真实落盘的事件交给 metrics::compute 算转人工率 / 首次响应时长，
+      # 把数字打印到日志里，并与本脚本制造的场景对照。
+      - name: Funnel metrics (rate + first response, from real events)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test funnel_metrics --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "漏斗指标测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "漏斗指标测试只跑了 $n 个" }
+          # 日志里必须真的出现算出来的数字（防止测试空转也报绿）。
+          foreach ($need in @("转人工率 = 3/4 = 75.0%", "首次响应时长样本 =", "均值")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "指标日志里没看到：$need" }
+          }
+          Write-Host "漏斗指标测试通过：$n 个"
 
       # 真实运行自检：从分发包里各启动一次四个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。
