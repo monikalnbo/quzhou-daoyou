@@ -413,17 +413,19 @@ impl eframe::App for VisitorApp {
                     }
                     ui.add_space(16.0);
                     let monster = monster_by_id(&self.cur);
+                    // 头像台直接落在页面米白上：只有一个圆框，外面没有卡片/底板。
+                    kit::avatar_stage2(
+                        ui,
+                        &self.assets,
+                        &monster,
+                        self.thinking,
+                        self.switch_t,
+                        if self.offline_now { Some("离线模式") } else { None },
+                    );
+                    ui.add_space(12.0);
+                    // 对话区仍是白色卡片（与头像台分开，避免给头像台垫底）。
                     kit::card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        kit::avatar_stage2(
-                            ui,
-                            &self.assets,
-                            &monster,
-                            self.thinking,
-                            self.switch_t,
-                            if self.offline_now { Some("离线模式") } else { None },
-                        );
-                        ui.add_space(12.0);
                         let avatar = self.assets.avatar(&self.cur).cloned();
                         let mut action = None;
                         if let Some(st) = self.chats.get_mut(&self.cur) {
