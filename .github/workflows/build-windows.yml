@@ -210,14 +210,15 @@ jobs:
               d = open(p, "rb").read()
               pe = struct.unpack_from("<I", d, 0x3c)[0]
               subsystem = struct.unpack_from("<H", d, pe + 24 + 68)[0]
-              print(f"  {p}: subsystem={subsystem} ({'GUI' if subsystem == 2 else 'CONSOLE' if subsystem == 3 else '?'})")
+              # 只用 ASCII 输出：Windows 上 Python 默认 cp1252，打中文会直接抛异常。
+              print("  %s: subsystem=%d (%s)" % (p, subsystem, "GUI" if subsystem == 2 else "CONSOLE" if subsystem == 3 else "?"))
               if subsystem != 2:
-                  bad.append(f"{p} 不是 GUI 子系统，双击会弹控制台")
+                  bad.append("%s is not GUI subsystem (console window would pop up)" % p)
               for api in (b"GetConsoleWindow", b"AllocConsole", b"AttachConsole"):
                   if api in d:
-                      bad.append(f"{p} 引用了控制台 API {api.decode()}")
+                      bad.append("%s imports console API %s" % (p, api.decode()))
               if len(glob.glob(p.rsplit('/', 1)[0] + "/std-*.dll")) != 1:
-                  bad.append(f"{p} 所在文件夹 std dll 数量异常")
+                  bad.append("%s: unexpected std dll count next to exe" % p)
           if bad:
               print("\n".join(bad))
               sys.exit(1)
