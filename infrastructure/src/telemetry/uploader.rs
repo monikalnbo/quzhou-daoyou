@@ -107,7 +107,7 @@ pub fn send_batch(cfg: &UploadConfig, batch: &[TelemetryEvent]) -> Result<(), St
 pub fn send_with_retry(
     cfg: &UploadConfig,
     batch: &[TelemetryEvent],
-    sleep: impl Fn(Duration),
+    mut sleep: impl FnMut(Duration),
 ) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 0..MAX_ATTEMPTS {
