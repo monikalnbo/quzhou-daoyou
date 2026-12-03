@@ -181,12 +181,13 @@ fn read_received(dir: &std::path::Path) -> Vec<(String, i64, String, serde_json:
 #[test]
 fn funnel_steps_share_one_session_id_and_restore_in_order() {
     let recv_dir = tmp_dir("recv");
+    let evt_dir = tmp_dir("telemetry_events");
     // 服务端落盘目录由进程级环境变量决定；本文件只有一个用例，不会互相干扰。
     std::env::set_var(RECEIVED_EVENT_DIR_ENV, &recv_dir);
     // 服务端补记漏斗事件走 `telemetry::track_in_session`，而它依赖进程级
     // `telemetry::init`；没初始化就静默丢弃。所以这里在起服务之前先定向到临时目录
     // 再初始化（本文件只放一个用例，避免 OnceLock / 环境变量互相干扰）。
-    std::env::set_var(telemetry::sink::DIR_ENV, tmp_dir("telemetry_events"));
+    std::env::set_var(telemetry::sink::DIR_ENV, &evt_dir);
     std::env::set_var("SANXIAOYAO_CONFIG_DIR", tmp_dir("telemetry_identity"));
     telemetry::init("server-test", "1.0.0-test");
 
@@ -315,6 +316,27 @@ fn funnel_steps_share_one_session_id_and_restore_in_order() {
         .map(|t| t.flush(Duration::from_secs(5)))
         .unwrap_or(false);
     assert!(flushed, "服务端埋点队列 5 秒内没刷完盘");
+    if let Some(t) = telemetry::global() {
+        let c = t.counters();
+        // 把「事件到底写没写」摊开：written 是成功落盘数，write_fails/dropped 是丢失原因。
+        eprintln!(
+            "埋点落盘计数：written={} write_fails={} dropped={}",
+            c.written, c.write_fails, c.dropped
+        );
+        let local = std::fs::read_dir(&evt_dir)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        eprintln!("埋点目录 {evt_dir:?} 文件：{local:?}");
+        for f in &local {
+            if let Ok(txt) = std::fs::read_to_string(evt_dir.join(f)) {
+                eprintln!("埋点 {f} 内容概览：{txt}");
+            }
+        }
+    }
     let rows = read_received(&recv_dir);
     assert!(
         rows.len() >= 5,
