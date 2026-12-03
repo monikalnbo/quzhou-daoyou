@@ -141,6 +141,9 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 整 workspace 构建，并把三个 exe + 全部 dll（含 std dll）打成一个 artifact
 `SanXiaoYao-Windows` 上传。
 
+**Windows 用户不会命令行？** 先看 [`README-WINDOWS-快速开始.md`](README-WINDOWS-快速开始.md)：
+从 Actions 下载 artifact → 解压 → 双击哪个 exe → 防火墙放行 → 常见报错 → 彻底卸载，一步一句。
+
 ### 动画资源（阶段 2）
 
 - 源视频：`assets/videos/{dujiao,baibu,yaguai}.mp4`，各 10 秒 / 24fps / 960×960 / H.264。

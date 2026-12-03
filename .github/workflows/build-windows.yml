@@ -51,6 +51,8 @@ jobs:
           mkdir -p dist/scripts
           cp scripts/extract_frames.sh scripts/gen_resource_manifest.sh dist/scripts/
           cp README.md dist/
+          # 小白安装说明随包（阶段 3 验收要求：Windows 包里必须带这份文件）
+          cp "README-WINDOWS-快速开始.md" dist/
           bash scripts/gen_resource_manifest.sh dist
           echo "---- dist ----"
           find dist -type f | sort

@@ -1,0 +1,133 @@
+# 《三小妖上岗》Windows 快速开始（小白版）
+
+这份说明只讲一件事：**拿到安装包之后，怎么在 Windows 上一步一步跑起来**。
+不用装 Rust，不用会命令行，跟着编号点就行。
+
+---
+
+## 第 1 步：从 GitHub Actions 下载安装包
+
+1. 用浏览器打开仓库页面：`https://github.com/monikalnbo/quzhou-daoyou`。
+2. 点页面上方的 **Actions** 标签。
+3. 在左侧点 **Build Windows**。
+4. 在列表最上面选**最新一次带绿色对勾**的运行记录，点进去。
+5. 页面拉到最下面，找到 **Artifacts** 区域。
+6. 点 **SanXiaoYao-Windows** 下载，浏览器会得到一个 `SanXiaoYao-Windows.zip`。
+
+> 没有绿色对勾的那次不要下，说明打包失败了。
+
+## 第 2 步：解压
+
+1. 找到下载好的 `SanXiaoYao-Windows.zip`（一般在「下载」文件夹里）。
+2. 右键它，选 **全部解压缩…**（不要直接双击进压缩包再拖单个文件）。
+3. 解压到一个**全英文、没有空格的路径**，例如 `D:\sanxiaoyao`。
+4. 不要放在 `C:\Program Files` 下面，也不要放在网络盘或 OneDrive 同步目录里。
+
+## 第 3 步：确认目录里该有哪些文件
+
+解压后打开的文件夹里，应该能看到这些东西（缺一个都先别运行）：
+
+- 三个程序：
+  - `sanguai-server.exe`（后台，必须有）
+  - `sanguai-visitor.exe`（游客端）
+  - `sanguai-merchant.exe`（商家端）
+- 三个 DLL：`sanguai_domain.dll`、`sanguai_application.dll`、`sanguai_infrastructure.dll`
+- 一个工具链 DLL：`std-<一串字母数字>.dll`（名字不是固定的，有就行）
+- 资源与说明：
+  - `assets` 文件夹（里面是 `videos`、`frames-dujiao`、`frames-baibu`、`frames-yaguai`）
+  - `scripts` 文件夹
+  - `README.md`
+  - `README-WINDOWS-快速开始.md`（就是本文件）
+  - `resource-manifest.txt`（资源清单，带 sha256，可用来核对）
+- 可选：`vc_redist.x64.exe` 之类没有也不影响，缺运行库请按第 6 步处理。
+
+**关键：三个 exe 和所有 dll 必须在同一个文件夹里。**只拷 exe 出去是打不开的。
+
+## 第 4 步：先开后台，再开游客端 / 商家端
+
+1. 双击 `sanguai-server.exe`。
+   - 会弹出一个「三小妖上岗 · 后台」窗口，同时在本机开 HTTP 服务，端口 **8642**。
+   - **这个窗口不要关**，关了后台就停了。
+   - 第一次运行时如果弹出 Windows 防火墙提示，见第 5 步。
+2. 再双击 `sanguai-visitor.exe` 打开游客端。
+3. 再双击 `sanguai-merchant.exe` 打开商家端。
+4. 三个窗口可以同时开着；后台必须始终开着，两端才连得上。
+
+> 只想让后台在后台跑、不显示窗口：在文件夹地址栏输入 `cmd` 回车，再执行
+> `sanguai-server.exe --headless`。这个黑色窗口同样不要关。
+
+## 第 5 步：放行 Windows 防火墙（局域网 / 手机访问才需要）
+
+本机自己用（127.0.0.1）不用放行；要让同一局域网的其它电脑或手机连进来，需要放行 8642。
+
+**方式 A（弹窗，最简单）**
+
+1. 第一次运行 `sanguai-server.exe` 时，Windows 会弹「是否允许…通过防火墙」。
+2. 勾上 **专用网络**（家里 / 店里 Wi-Fi），点 **允许访问**。
+3. 如果当时点了「取消」，就按方式 B 补上。
+
+**方式 B（手动）**
+
+1. 按 `Win + R`，输入 `wf.msc`，回车。
+2. 左侧点 **入站规则**。
+3. 右侧点 **新建规则…**。
+4. 选 **端口** → 下一步。
+5. 选 **TCP**，特定本地端口填 `8642` → 下一步。
+6. 选 **允许连接** → 下一步 → 三个网络都勾上或只勾「专用」→ 下一步。
+7. 名称填「三小妖后台 8642」，点 **完成**。
+8. 查本机局域网 IP：按 `Win + R` 输入 `cmd` 回车，执行 `ipconfig`，看「IPv4 地址」（一般是 `192.168.x.x`）。
+9. 在游客端 / 商家端「设置」里把后台地址填成 `http://192.168.x.x:8642`，Token 保持 `sanguai-demo`（后台总览里显示的值），点保存并测试连接。
+
+## 第 6 步：常见报错怎么办
+
+### 6.1 端口被占用（后台一启动就退出 / 两端连不上）
+
+1. 按 `Win + R` 输入 `cmd` 回车。
+2. 执行 `netstat -ano | findstr :8642`。
+3. 记下最后一列的数字（进程号 PID）。
+4. 执行 `taskkill /PID 那个数字 /F` 结束占用的程序。
+5. 常见原因是**上一次的 sanguai-server 没关干净**，任务管理器里结束所有 `sanguai-server.exe` 再重开。
+
+### 6.2 缺少 DLL（弹窗提示「找不到 xxx.dll」「由于找不到 std-xxx.dll」）
+
+1. 先确认你是**整个压缩包解压**的，不是只拖了 exe 出来。
+2. 确认 `sanguai_domain.dll`、`sanguai_application.dll`、`sanguai_infrastructure.dll`、`std-<一串字母数字>.dll` 都在 exe 旁边。
+3. 如果提示缺 `VCRUNTIME140.dll` 或 `MSVCP140.dll`：到微软官网下载
+   **Microsoft Visual C++ 2015-2022 Redistributable (x64)** 安装后重开。
+4. 仍然缺：删掉解压目录，重新解压一次（可能是解压不完整）。
+
+### 6.3 连不上后台（界面提示「连不上后台」/「鉴权失败」）
+
+1. 确认后台窗口还开着（或 `--headless` 黑窗口没关）。
+2. 本机使用：设置里地址填 `http://127.0.0.1:8642`。
+3. 局域网使用：地址填 `http://本机 IPv4:8642`，并确认第 5 步防火墙已放行。
+4. 确认 Token 与后台一致（默认 `sanguai-demo`）。
+5. 在浏览器打开 `http://127.0.0.1:8642/api/ping`，能显示 `{"ok":true,...}` 说明后台活着；
+   显示不了就是后台没起来或被防火墙拦了。
+
+## 第 7 步：怎么彻底卸载
+
+1. 关闭三个窗口（后台、游客端、商家端）。
+2. 打开任务管理器（`Ctrl + Shift + Esc`），在「详细信息」里结束所有
+   `sanguai-server.exe`、`sanguai-visitor.exe`、`sanguai-merchant.exe`。
+3. 打开解压出来的文件夹，确认里面有 `sanguai_db`、`sanguai_visitor_db`、`sanguai_merchant_db`
+   三个数据文件夹（第一次运行后才会有）——聊天记录、店铺、配置都在这里。
+4. **直接删除整个程序文件夹**，数据一并删干净。
+   （如果当初把数据目录改到了别处，请手动删除那三个文件夹。）
+5. 删除下载的 `SanXiaoYao-Windows.zip`。
+6. 如果第 5 步加过防火墙规则：按 `Win + R` 输入 `wf.msc` → 入站规则 →
+   找到「三小妖后台 8642」→ 右键 **删除**。
+
+做到这里就彻底卸载完了，本机不留注册表项、不留后台服务、不留开机启动。
+
+---
+
+## 附：三端各自的数据目录（都在程序文件夹内）
+
+| 程序 | 数据目录 | 删掉会怎样 |
+| --- | --- | --- |
+| 后台 | `sanguai_db` | 店铺、知识库、咨询记录、Token、AI 配置全部清空（恢复出厂） |
+| 游客端 | `sanguai_visitor_db` | 游客端连接设置、聊天记录清空 |
+| 商家端 | `sanguai_merchant_db` | 商家端连接设置、绑定店铺、本店聊天记录清空 |
+
+只想「恢复出厂」不想卸载：关掉程序，删掉对应数据文件夹，再打开即可。

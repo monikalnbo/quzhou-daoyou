@@ -38,6 +38,7 @@ for d in dujiao baibu yaguai; do
 done
 emit "scripts/extract_frames.sh" "[bundled] 帧抽取脚本"
 emit "README.md" "[bundled] 说明文档"
+emit "README-WINDOWS-快速开始.md" "[bundled] Windows 小白安装/运行/卸载说明"
 
 {
     echo
