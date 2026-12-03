@@ -117,6 +117,26 @@ jobs:
           if ($n -lt 9) { throw "telemetry 测试只跑了 $n 个，少于预期的 9 个" }
           Write-Host "telemetry 单测通过：$n 个"
 
+      # 待接待列表的精确排序（上一轮遗留）：不靠 sleep 造等待差，直接钉死排队
+      # 时刻，断言「等待时长倒序 → 创建时刻正序 → session_id 字典序」这个全序，
+      # 同一批会话连取 20 次顺序必须完全一致。这条用例在 support 模块里，
+      # 上面 telemetry / prefs 的过滤器都跑不到它，必须单独按模块名跑。
+      - name: "Unit tests (support - pending list exact order)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --lib support::tests -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "support 单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 8) { throw "support 测试只跑了 $n 个，少于预期的 8 个" }
+          if ($txt -notmatch "pending_order_is_exact_and_repeatable") { throw "精确排序用例没出现在输出里" }
+          if ($txt -notmatch "pending_sorted_by_wait_desc") { throw "等待时长排序用例没出现在输出里" }
+          Write-Host "support 单测通过：$n 个（含 pending_order_is_exact_and_repeatable）"
+
       # API 契约集成测试：真起 axum 服务、绑真实本地端口、发真 HTTP 请求，
       # 验证统一外壳 / 集中错误码 / v1 与 api 双前缀 / healthz / 转人工 / 事件上报 /
       # 端口占用不 panic。feature = http-server。
@@ -629,12 +649,12 @@ jobs:
           foreach ($need in @(
             "[进程 1 server] /healthz 就绪",
             "[进程 2 visitor stderr]",
-            "[进程 2 visitor] 已转人工",
-            "[进程 2 visitor] 收到客服回复",
+            "[游客进程] 已转人工",
+            "[游客进程] 收到客服回复",
             "[进程 3 support stderr]",
-            "[进程 3 support] 待接待列表看见会话",
-            "[进程 3 support] 已接单",
-            "[进程 3 support] 已回复",
+            "[客服进程] 待接待列表看见会话",
+            "[客服进程] 已接单",
+            "[客服进程] 已回复",
             "三进程链路通过：游客转人工 → 客服看见"
           )) {
             if ($txt -notmatch [regex]::Escape($need)) { throw "三进程链路日志里没看到：$need" }
