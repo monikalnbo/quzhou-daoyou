@@ -614,13 +614,31 @@ jobs:
       # 编译期已经把 three_process_chain 测试目标编好了（见上面 fail-fast 步骤），
       # 这里再单独编一个验收探针 chain_probe.exe（游客侧 / 客服侧各跑一次），
       # 和 prefs_probe 一样摆进临时目录（带 dll），不污染 dist。
+      #
+      # 【关键】必须先整包 build workspace 再单独 build 这个 bin：
+      # 只编 `-p sanguai-infrastructure --bin chain_probe` 时，Cargo 不知道有人会
+      # 需要 http-server，会把 sanguai_infrastructure.dll 用默认特性重编一遍，
+      # 把 axum 那部分甩掉。随后 `cargo test --features http-server` 一跑就重新
+      # 链接 dll，探针读到的和 server 进程里的不是同一份 ABI —— Windows 上表现为
+      # 探针进程一启动就 0xC0000139（DLL 入口点找不到，退出码 -1073741511）。
+      # 第一次真跑就是死在这里（run 47179472591）。
       - name: Three-process chain (server + visitor probe + support probe)
         timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # 先按 workspace 的唯一定义（server 依赖启用了 http-server）把三层 dll
+          # 和全部 exe 一次性编好，保证 dist 里 server 用的 dll 就是这份。
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { throw "workspace 重编失败（退出码 $LASTEXITCODE）" }
+          # 再单独编探针（此时 Cargo 复用上面那份带 http-server 的 dll，不会再甩掉 axum）。
           cargo build -p sanguai-infrastructure --release --bin chain_probe
           if ($LASTEXITCODE -ne 0) { throw "chain_probe 编译失败（退出码 $LASTEXITCODE）" }
+
+          # 用刚编出来的 dll 刷新分发包，探针和 server 才能共用同一份 ABI。
+          foreach ($d in @("visitor", "merchant", "server", "support")) {
+            Copy-Item target/release/*.dll "dist/$d/" -Force
+          }
 
           $rundir = Join-Path $env:RUNNER_TEMP "chain-run"
           New-Item -ItemType Directory -Force $rundir | Out-Null
@@ -631,12 +649,23 @@ jobs:
           Write-Host "chain_probe=$probeExe"
           Write-Host "server=$serverExe"
 
+          # 探针和 server 必须加载同一份 infrastructur dll，不一致会直接起不来。
+          $probeSha = (Get-FileHash (Join-Path $rundir "sanguai_infrastructure.dll") -Algorithm SHA256).Hash
+          $serverSha = (Get-FileHash "dist/server/sanguai_infrastructure.dll" -Algorithm SHA256).Hash
+          Write-Host "probe dll sha256=$probeSha"
+          Write-Host "server dll sha256=$serverSha"
+          if ($probeSha -ne $serverSha) { throw "探针与 server 的 dll 不是同一份（$probeSha vs $serverSha）" }
+
           # 事件目录指到 RUNNER_TEMP：三进程这次真会在 server 端落漏斗事件，
           # 不碰 dist、也不碰别的小节。
           $env:SANXIAOYAO_RECEIVED_EVENT_DIR = Join-Path $env:RUNNER_TEMP "chain-received"
           $env:SANGUAI_CHAIN_SERVER_EXE = $serverExe
           $env:SANGUAI_CHAIN_PROBE_EXE = $probeExe
 
+          # 测试目标也关掉编译期重链 dll：先 --no-run 编好，再用完全相同的
+          # 参数跑，避免它顺手重建 dll 让探针那份变旧。
+          cargo test -p sanguai-infrastructure --test three_process_chain --features http-server --no-run
+          if ($LASTEXITCODE -ne 0) { throw "three_process_chain 编译失败（退出码 $LASTEXITCODE）" }
           $out = cargo test -p sanguai-infrastructure --test three_process_chain --features http-server -- --test-threads=1 --nocapture 2>&1
           $out | Write-Host
           Remove-Item Env:SANGUAI_CHAIN_SERVER_EXE, Env:SANGUAI_CHAIN_PROBE_EXE, Env:SANXIAOYAO_RECEIVED_EVENT_DIR -ErrorAction SilentlyContinue
