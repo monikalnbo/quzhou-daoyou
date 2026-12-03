@@ -1431,7 +1431,7 @@ impl eframe::App for VisitorApp {
                     ui.add_space(kit::SP2);
                     let offline = self.input_offline();
                     // 「回复中」也算不可用：传小妖名进去，输入区置灰并写明是谁在回。
-                    let busy = if self.thinking { Some(monster.name.as_str()) } else { None };
+                    let busy = if self.thinking { Some(monster.name) } else { None };
                     if let Some(st) = self.chats.get_mut(&sess) {
                         action = kit::chat_compose(ui, st, &self.seed_visitor, true, offline, busy);
                     }
