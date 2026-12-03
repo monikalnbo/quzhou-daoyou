@@ -124,9 +124,15 @@ SanXiaoYao-Windows\
    `sanguai-server.exe`、`sanguai-visitor.exe`、`sanguai-merchant.exe`。
 3. 数据文件夹建在**程序所在的那个子文件夹里**（第一次运行后才会有）：
    `server\sanguai_db`、`visitor\sanguai_visitor_db`、`merchant\sanguai_merchant_db`，
-   聊天记录、店铺、配置都在这里。
-4. **直接删除整个解压出来的 `SanXiaoYao-Windows` 文件夹**，三个子文件夹与数据一并删干净。
+   聊天记录、店铺都在这里。
+   游客端的**界面设置**（当前小妖、音量、动画开关、是否看过首次引导）不放在 exe 旁边，
+   而是写在 Windows 用户配置目录：
+   `%APPDATA%\SanXiaoYao\visitor.json`（Win + R 粘贴 `%APPDATA%\SanXiaoYao` 回车即可看到）。
+   这样程序放在只读目录、U 盘里也能正常记住设置，也不会污染安装目录。
+4. **直接删除整个解压出来的 `SanXiaoYao-Windows` 文件夹**，三个子文件夹与聊天数据一并删干净。
    （如果当初把数据目录改到了别处，请手动删除那三个文件夹。）
+   想连「记住的小妖 / 音量」也一起清掉，再删 `%APPDATA%\SanXiaoYao\visitor.json` 即可
+   （删掉后下次打开会回到默认，并重新走一次「先选一只小妖」的引导）。
 5. 删除下载的 `SanXiaoYao-Windows.zip`。
 6. 如果第 5 步加过防火墙规则：按 `Win + R` 输入 `wf.msc` → 入站规则 →
    找到「三小妖后台 8642」→ 右键 **删除**。
@@ -159,6 +165,7 @@ SanXiaoYao-Windows\
 | --- | --- | --- |
 | 后台（`server\`） | `server\sanguai_db` | 店铺、知识库、咨询记录、Token、AI 配置全部清空（恢复出厂） |
 | 游客端（`visitor\`） | `visitor\sanguai_visitor_db` | 游客端连接设置、聊天记录清空 |
+| 游客端设置（`visitor\`） | `%APPDATA%\SanXiaoYao\visitor.json` | 当前小妖、音量、动画开关、引导标记恢复默认 |
 | 商家端（`merchant\`） | `merchant\sanguai_merchant_db` | 商家端连接设置、绑定店铺、本店聊天记录清空 |
 
 只想「恢复出厂」不想卸载：关掉程序，删掉对应数据文件夹，再打开即可。
