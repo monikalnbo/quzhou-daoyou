@@ -1545,7 +1545,7 @@ impl VisitorApp {
                     }
                 });
 
-                // ── ③ 通用：音量 / 动画 / 后台连接 / 清空 ───────────────────
+                // ── ③ 通用：音量 / 动画（游客可调的两项）─────────────────────
                 kit::setting_group(ui, "通用", false);
                 let mut vol_id = None;
                 kit::setting_row(ui, "音量", |ui| {
