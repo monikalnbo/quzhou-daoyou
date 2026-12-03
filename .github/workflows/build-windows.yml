@@ -97,6 +97,12 @@ jobs:
       # `--test-threads=1 --nocapture`：这几个用例会真起写盘线程 / 本地 TCP 服务，
       # 并发跑时 Windows 上曾整步 45 分钟没有任何输出（run 47114176717 被卡到取消）。
       # 串行 + 直通输出后，卡在哪个用例一眼能看见；再加 15 分钟硬超时兜底。
+      # 先单独编译测试目标（只编不跑）：把编译错误和「测试跑挂了」分开，
+      # 也让下面带 15 分钟超时的那一步耗时全落在真实用例上。
+      - name: Compile lib tests (fail fast)
+        timeout-minutes: 15
+        run: cargo test -p sanguai-infrastructure --lib --no-run
+
       - name: "Unit tests (telemetry - event dict / drop / degrade / redact)"
         timeout-minutes: 15
         shell: pwsh
@@ -114,6 +120,10 @@ jobs:
       # API 契约集成测试：真起 axum 服务、绑真实本地端口、发真 HTTP 请求，
       # 验证统一外壳 / 集中错误码 / v1 与 api 双前缀 / healthz / 转人工 / 事件上报 /
       # 端口占用不 panic。feature = http-server。
+      - name: Compile integration tests (fail fast)
+        timeout-minutes: 20
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --features http-server --no-run
+
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
         shell: pwsh

@@ -50,6 +50,11 @@ enum Msg {
     /// 刷盘确认。用 `Sender`（非阻塞）而不是 `SyncSender`：确认通道只带一个
     /// `()`，不需要同步通道的容量语义，也避免 flush 在消费线程卡住时被拖死。
     Flush(Sender<()>),
+    /// 收摊：处理完这条就退出（在 `Drop` 里发，**不能让写入线程无限期等**）。
+    /// 之前只靠「丢掉 `tx` 让 `rx.recv()` 返回 Err 退出」，但 `Drop` 跑的时候
+    /// `tx` 要到字段析构才真正释放，写入线程还在 `recv()` 里等 —— 队列满时
+    /// Windows CI 上直接挂到工作流超时（run 47131617225 卡 15 分钟）。
+    Stop,
 }
 
 /// 事件写入器（持有后台线程）。
@@ -162,9 +167,16 @@ impl EventSink {
         done_rx.recv_timeout(timeout).is_ok()
     }
 
-    /// 关闭通道并等写入线程结束（`flush` 已保证数据落盘，这里只收线程）。
+    /// 等写入线程把积压写完并退出。
+    ///
+    /// 队列满时 `flush` 会直接返回 false（不排队），所以这里先补发 `Stop`：
+    /// `sync_channel` 满了 `try_send` 也送不进去，就用 `send_timeout` 给它
+    /// 最多 2 秒把积压消费掉 —— 这是后台线程，2 秒远小于原来挂死的 15 分钟。
     pub fn shutdown(&self) {
         self.flush(Duration::from_secs(2));
+        let _ = self
+            .tx
+            .send_timeout(Msg::Stop, Duration::from_secs(2));
         if let Ok(mut g) = self.handle.lock() {
             if let Some(h) = g.take() {
                 let _ = h.join();
@@ -195,6 +207,7 @@ fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
                 Msg::Flush(ack) => {
                     let _ = ack.send(());
                 }
+                Msg::Stop => break,
             }
         }
         return;
@@ -217,6 +230,8 @@ fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
             Msg::Flush(ack) => {
                 let _ = ack.send(());
             }
+            // 前面的消息都已按顺序处理完，直接收摊。
+            Msg::Stop => break,
         }
     }
 }
