@@ -310,6 +310,12 @@ jobs:
 
           Write-Host "==== 埋点真跑通过：$($events.Count) 条事件，匿名标识 $id ===="
 
+          # 隔离环境变量，别漏给后面的步骤：/healthz 与 panic 自检那两步是故意去
+          # APPDATA 底下写日志的（先确认能写、再清掉），配置目录被指走会让它们找不到。
+          Remove-Item Env:SANXIAOYAO_CONFIG_DIR -ErrorAction SilentlyContinue
+          Remove-Item Env:SANXIAOYAO_EVENT_DIR -ErrorAction SilentlyContinue
+          Write-Host "==== 已清理 SANXIAOYAO_CONFIG_DIR / SANXIAOYAO_EVENT_DIR 环境变量 ===="
+
       # Windows 上真实走一遍「改值 → 关闭 → 重开仍是新值」：用产品同一套 prefs::load / save_to。
       # 断言文件落在用户配置目录（%APPDATA%\SanXiaoYao），而不是 exe 同目录。
       - name: Settings persistence on Windows (real process restart)
