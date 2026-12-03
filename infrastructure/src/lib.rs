@@ -14,6 +14,7 @@ pub mod http_server;
 pub mod openai;
 pub mod prefs;
 pub mod sled_store;
+pub mod support;
 pub mod telemetry;
 
 use serde::{Deserialize, Serialize};

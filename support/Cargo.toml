@@ -1,0 +1,15 @@
+[package]
+name = "sanguai-support"
+version = "1.0.0"
+edition = "2021"
+description = "三小妖上岗 — 客服端（人工客服上下文）：登录 / 待接待列表 / 会话详情与回复，与商家账号权限隔离"
+
+[[bin]]
+name = "sanguai-support"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+serde_json = "1"
+sanguai-infrastructure = { path = "../infrastructure" }
+sanguai-ui = { path = "../ui" }

@@ -1,0 +1,459 @@
+//! 客服 / 计费真实 HTTP 集成测试（第 16~30 项）。
+//!
+//! 起真服务、发真请求、看真响应，覆盖：
+//! * 客服登录鉴权（错密码 / 无 token / 假 token）；
+//! * 抢单互斥（两个不同客服账号抢同一会话，只有一个成功）；
+//! * 非法状态迁移被拒（确定错误码，不静默）；
+//! * mock 支付幂等（连打三次只入账一次）；
+//! * 额度用尽错误码；
+//! * 全链路：游客转人工 → 客服看见 → 回复 → 游客收到。
+#![cfg(feature = "http-server")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sanguai_application::SanGuaiServices;
+use sanguai_domain::ConfigRepository;
+use sanguai_infrastructure::api_contract::code;
+use sanguai_infrastructure::http_server::router_with_stores;
+use sanguai_infrastructure::openai::OpenAiGateway;
+use sanguai_infrastructure::sled_store::SledPlatformStore;
+use sanguai_infrastructure::support::{hash_password, Accounts, BillingStore, SupportStore};
+use sanguai_infrastructure::DEFAULT_TOKEN;
+
+struct TestServer {
+    addr: String,
+}
+
+fn tmp_db(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "sanguai_sb_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn make_services(tag: &str) -> Arc<SanGuaiServices> {
+    let store = SledPlatformStore::open(tmp_db(tag));
+    let config: Arc<dyn ConfigRepository> = store.clone();
+    let ai = OpenAiGateway::new(config.clone());
+    Arc::new(SanGuaiServices::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        config,
+        ai,
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+    ))
+}
+
+/// 两个演示客服账号：kefu-a / kefu-b（用来验证抢单互斥）。
+fn two_accounts() -> Accounts {
+    Accounts::from_hashes([
+        (
+            "kefu-a".to_string(),
+            "客服甲".to_string(),
+            hash_password("pass-a"),
+        ),
+        (
+            "kefu-b".to_string(),
+            "客服乙".to_string(),
+            hash_password("pass-b"),
+        ),
+    ])
+}
+
+fn start_server(tag: &str) -> TestServer {
+    let services = make_services(tag);
+    let support = Arc::new(SupportStore::new(two_accounts()));
+    let billing = Arc::new(BillingStore::demo());
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let addr = format!("127.0.0.1:{port}");
+    let listen = addr.clone();
+    std::thread::spawn(move || {
+        let room = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = room.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(&listen).await?;
+            axum::serve(listener, router_with_stores(services, support, billing)).await
+        });
+    });
+    let srv = TestServer { addr };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if ureq::get(&format!("http://{}/healthz", srv.addr))
+            .timeout(Duration::from_millis(500))
+            .call()
+            .is_ok()
+        {
+            return srv;
+        }
+        if Instant::now() > deadline {
+            panic!("服务在 10 秒内没起来：{}", srv.addr);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn get(addr: &str, path: &str) -> (u16, serde_json::Value) {
+    do_read(
+        ureq::get(&format!("http://{addr}{path}"))
+            .set("X-App-Token", TOKEN)
+            .call(),
+    )
+}
+
+fn get_support(addr: &str, path: &str, token: &str) -> (u16, serde_json::Value) {
+    do_read(
+        ureq::get(&format!("http://{addr}{path}"))
+            .set("X-App-Token", TOKEN)
+            .set("X-Support-Token", token)
+            .call(),
+    )
+}
+
+fn post(addr: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    do_read(
+        ureq::post(&format!("http://{addr}{path}"))
+            .set("X-App-Token", TOKEN)
+            .send_json(body),
+    )
+}
+
+fn post_support(addr: &str, path: &str, token: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    do_read(
+        ureq::post(&format!("http://{addr}{path}"))
+            .set("X-App-Token", TOKEN)
+            .set("X-Support-Token", token)
+            .send_json(body),
+    )
+}
+
+fn do_read(resp: Result<ureq::Response, ureq::Error>) -> (u16, serde_json::Value) {
+    let (status, text) = match resp {
+        Ok(r) => (r.status(), r.into_string().unwrap()),
+        Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+        Err(e) => panic!("传输错误：{e}"),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| panic!("响应不是 JSON（HTTP {status}）：{text}"));
+    (status, v)
+}
+
+fn login(addr: &str, user: &str, pass: &str) -> (u16, serde_json::Value) {
+    post(
+        addr,
+        "/v1/support/login",
+        serde_json::json!({ "username": user, "password": pass }),
+    )
+}
+
+fn token_of(v: &serde_json::Value) -> String {
+    v["data"]["token"].as_str().unwrap().to_string()
+}
+
+/// 转人工（游客端）。
+fn request_human(addr: &str, key: &str, shop: &str) -> (u16, serde_json::Value) {
+    post(
+        addr,
+        "/v1/support/request",
+        serde_json::json!({
+            "session_key": key,
+            "shop_id": shop,
+            "channel": "visitor",
+            "visitor_pseudo": "pseudo-anon-1234",
+            "message": "我要找人工"
+        }),
+    )
+}
+
+#[test]
+fn support_login_requires_valid_credentials_and_token() {
+    let srv = start_server("login");
+    // 错密码：401 + 统一错误码，message 里不能带密码。
+    let (s, v) = login(&srv.addr, "kefu-a", "wrong");
+    assert_eq!(s, 401);
+    assert_eq!(v["code"], code::SUPPORT_LOGIN_FAILED);
+    assert!(!v.to_string().contains("wrong"), "错误信息不能回显密码：{v}");
+
+    // 对：拿到 token，且响应里没有密码哈希。
+    let (s, v) = login(&srv.addr, "kefu-a", "pass-a");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["role"], "support");
+    let tok = token_of(&v);
+    assert_eq!(tok.len(), 64);
+    assert!(!v.to_string().contains("pbkdf2"), "响应不能带哈希：{v}");
+
+    // 无 token 访问管理接口：401 token invalid。
+    let (s, v) = get(&srv.addr, "/v1/support/pending");
+    assert_eq!(s, 401);
+    assert_eq!(v["code"], code::SUPPORT_TOKEN_INVALID);
+    // 假 token 同样 401。
+    let (s, v) = get_support(&srv.addr, "/v1/support/pending", "fake-token");
+    assert_eq!(s, 401);
+    assert_eq!(v["code"], code::SUPPORT_TOKEN_INVALID);
+    // 真 token 能进。
+    let (s, _v) = get_support(&srv.addr, "/v1/support/pending", &tok);
+    assert_eq!(s, 200);
+}
+
+#[test]
+fn claim_is_mutually_exclusive_across_two_agents() {
+    let srv = start_server("claim");
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let (_, vb) = login(&srv.addr, "kefu-b", "pass-b");
+    let (ta, tb) = (token_of(&va), token_of(&vb));
+
+    request_human(&srv.addr, "sess-claim-1", "shop-1");
+
+    let (s, v) = post_support(
+        &srv.addr,
+        "/v1/support/claim",
+        &ta,
+        serde_json::json!({ "session_id": "sess-claim-1" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "human");
+
+    // 第二个客服抢同一会话：409 + 已接单错误码。
+    let (s, v) = post_support(
+        &srv.addr,
+        "/v1/support/claim",
+        &tb,
+        serde_json::json!({ "session_id": "sess-claim-1" }),
+    );
+    assert_eq!(s, 409);
+    assert_eq!(v["code"], code::HANDOFF_ALREADY_CLAIMED);
+}
+
+#[test]
+fn illegal_state_transitions_are_rejected_with_codes() {
+    let srv = start_server("illegal");
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
+
+    // 第一次转人工：200。
+    let (s, _) = request_human(&srv.addr, "sess-illegal-1", "shop-1");
+    assert_eq!(s, 200);
+    // 第二次转人工（已经 waiting_human）：409 + 非法迁移码，不能静默。
+    let (s, v) = request_human(&srv.addr, "sess-illegal-1", "shop-1");
+    assert_eq!(s, 409);
+    assert_eq!(v["code"], code::HANDOFF_ILLEGAL_STATE);
+
+    // 未接单就回复（waiting_human）：403 不属于当前客服。
+    let (s, v) = post_support(
+        &srv.addr,
+        "/v1/support/sess-illegal-1/reply",
+        &tok,
+        serde_json::json!({ "text": "还没接单就回" }),
+    );
+    assert_eq!(s, 403);
+    assert_eq!(v["code"], code::SUPPORT_FORBIDDEN_SESSION);
+
+    // 接单后结束：200；再回复 → 409 非法迁移。
+    let (_, _) = post_support(
+        &srv.addr,
+        "/v1/support/claim",
+        &tok,
+        serde_json::json!({ "session_id": "sess-illegal-1" }),
+    );
+    let (s, _) = post_support(
+        &srv.addr,
+        "/v1/support/sess-illegal-1/close",
+        &tok,
+        serde_json::json!({}),
+    );
+    assert_eq!(s, 200);
+    let (s, v) = post_support(
+        &srv.addr,
+        "/v1/support/sess-illegal-1/reply",
+        &tok,
+        serde_json::json!({ "text": "已关闭还回" }),
+    );
+    assert_eq!(s, 409, "{v}");
+}
+
+#[test]
+fn mock_pay_is_idempotent_credits_once() {
+    let srv = start_server("pay");
+    let (s, v) = post(
+        &srv.addr,
+        "/v1/billing/orders",
+        serde_json::json!({ "plan_id": "pro" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    let order = v["data"]["order_id"].as_str().unwrap().to_string();
+    assert_eq!(v["data"]["status"], "pending");
+    assert_eq!(v["data"]["amount_cents"], 9900);
+
+    // 第一次支付：入账。
+    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-pay"), serde_json::json!({}));
+    assert_eq!(s, 200);
+    assert_eq!(v["data"]["status"], "paid");
+    assert_eq!(v["data"]["credited"], true);
+    // 第二、三次：仍然 paid，但 credited=false（幂等，不重复入账）。
+    for _ in 0..2 {
+        let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-pay"), serde_json::json!({}));
+        assert_eq!(s, 200);
+        assert_eq!(v["data"]["status"], "paid");
+        assert_eq!(v["data"]["credited"], false, "重复回调不能再次入账");
+    }
+    // 入账后套餐为 pro，额度已重置为 0 已用。
+    let (_, q) = get(&srv.addr, "/v1/quota");
+    assert_eq!(q["data"]["plan_id"], "pro");
+    assert_eq!(q["data"]["quota_used"], 0);
+}
+
+#[test]
+fn quota_exhausted_returns_central_code() {
+    let srv = start_server("quota");
+    // free 上限 20：连消耗 20 次成功，第 21 次 402 + QUOTA_EXHAUSTED。
+    for i in 0..20 {
+        let (s, v) = post(&srv.addr, "/v1/quota/consume", serde_json::json!({}));
+        assert_eq!(s, 200, "第 {i} 次消耗失败：{v}");
+    }
+    let (s, v) = post(&srv.addr, "/v1/quota/consume", serde_json::json!({}));
+    assert_eq!(s, 402);
+    assert_eq!(v["code"], code::QUOTA_EXHAUSTED);
+    // UI 能直接读提示。
+    assert!(v["message"].as_str().unwrap().contains("额度"));
+}
+
+#[test]
+fn full_chain_visitor_handoff_support_reply_visitor_receives() {
+    let srv = start_server("chain");
+    // 1) 游客转人工。
+    let (s, v) = request_human(&srv.addr, "sess-chain-1", "shop-1");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "waiting_human");
+
+    // 2) 客服登录 + 待接待列表里看得见（按等待时长倒序，含摘要）。
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
+    let (s, v) = get_support(&srv.addr, "/v1/support/pending", &tok);
+    assert_eq!(s, 200, "{v}");
+    let items = v["data"].as_array().unwrap();
+    let hit = items
+        .iter()
+        .find(|it| it["session_id"] == "sess-chain-1")
+        .expect("待接待列表里应有这条会话");
+    assert_eq!(hit["last_message_summary"], "我要找人工");
+    assert_eq!(hit["visitor_pseudo"], "pseudo-anon-1234");
+    assert!(hit["wait_ms"].as_i64().unwrap() >= 0);
+
+    // 3) 接单 + 回复。
+    let (s, v) = post_support(
+        &srv.addr,
+        "/v1/support/claim",
+        &tok,
+        serde_json::json!({ "session_id": "sess-chain-1" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post_support(
+        &srv.addr,
+        "/v1/support/sess-chain-1/reply",
+        &tok,
+        serde_json::json!({ "text": "您好，我是人工客服，请讲" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["seq"], 1);
+
+    // 3b) 客服端会话详情：游客摘要 + 已发出的回复（客服端对话界面就是读这个）。
+    let (s, v) = get_support(&srv.addr, "/v1/support/sess-chain-1", &tok);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "human");
+    assert_eq!(v["data"]["visitor_summary"], "我要找人工");
+    assert_eq!(v["data"]["assigned_to"], "kefu-a");
+    assert_eq!(v["data"]["visitor_pseudo"], "pseudo-anon-1234");
+    let rep = v["data"]["replies"].as_array().unwrap();
+    assert_eq!(rep.len(), 1);
+    assert_eq!(rep[0]["text"], "您好，我是人工客服，请讲");
+    assert_eq!(v["data"]["next_after"], 1);
+
+    // 4) 游客轮询收到（增量 after=0），状态 human。
+    let (s, v) = get(&srv.addr, "/v1/visitor/messages?session_key=sess-chain-1&after=0");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "human");
+    let msgs = v["data"]["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["text"], "您好，我是人工客服，请讲");
+    assert_eq!(v["data"]["next_after"], 1);
+
+    // 5) 再用 after=1 轮询：拿不到旧消息（增量语义，不重复刷屏）。
+    let (_, v) = get(&srv.addr, "/v1/visitor/messages?session_key=sess-chain-1&after=1");
+    assert!(v["data"]["messages"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn plans_and_quota_are_visible_from_clients() {
+    let srv = start_server("plans");
+    let (s, v) = get(&srv.addr, "/v1/plans");
+    assert_eq!(s, 200);
+    let plans = v["data"].as_array().unwrap();
+    assert!(plans.iter().any(|p| p["plan_id"] == "free"));
+    assert!(plans.iter().any(|p| p["plan_id"] == "pro"));
+    // 金额一律整数分（9900 = 99.00 元）。
+    let pro = plans.iter().find(|p| p["plan_id"] == "pro").unwrap();
+    assert_eq!(pro["price_cents"], 9900);
+}
+
+#[test]
+fn mock_fail_and_cancel_follow_order_state_machine() {
+    let srv = start_server("fail");
+    let (_, v) = post(&srv.addr, "/v1/billing/orders", serde_json::json!({ "plan_id": "pro" }));
+    let order = v["data"]["order_id"].as_str().unwrap().to_string();
+    // mock-fail 后仍 pending（可重试）。
+    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-fail"), serde_json::json!({}));
+    assert_eq!(s, 200);
+    assert_eq!(v["data"]["status"], "pending");
+    // 取消 → cancelled；再支付 → 409 非法状态。
+    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/cancel"), serde_json::json!({}));
+    assert_eq!(s, 200);
+    assert_eq!(v["data"]["status"], "cancelled");
+    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-pay"), serde_json::json!({}));
+    assert_eq!(s, 409);
+    assert_eq!(v["code"], code::ORDER_ILLEGAL_STATE);
+}
+
+/// 待接待列表排序：等得久的在前。这里只做形状断言（CI 时间抖动大，
+/// 精确排序由 support.rs 的单元测试覆盖）。
+#[test]
+fn pending_list_shape_is_stable() {
+    let srv = start_server("shape");
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
+    request_human(&srv.addr, "sess-s1", "shop-1");
+    request_human(&srv.addr, "sess-s2", "shop-2");
+    let (s, v) = get_support(&srv.addr, "/v1/support/pending", &tok);
+    assert_eq!(s, 200);
+    let items = v["data"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for it in items {
+        for key in [
+            "session_id",
+            "visitor_pseudo",
+            "wait_ms",
+            "last_message_summary",
+            "shop_id",
+            "shop_name",
+            "state",
+            "created_ms",
+        ] {
+            assert!(it.get(key).is_some(), "待接待项缺字段 {key}：{it}");
+        }
+        assert_eq!(it["state"], "waiting_human");
+    }
+}

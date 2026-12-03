@@ -46,7 +46,7 @@
 
 ---
 
-## 3. 事件字典（11 个，一个不少）
+## 3. 事件字典（19 个，一个不少）
 
 | 事件名 | 何时触发 | `props` |
 | --- | --- | --- |
@@ -61,14 +61,22 @@
 | `session_end` | 会话结束（切换角色 / 清空 / 删除当前会话） | `reason`, `rounds`, `duration_ms` |
 | `api_error` | 后台接口调用失败（含离线兜底） | `endpoint`, `method`, `status`, `code` |
 | `app_error` | 程序内部错误 | `module`, `kind` |
+| `support_login` | 客服端登录（成功 / 失败） | `site`=`support`, `outcome`=`ok`/`fail`（**不记录密码**） |
+| `support_reply_sent` | 客服发出回复 | `session_id`, `length`（**不记录回复内容**） |
+| `support_session_requeued` | 接单超时 / 客服离线，会话自动退回队列 | `session_id`, `reason`=`offline`/`timeout` |
+| `order_created` | 创建订单 | `order_id`, `plan_id`, `amount_cents`(整数分) |
+| `order_paid` | 订单支付成功（含幂等重复回调） | `order_id`, `plan_id`, `amount_cents`, `channel`, `credited` |
+| `order_failed` | 支付失败 | `order_id`, `reason`, `code` |
+| `quota_exhausted` | 额度用尽 | `plan_id`, `quota_total`, `quota_used` |
+| `plan_changed` | 切换套餐 | `from_plan`, `to_plan` |
 
-- `site` 取值：`visitor` / `merchant` / `server`。
+- `site` 取值：`visitor` / `merchant` / `server` / `support`。
 - `role` 取值：`visitor` / `shop`（`role` 专指会话角色，`site` 是端）。
 - `source` 取值：`ai` / `local`。
 - `session_end.reason` 取值：`role_switch` / `user_clear` / `delete_session`。
 - 属性结构体在 `telemetry/event.rs`，字段类型用 `serde` 序列化，不允许出现自由文本。
 
-单元测试 `event::tests` 会断言：11 个事件名齐全、全部 snake_case、字段完整、
+单元测试 `event::tests` 会断言：19 个事件名齐全、全部 snake_case、字段完整、
 `user_pseudo_id` 是 36 字符 UUID 形状。
 
 ---

@@ -24,10 +24,15 @@ use sanguai_domain::{
 use std::sync::{Arc, Mutex};
 
 use crate::api_contract::{
-    envelope_bytes, new_request_id, AcceptHandoff, EventBatch, HandoffRequest, HandoffTicket,
+    envelope_bytes, new_request_id, AcceptHandoff, ApiError, CreateOrderRequest, Envelope,
+    EventBatch, HandoffRequest, HandoffTicket, PlanChangeRequest, SupportClaimRequest,
+    SupportLoginRequest, SupportReplyRequest, VisitorMessagesResponse,
 };
+use crate::support::{BillingStore, SupportStore};
 use crate::telemetry::event::{
-    EventProps, HandoffAcceptedProps, HandoffToHumanRequestedProps,
+    EventProps, HandoffAcceptedProps, HandoffToHumanRequestedProps, OrderCreatedProps,
+    OrderFailedProps, OrderPaidProps, PlanChangedProps, QuotaExhaustedProps, SupportLoginProps,
+    SupportReplySentProps, SupportSessionRequeuedProps,
 };
 
 #[derive(Clone)]
@@ -36,6 +41,10 @@ pub struct ServerState {
     /// 转人工工单（内存队列：满足「转人工 → 商家接受」事件链路，不落库、
     /// 不改动既有业务仓储）。
     pub handoffs: Arc<Mutex<Vec<HandoffTicket>>>,
+    /// 客服上下文（16~21 项）：账号 / token / 会话状态机 / 抢单。
+    pub support: Arc<SupportStore>,
+    /// 计费上下文（22~26 项）：套餐 / 额度 / 订单。
+    pub billing: Arc<BillingStore>,
 }
 
 /// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
@@ -231,6 +240,27 @@ async fn chat(
     let message = req.message.trim().to_string();
     if message.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "message 不能为空".to_string()));
+    }
+    // 额度旁路（22 项）：每次提问消耗一次额度；用尽返回确定错误码（402），
+    // UI 可直接把 message 弹给用户。额度判断与自增在计费存储的同一把锁里完成。
+    if let Err(e) = st.billing.consume_one() {
+        if e.code == crate::api_contract::code::QUOTA_EXHAUSTED {
+            let q = st.billing.quota().ok();
+            crate::telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
+                plan_id: q.as_ref().map(|v| v.plan_id.clone()).unwrap_or_default(),
+                quota_total: q.as_ref().map(|v| v.quota_total).unwrap_or(0),
+                quota_used: q.as_ref().map(|v| v.quota_used).unwrap_or(0),
+            }));
+            return Err((
+                StatusCode::PAYMENT_REQUIRED,
+                format!(
+                    "{}（code={}）",
+                    e.message,
+                    crate::api_contract::code::QUOTA_EXHAUSTED
+                ),
+            ));
+        }
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
     }
     let services = st.services.clone();
     // 服务端也记一条：上下文 / 角色 / 字数 / 原话（不记设备 id 等标识）。
@@ -566,6 +596,376 @@ async fn storage_info(
     st.services.schema_info().map(Json).map_err(store_status)
 }
 
+// ================= 客服上下文（16~21 项） =================
+
+/// 统一把 [`ApiError`] 转成「HTTP 状态 + 统一外壳」的响应。
+fn api_err(e: ApiError) -> Response {
+    let rid = new_request_id();
+    let status =
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::Body::from(serde_json::to_vec(&e.to_envelope(&rid)).unwrap_or_default());
+    (status, body).into_response()
+}
+
+/// 客服 token 取法：`X-Support-Token` 优先，其次 `Authorization: Bearer <token>`。
+fn support_token(req: &Request<axum::body::Body>) -> String {
+    if let Some(v) = req
+        .headers()
+        .get("x-support-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    if let Some(v) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(rest) = v.trim().strip_prefix("Bearer ") {
+            return rest.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// 客服鉴权中间件（只挂在客服 / 计费管理路由上）：
+/// 校验不通过 → 401 + [`crate::api_contract::code::SUPPORT_TOKEN_INVALID`]。
+async fn support_auth(
+    State(st): State<ServerState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let token = support_token(&req);
+    match st.support.verify_token(&token) {
+        Ok(username) => {
+            // 把当前客服用户名塞进请求扩展，处理器直接取，不重复解析 token。
+            let mut req = req;
+            req.extensions_mut().insert(SupportCaller(username));
+            next.run(req).await
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+/// 当前请求的客服身份（中间件写入）。
+#[derive(Clone)]
+struct SupportCaller(String);
+
+async fn support_login(
+    State(st): State<ServerState>,
+    Json(req): Json<SupportLoginRequest>,
+) -> Result<Json<crate::api_contract::SupportLoginResponse>, (StatusCode, String)> {
+    match st.support.login(&req) {
+        Ok(resp) => {
+            crate::telemetry::track(EventProps::SupportLogin(SupportLoginProps {
+                site: "support".to_string(),
+                outcome: "ok".to_string(),
+            }));
+            Ok(Json(resp))
+        }
+        Err(e) => {
+            crate::telemetry::track(EventProps::SupportLogin(SupportLoginProps {
+                site: "support".to_string(),
+                outcome: "failed".to_string(),
+            }));
+            // 登录失败**不进 applog**（日志里不碰密码，连用户名都不写，避免被当成账号枚举线索）。
+            Err((
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::UNAUTHORIZED),
+                e.message,
+            ))
+        }
+    }
+}
+
+async fn support_pending(
+    State(st): State<ServerState>,
+) -> Result<Json<Vec<crate::api_contract::SupportPendingItem>>, (StatusCode, String)> {
+    // 回收：接单客服离线 / 超时的先退回队列，保证列表不是死的。
+    let reaped = st.support.reap_offline(now_ms());
+    for id in &reaped {
+        crate::telemetry::track(EventProps::SupportSessionRequeued(
+            SupportSessionRequeuedProps {
+                session_id: id.clone(),
+                reason: "offline".to_string(),
+            },
+        ));
+    }
+    let mut names = std::collections::HashMap::new();
+    for s in st.services.list_public_shops() {
+        names.insert(s.id.clone(), s.name.clone());
+    }
+    st.support
+        .pending(&names)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.message))
+}
+
+async fn support_claim(
+    State(st): State<ServerState>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let caller = req
+        .extensions()
+        .get::<SupportCaller>()
+        .map(|c| c.0.clone())
+        .unwrap_or_default();
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_err(ApiError::bad_request(
+                crate::api_contract::code::BAD_REQUEST,
+                "请求体读取失败",
+            ))
+        }
+    };
+    let parsed: SupportClaimRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return api_err(ApiError::bad_request(
+                crate::api_contract::code::BAD_REQUEST,
+                "请求体必须是 {session_id}",
+            ))
+        }
+    };
+    match st.support.claim(&parsed.session_id, &caller) {
+        Ok(v) => {
+            crate::telemetry::track(EventProps::HandoffAccepted(HandoffAcceptedProps {
+                ticket_id: v.ticket_id.clone(),
+                shop_id: v.shop_id.clone(),
+            }));
+            Json(v).into_response()
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+async fn support_reply(
+    State(st): State<ServerState>,
+    Path(session_id): Path<String>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let caller = req
+        .extensions()
+        .get::<SupportCaller>()
+        .map(|c| c.0.clone())
+        .unwrap_or_default();
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_err(ApiError::bad_request(
+                crate::api_contract::code::BAD_REQUEST,
+                "请求体读取失败",
+            ))
+        }
+    };
+    let parsed: SupportReplyRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return api_err(ApiError::bad_request(
+                crate::api_contract::code::BAD_REQUEST,
+                "请求体必须是 {text}",
+            ))
+        }
+    };
+    match st.support.reply(&session_id, &caller, &parsed.text) {
+        Ok(r) => {
+            crate::telemetry::track(EventProps::SupportReplySent(SupportReplySentProps {
+                session_id: session_id.clone(),
+                length: r.text.chars().count() as u64,
+            }));
+            Json(r).into_response()
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+async fn support_close(
+    State(st): State<ServerState>,
+    Path(session_id): Path<String>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let caller = req
+        .extensions()
+        .get::<SupportCaller>()
+        .map(|c| c.0.clone())
+        .unwrap_or_default();
+    match st.support.close_by_support(&session_id, &caller) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 客服端会话详情：`GET /v1/support/{session_id}`（需要客服 token）。
+async fn support_conversation(
+    State(st): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match st.support.conversation(&session_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+async fn support_mine(
+    State(st): State<ServerState>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let caller = req
+        .extensions()
+        .get::<SupportCaller>()
+        .map(|c| c.0.clone())
+        .unwrap_or_default();
+    match st.support.my_sessions(&caller) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 游客端轮询人工回复：`GET /v1/visitor/messages?session_key=..&after=0`。
+async fn visitor_messages(
+    State(st): State<ServerState>,
+    Query(q): Query<VisitorMsgQuery>,
+) -> Response {
+    let key = q.session_key.trim();
+    if key.is_empty() {
+        return api_err(ApiError::bad_request(
+            crate::api_contract::code::BAD_REQUEST,
+            "需要 session_key",
+        ));
+    }
+    match st.support.visitor_messages(key, q.after.unwrap_or(0)) {
+        Ok((state, messages, next_after)) => Json(VisitorMessagesResponse {
+            session_id: key.to_string(),
+            state: state.as_str().to_string(),
+            messages,
+            next_after,
+        })
+        .into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct VisitorMsgQuery {
+    session_key: String,
+    after: Option<u64>,
+}
+
+// ================= 计费上下文（22~26 项） =================
+
+async fn plans_list(State(st): State<ServerState>) -> Json<Vec<crate::api_contract::PlanView>> {
+    Json(st.billing.all_plans())
+}
+
+async fn quota_get(State(st): State<ServerState>) -> Response {
+    match st.billing.quota() {
+        Ok(q) => Json(q).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 消耗一次额度（真实业务里由「产生一次付费能力调用」触发；演示里给显式入口）。
+async fn quota_consume(State(st): State<ServerState>) -> Response {
+    match st.billing.consume_one() {
+        Ok(q) => Json(q).into_response(),
+        Err(e) => {
+            if e.code == crate::api_contract::code::QUOTA_EXHAUSTED {
+                let q = st.billing.quota().ok();
+                crate::telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
+                    plan_id: q.as_ref().map(|v| v.plan_id.clone()).unwrap_or_default(),
+                    quota_total: q.as_ref().map(|v| v.quota_total).unwrap_or(0),
+                    quota_used: q.as_ref().map(|v| v.quota_used).unwrap_or(0),
+                }));
+            }
+            api_err(e)
+        }
+    }
+}
+
+async fn create_order(
+    State(st): State<ServerState>,
+    Json(req): Json<CreateOrderRequest>,
+) -> Response {
+    match st.billing.create_order(&req.plan_id, req.amount_cents) {
+        Ok(o) => {
+            crate::telemetry::track(EventProps::OrderCreated(OrderCreatedProps {
+                order_id: o.order_id.clone(),
+                plan_id: o.plan_id.clone(),
+                amount_cents: o.amount_cents,
+            }));
+            Json(o).into_response()
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+async fn get_order(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.billing.order(&id) {
+        Ok(o) => Json(o).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+async fn mock_pay(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.billing.mock_pay(&id) {
+        Ok((o, credited)) => {
+            crate::telemetry::track(EventProps::OrderPaid(OrderPaidProps {
+                order_id: o.order_id.clone(),
+                plan_id: o.plan_id.clone(),
+                amount_cents: o.amount_cents,
+                channel: "mock".to_string(),
+                credited,
+            }));
+            Json(o).into_response()
+        }
+        Err(e) => {
+            crate::telemetry::track(EventProps::OrderFailed(OrderFailedProps {
+                order_id: id.clone(),
+                reason: "illegal_state".to_string(),
+                code: e.code,
+            }));
+            api_err(e)
+        }
+    }
+}
+
+async fn mock_fail(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.billing.mock_fail(&id) {
+        Ok(o) => {
+            crate::telemetry::track(EventProps::OrderFailed(OrderFailedProps {
+                order_id: id.clone(),
+                reason: "mock_fail".to_string(),
+                code: 0,
+            }));
+            Json(o).into_response()
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+async fn cancel_order(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.billing.cancel(&id) {
+        Ok(o) => Json(o).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+async fn change_plan(State(st): State<ServerState>, Json(req): Json<PlanChangeRequest>) -> Response {
+    let from = st.billing.quota().map(|q| q.plan_id).unwrap_or_default();
+    match st.billing.change_plan(&req.plan_id) {
+        Ok(p) => {
+            crate::telemetry::track(EventProps::PlanChanged(PlanChangedProps {
+                from_plan: from,
+                to_plan: p.plan_id.clone(),
+            }));
+            Json(p).into_response()
+        }
+        Err(e) => api_err(e),
+    }
+}
+
 /// 业务路由（相对路径）：同一份路由同时挂 `/v1` 与 `/api` 两个前缀。
 fn business_routes() -> Router<ServerState> {
     Router::new()
@@ -591,20 +991,98 @@ fn business_routes() -> Router<ServerState> {
         .route("/handoffs", get(list_handoffs).post(request_handoff))
         .route("/handoffs/accept", post(accept_handoff))
         .route("/events", post(ingest_events))
+        // ---- 客服（16~21 项）：登录 / 游客转人工 / 游客轮询 ----
+        .route("/support/login", post(support_login))
+        .route("/support/request", post(support_request_handler))
+        .route("/visitor/messages", get(visitor_messages))
+        // ---- 计费（22~26 项）：套餐 / 额度 / 订单 ----
+        .route("/plans", get(plans_list))
+        .route("/quota", get(quota_get))
+        .route("/quota/consume", post(quota_consume))
+        .route("/billing/plan", post(change_plan))
+        .route("/billing/orders", post(create_order))
+        .route("/billing/orders/:id", get(get_order))
+        .route("/billing/orders/:id/mock-pay", post(mock_pay))
+        .route("/billing/orders/:id/mock-fail", post(mock_fail))
+        .route("/billing/orders/:id/cancel", post(cancel_order))
+}
+
+/// 客服管理路由（**必须带客服 token**，由 [`support_auth`] 中间件把关）。
+fn support_admin_routes() -> Router<ServerState> {
+    Router::new()
+        .route("/support/pending", get(support_pending))
+        .route("/support/mine", get(support_mine))
+        .route("/support/claim", post(support_claim))
+        .route("/support/:session_id", get(support_conversation))
+        .route("/support/:session_id/reply", post(support_reply))
+        .route("/support/:session_id/close", post(support_close))
+}
+
+/// 游客/商家转人工：`bot → waiting_human`（走状态机，非法迁移给确定错误码）。
+async fn support_request_handler(
+    State(st): State<ServerState>,
+    Json(req): Json<crate::api_contract::SupportHandoffRequest>,
+) -> Response {
+    let key = req.session_key.trim().to_string();
+    if key.is_empty() {
+        return api_err(ApiError::bad_request(
+            crate::api_contract::code::BAD_REQUEST,
+            "转人工需要 session_key",
+        ));
+    }
+    match st.support.request_human(
+        &key,
+        req.shop_id.as_deref().unwrap_or(""),
+        &req.visitor_pseudo,
+        &req.message,
+    ) {
+        Ok(v) => {
+            crate::telemetry::track(EventProps::HandoffToHumanRequested(
+                HandoffToHumanRequestedProps {
+                    role: req.channel.unwrap_or_else(|| "visitor".to_string()),
+                    shop_id: v.shop_id.clone(),
+                },
+            ));
+            Json(v).into_response()
+        }
+        Err(e) => api_err(e),
+    }
 }
 
 pub fn router(services: Arc<SanGuaiServices>) -> Router {
     router_with_state(ServerState {
         services,
         handoffs: Arc::new(Mutex::new(Vec::new())),
+        support: Arc::new(SupportStore::demo()),
+        billing: Arc::new(BillingStore::demo()),
+    })
+}
+
+/// 自定义客服账号 / 套餐（真实部署或测试用）；其余保持默认。
+pub fn router_with_stores(
+    services: Arc<SanGuaiServices>,
+    support: Arc<SupportStore>,
+    billing: Arc<BillingStore>,
+) -> Router {
+    router_with_state(ServerState {
+        services,
+        handoffs: Arc::new(Mutex::new(Vec::new())),
+        support,
+        billing,
     })
 }
 
 /// 用调用方给定的状态建路由（测试 / 已有状态复用）。
 pub fn router_with_state(state: ServerState) -> Router {
+    // 客服管理路由：先过应用 token，再过客服 token（两层独立）。
+    let support_protected = Router::new()
+        .nest("/v1", support_admin_routes())
+        .nest("/api", support_admin_routes())
+        .layer(middleware::from_fn_with_state(state.clone(), support_auth));
     let protected = Router::new()
         .nest("/v1", business_routes())
         .nest("/api", business_routes())
+        .merge(support_protected)
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/healthz", get(healthz))

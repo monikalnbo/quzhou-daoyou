@@ -11,6 +11,7 @@ use eframe::egui;
 use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
 use sanguai_domain::*;
+use sanguai_infrastructure::api_contract::QuotaView;
 use sanguai_infrastructure::http_client::HttpBackendClient;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry;
@@ -126,6 +127,13 @@ struct MerchantApp {
     weekly: Option<WeeklyAggregate>,
     /// 埋点上报开关（默认关，落在用户配置目录）。
     prefs: Prefs,
+    // 套餐额度（第 22 项）：服务端算好，这里只轮询展示剩余次数。
+    quota: Option<QuotaView>,
+    quota_rx: Receiver<QuotaView>,
+    quota_tx: Sender<QuotaView>,
+    next_quota_poll: std::time::Instant,
+    /// 上次看到的额度：用尽那一刻只发一次 quota_exhausted，不刷屏。
+    last_quota_remaining: Option<u64>,
 }
 
 impl MerchantApp {
@@ -147,6 +155,7 @@ impl MerchantApp {
             chat.msgs = store.get(&format!("chat:shop:{id}")).unwrap_or_default();
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let (quota_tx, quota_rx) = std::sync::mpsc::channel();
         let (pf, _) = prefs::load("merchant");
         Self {
             assets: kit::Assets::load(ctx),
@@ -181,6 +190,11 @@ impl MerchantApp {
             stats_status: String::new(),
             weekly: None,
             prefs: pf,
+            quota: None,
+            quota_rx,
+            quota_tx,
+            next_quota_poll: std::time::Instant::now(),
+            last_quota_remaining: None,
         }
     }
 
@@ -250,6 +264,37 @@ impl MerchantApp {
                 self.stats_status.clear();
             }
             Err(e) => self.stats_status = format!("取周报失败：{e}"),
+        }
+    }
+
+    /// 第 22 项：后台算额度，客户端只查询展示。15 秒一轮，后台不在线就保留上次值。
+    fn poll_quota(&mut self) {
+        while let Ok(q) = self.quota_rx.try_recv() {
+            // 用尽：游客端 / 商家端各记一次 quota_exhausted（不刷屏）。
+            if q.quota_remaining == 0 && self.last_quota_remaining != Some(0) {
+                telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
+                    plan_id: q.plan_id.clone(),
+                    quota_total: q.quota_total,
+                    quota_used: q.quota_used,
+                }));
+                applog::info(
+                    "额度",
+                    format!("套餐额度已用尽：{}/{}", q.quota_used, q.quota_total),
+                );
+            }
+            self.last_quota_remaining = Some(q.quota_remaining);
+            self.quota = Some(q);
+        }
+        let now = std::time::Instant::now();
+        if now >= self.next_quota_poll {
+            self.next_quota_poll = now + std::time::Duration::from_secs(15);
+            let conn: ConnConfig = self.store.get("conn").unwrap_or_default();
+            let tx = self.quota_tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(q) = HttpBackendClient::new(&conn).quota() {
+                    let _ = tx.send(q);
+                }
+            });
         }
     }
 
@@ -332,6 +377,17 @@ impl MerchantApp {
                         status: 0,
                         code: 0,
                     }));
+                    // 第 22 项：额度用尽（402 / 40201）单独给一句可读提示，
+                    // 不再笼统说「暂时答不了」，也不冒充本地知识库回答。
+                    if e.contains("40201") || e.contains("额度已用尽") {
+                        return ChatResponse {
+                            answer: "本套餐额度已用尽，暂时无法继续提问；升级套餐后即可恢复。".to_string(),
+                            source: "quota".to_string(),
+                            suggestions: Vec::new(),
+                            session_id: None,
+                            topic: None,
+                        };
+                    }
                     ChatResponse {
                         answer: format!("暂时答不了：{e}"),
                         source: "local".to_string(),
@@ -347,7 +403,13 @@ impl MerchantApp {
     fn poll(&mut self) {
         while let Ok(resp) = self.rx.try_recv() {
             self.thinking = false;
-            let tag = if resp.source == "ai" { "AI增强" } else { "本地知识库" };
+            let tag = if resp.source == "ai" {
+                "AI增强"
+            } else if resp.source == "quota" {
+                "额度提示"
+            } else {
+                "本地知识库"
+            };
             self.chat.suggestions = resp.suggestions.clone();
             self.chat.last_meta = Some((resp.topic.clone(), resp.session_id.clone()));
             self.chat.msgs.push(ChatMessage {
@@ -373,6 +435,7 @@ fn monster_name(id: &str) -> String {
 impl eframe::App for MerchantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_quota();
         if self.refresh_stats && self.bound.is_some() {
             self.refresh_stats = false;
             self.load_stats();
@@ -387,6 +450,23 @@ impl eframe::App for MerchantApp {
             .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 12.0)))
             .show(ctx, |ui| {
                 kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
+                // 第 22 项：剩余额度（服务端计数）。用尽时红色并给出可读提示。
+                if let Some(q) = &self.quota {
+                    let txt = if q.quota_remaining == 0 {
+                        format!(
+                            "本套餐额度已用尽（{}/{}）：可在客服端升级套餐",
+                            q.quota_used, q.quota_total
+                        )
+                    } else {
+                        format!(
+                            "本套餐「{}」剩余额度 {}/{}",
+                            q.plan_id, q.quota_remaining, q.quota_total
+                        )
+                    };
+                    let color = if q.quota_remaining == 0 { kit::C_RED } else { kit::C_GREY };
+                    ui.label(RichText::new(txt).size(kit::T_AUX).color(color));
+                    ui.add_space(6.0);
+                }
                 ui.horizontal(|ui| {
                     for (view, label) in [
                         (View::Chat, "本店客服"),

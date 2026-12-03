@@ -299,4 +299,169 @@ impl HttpBackendClient {
         };
         self.post("/v1/events", &body)
     }
+
+    // ---------------- 契约 v1：客服 / 计费（16~30 项） ----------------
+
+    /// 游客 / 商家转人工：`bot → waiting_human`。
+    pub fn support_request(
+        &self,
+        req: &crate::api_contract::SupportHandoffRequest,
+    ) -> Result<crate::api_contract::SupportSessionView, String> {
+        self.post("/v1/support/request", req)
+    }
+
+    /// 游客端增量拉取人工客服回复。
+    pub fn visitor_messages(
+        &self,
+        session_key: &str,
+        after: u64,
+    ) -> Result<crate::api_contract::VisitorMessagesResponse, String> {
+        self.get(&format!(
+            "/v1/visitor/messages?session_key={}&after={after}",
+            urlencode(session_key)
+        ))
+    }
+
+    /// 套餐列表（游客端 / 商家端看剩余额度用）。
+    pub fn plans(&self) -> Result<Vec<crate::api_contract::PlanView>, String> {
+        self.get("/v1/plans")
+    }
+
+    /// 当前套餐额度。
+    pub fn quota(&self) -> Result<crate::api_contract::QuotaView, String> {
+        self.get("/v1/quota")
+    }
+}
+
+/// 极简 URL 编码：只处理会破坏查询串的字符（够用且不引额外依赖）。
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 客服端专用客户端（额外的 `X-Support-Token` 头 + 客服 / 计费管理端点）。
+pub struct SupportClient {
+    base: String,
+    app_token: String,
+    support_token: String,
+}
+
+impl SupportClient {
+    pub fn new(conn: &ConnConfig) -> Self {
+        Self {
+            base: conn.base_url.trim_end_matches('/').to_string(),
+            app_token: conn.token.clone(),
+            support_token: String::new(),
+        }
+    }
+
+    pub fn with_support_token(mut self, token: impl Into<String>) -> Self {
+        self.support_token = token.into();
+        self
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .build()
+    }
+
+    fn get<T: for<'de> serde::Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base, path);
+        let v: serde_json::Value = self
+            .agent()
+            .get(&url)
+            .set("X-App-Token", &self.app_token)
+            .set("X-Support-Token", &self.support_token)
+            .call()
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        HttpBackendClient::decode(v)
+    }
+
+    fn post<B: serde::Serialize, T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = format!("{}{}", self.base, path);
+        let v: serde_json::Value = self
+            .agent()
+            .post(&url)
+            .set("X-App-Token", &self.app_token)
+            .set("X-Support-Token", &self.support_token)
+            .send_json(serde_json::to_value(body).map_err(|e| e.to_string())?)
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        HttpBackendClient::decode(v)
+    }
+
+    /// 客服登录（不需要 support token，但要 app token）。
+    pub fn login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<crate::api_contract::SupportLoginResponse, String> {
+        let req = crate::api_contract::SupportLoginRequest {
+            username: username.to_string(),
+            password: password.to_string(),
+        };
+        self.post("/v1/support/login", &req)
+    }
+
+    /// 待接待列表（按等待时长倒序）。
+    pub fn pending(&self) -> Result<Vec<crate::api_contract::SupportPendingItem>, String> {
+        self.get("/v1/support/pending")
+    }
+
+    /// 我正在接待的会话。
+    pub fn mine(&self) -> Result<Vec<crate::api_contract::SupportSessionView>, String> {
+        self.get("/v1/support/mine")
+    }
+
+    /// 会话详情（游客摘要 + 已发出的回复）。
+    pub fn conversation(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::api_contract::SupportConversationView, String> {
+        self.get(&format!("/v1/support/{}", urlencode(session_id)))
+    }
+
+    /// 接单。
+    pub fn claim(&self, session_id: &str) -> Result<crate::api_contract::SupportSessionView, String> {
+        let req = crate::api_contract::SupportClaimRequest {
+            session_id: session_id.to_string(),
+        };
+        self.post("/v1/support/claim", &req)
+    }
+
+    /// 回复游客。
+    pub fn reply(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<crate::api_contract::SupportReplyResponse, String> {
+        let req = crate::api_contract::SupportReplyRequest {
+            text: text.to_string(),
+        };
+        self.post(&format!("/v1/support/{session_id}/reply"), &req)
+    }
+
+    /// 结束会话。
+    pub fn close(&self, session_id: &str) -> Result<crate::api_contract::SupportSessionView, String> {
+        self.post(
+            &format!("/v1/support/{session_id}/close"),
+            &serde_json::json!({}),
+        )
+    }
 }

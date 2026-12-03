@@ -20,6 +20,7 @@ use sanguai_application::{ChatRequest, ChatResponse, SanGuaiServices, Unavailabl
 use sanguai_domain::*;
 use sanguai_infrastructure::embedded::OfflineStore;
 use sanguai_infrastructure::http_client::HttpBackendClient;
+use sanguai_infrastructure::api_contract::VisitorMessagesResponse;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry::event::*;
 use sanguai_infrastructure::telemetry;
@@ -298,6 +299,20 @@ struct VisitorApp {
     ping_rx: Receiver<bool>,
     ping_inflight: bool,
     next_ping: f64,
+    /// 已转人工的会话：会话 id → 上次收到的客服回复 seq（增量轮询用）。
+    handoff_sent: std::collections::HashSet<String>,
+    handoff_after: HashMap<String, u64>,
+    handoff_tx: Sender<(String, VisitorMessagesResponse)>,
+    handoff_rx: Receiver<(String, VisitorMessagesResponse)>,
+    handoff_inflight: bool,
+    next_handoff_poll: f64,
+    /// 第 22 项：套餐剩余额度（服务端计数，界面上只说次，不暴露内部实现）。
+    quota: Option<sanguai_infrastructure::api_contract::QuotaView>,
+    quota_tx: Sender<sanguai_infrastructure::api_contract::QuotaView>,
+    quota_rx: Receiver<sanguai_infrastructure::api_contract::QuotaView>,
+    next_quota_poll: f64,
+    /// 上次看到的剩余额度：用尽那一刻只记一次 quota_exhausted。
+    last_quota_remaining: Option<u64>,
 }
 
 fn now_secs() -> f64 {
@@ -411,6 +426,8 @@ impl VisitorApp {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel::<bool>();
+        let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
+        let (quota_tx, quota_rx) = std::sync::mpsc::channel();
         applog::info(
             "引导",
             if first_run {
@@ -470,6 +487,17 @@ impl VisitorApp {
             ping_inflight: false,
             // 启动后 0.4 秒做第一次探活
             next_ping: now_secs() + 0.4,
+            handoff_sent: std::collections::HashSet::new(),
+            handoff_after: HashMap::new(),
+            handoff_tx,
+            handoff_rx,
+            handoff_inflight: false,
+            next_handoff_poll: 0.0,
+            quota: None,
+            quota_tx,
+            quota_rx,
+            next_quota_poll: 0.0,
+            last_quota_remaining: None,
         };
         app.persist_history();
         app
@@ -712,6 +740,7 @@ impl VisitorApp {
                 },
             ));
         }
+        self.maybe_request_human(&sess, &text);
         self.thinking = true;
         let conn = self.conn();
         let services = self.services.clone();
@@ -765,13 +794,35 @@ impl VisitorApp {
                     }
                 }
                 Err(e) => {
-                    applog::warn(
-                        "对话",
-                        format!("后台请求失败：{e}（{}ms），改用离线知识库", t0.elapsed().as_millis()),
-                    );
+                    // 第 22 项：额度用尽（402 / 40201）不是「连不上后台」，
+                    // 不能悄悄改用离线知识库绕过计费，只给一句可读提示。
+                    let exhausted = e.contains("40201") || e.contains("额度已用尽");
+                    let (resp, offline) = if exhausted {
+                        applog::warn(
+                            "对话",
+                            format!("后台额度已用尽：{e}（{}ms）", t0.elapsed().as_millis()),
+                        );
+                        (
+                            ChatResponse {
+                                answer: "本次咨询次数已用完，升级套餐后就可以继续问小妖啦。"
+                                    .to_string(),
+                                source: "quota".to_string(),
+                                suggestions: Vec::new(),
+                                session_id: None,
+                                topic: None,
+                            },
+                            false,
+                        )
+                    } else {
+                        applog::warn(
+                            "对话",
+                            format!("后台请求失败：{e}（{}ms），改用离线知识库", t0.elapsed().as_millis()),
+                        );
+                        (services.ask_visitor(&mid, &text), true)
+                    };
                     Pending {
-                        resp: services.ask_visitor(&mid, &text),
-                        offline: true,
+                        resp,
+                        offline,
                         sess,
                         latency_ms: t0.elapsed().as_millis() as u64,
                         err: Some(e),
@@ -780,6 +831,107 @@ impl VisitorApp {
             };
             let _ = tx.send(pending);
         });
+    }
+
+    /// 人工客服回复：与 bot 气泡走同一套渲染，但 tag 标明「人工客服」，一眼可区分。
+    fn push_human(&mut self, sess: &str, text: String) {
+        if let Some(st) = self.chats.get_mut(sess) {
+            st.msgs.push(ChatMessage {
+                role: Role::Bot,
+                text,
+                tag: Some("人工客服".to_string()),
+            });
+        }
+        self.save_chat(sess);
+    }
+
+    /// 转人工（18/19 项）：话里明确要人工时，真的走 HTTP 把会话推到
+    /// `waiting_human` 队列，之后每 2 秒增量拉客服回复。同一会话只转一次，
+    /// 失败了也不影响原对话（只是没有人工回复）。
+    fn maybe_request_human(&mut self, sess: &str, text: &str) {
+        let wants_human =
+            text.contains("人工") || text.contains("真人") || text.contains("找老板");
+        if !wants_human || self.handoff_sent.contains(sess) {
+            return;
+        }
+        self.handoff_sent.insert(sess.to_string());
+        let conn = self.conn();
+        let key = sess.to_string();
+        let pseudo = self.device_id.clone();
+        let summary = text.to_string();
+        let tx = self.handoff_tx.clone();
+        std::thread::spawn(move || {
+            let req = sanguai_infrastructure::api_contract::SupportHandoffRequest {
+                session_key: key.clone(),
+                shop_id: None,
+                channel: Some("visitor".to_string()),
+                visitor_pseudo: pseudo,
+                message: summary,
+            };
+            let client = HttpBackendClient::new(&conn);
+            match client.support_request(&req) {
+                Ok(v) => applog::info(
+                    "转人工",
+                    format!("已进入人工队列：{} 状态={}", v.session_id, v.state),
+                ),
+                Err(e) => applog::warn("转人工", format!("转人工失败：{e}")),
+            }
+            // 立刻拉一次：客服要是已经回了能马上看到。
+            if let Ok(r) = client.visitor_messages(&key, 0) {
+                let _ = tx.send((key, r));
+            }
+        });
+    }
+
+    /// 人工回复轮询：只轮询已转人工的会话，2 秒一轮，增量 `after` 不重复刷屏。
+    fn poll_handoff(&mut self, ctx: &egui::Context) {
+        while let Ok((sess, r)) = self.handoff_rx.try_recv() {
+            self.handoff_inflight = false;
+            let mut got = false;
+            for m in &r.messages {
+                self.push_human(&sess, m.text.clone());
+                got = true;
+            }
+            self.handoff_after.insert(sess.clone(), r.next_after);
+            if r.state == "closed" {
+                if got {
+                    self.push_human(&sess, "（人工客服已结束本次会话）".to_string());
+                } else {
+                    self.push_human(&sess, "（本次人工会话已结束，可以继续问小妖）".to_string());
+                }
+                // 结束就不再轮询这个会话；再次说「人工」会重新排队。
+                self.handoff_sent.remove(&sess);
+                self.handoff_after.remove(&sess);
+            }
+        }
+        let now = now_secs();
+        if self.online
+            && !self.handoff_inflight
+            && !self.handoff_sent.is_empty()
+            && now >= self.next_handoff_poll
+        {
+            self.handoff_inflight = true;
+            self.next_handoff_poll = now + 2.0;
+            let conn = self.conn();
+            let tx = self.handoff_tx.clone();
+            let jobs: Vec<(String, u64)> = self
+                .handoff_sent
+                .iter()
+                .map(|k| (k.clone(), self.handoff_after.get(k).copied().unwrap_or(0)))
+                .collect();
+            std::thread::spawn(move || {
+                let client = HttpBackendClient::new(&conn);
+                for (k, after) in jobs {
+                    if let Ok(r) = client.visitor_messages(&k, after) {
+                        let _ = tx.send((k, r));
+                    }
+                }
+                let _ = tx;
+            });
+        }
+        if !self.handoff_sent.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
     }
 
     fn poll(&mut self) {
@@ -802,7 +954,9 @@ impl VisitorApp {
                 offline: p.offline,
             }));
             // 后台请求失败：记 api_error（不含任何提问 / 回答原文）。
-            if p.err.is_some() {
+            // 402/40201 是业务结果（额度用尽），不是接口故障：记成 api_error
+            // 会把额度耗尽混进错误率，所以这里不记，由 quota_exhausted 单独记录。
+            if p.err.is_some() && p.resp.source != "quota" {
                 telemetry::track(EventProps::ApiError(ApiErrorProps {
                     endpoint: "chat".to_string(),
                     method: "POST".to_string(),
@@ -817,6 +971,8 @@ impl VisitorApp {
             }
             let tag = if p.offline {
                 "离线模式"
+            } else if p.resp.source == "quota" {
+                "额度提示"
             } else if p.resp.source == "ai" {
                 "AI增强"
             } else {
@@ -860,6 +1016,40 @@ impl VisitorApp {
         }
         // 探活靠时间推进，不是用户操作驱动：每秒请求一次重绘。
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    /// 第 22 项：后台算额度，游客端只查询展示。额度查询走独立线程，
+    /// 只认成功结果；连不上就保留上次值，不给用户弹错误。
+    fn poll_quota(&mut self, ctx: &egui::Context) {
+        while let Ok(q) = self.quota_rx.try_recv() {
+            if q.quota_remaining == 0 && self.last_quota_remaining != Some(0) {
+                telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
+                    plan_id: q.plan_id.clone(),
+                    quota_total: q.quota_total,
+                    quota_used: q.quota_used,
+                }));
+                applog::info(
+                    "额度",
+                    format!("套餐额度已用尽：{}/{}", q.quota_used, q.quota_total),
+                );
+            }
+            self.last_quota_remaining = Some(q.quota_remaining);
+            self.quota = Some(q);
+        }
+        let now = now_secs();
+        if self.online && now >= self.next_quota_poll {
+            self.next_quota_poll = now + 15.0;
+            let conn = self.conn();
+            let tx = self.quota_tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(q) = HttpBackendClient::new(&conn).quota() {
+                    let _ = tx.send(q);
+                }
+            });
+        }
+        if self.quota.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(15));
+        }
     }
 
     /// 键盘：Ctrl+, 抽屉 / Ctrl+B 历史 / Esc 按层级关闭。
@@ -1518,6 +1708,8 @@ impl eframe::App for VisitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.poll_ping(ctx);
+        self.poll_quota(ctx);
+        self.poll_handoff(ctx);
         self.run_demo(ctx);
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -1621,6 +1813,22 @@ impl eframe::App for VisitorApp {
                             } else if self.offline_now {
                                 // 本轮这一句是离线回答的标注（后台请求失败、走了本地知识库）
                                 ui.label(RichText::new("离线模式").size(kit::T_AUX).color(kit::C_GREY));
+                            }
+                            // 第 22 项：剩余额度轮询展示；用尽时红色并可读提示。
+                            if let Some(q) = &self.quota {
+                                let (txt, color) = if q.quota_remaining == 0 {
+                                    (
+                                        format!("额度已用尽（{}/{}）", q.quota_used, q.quota_total),
+                                        kit::C_RED,
+                                    )
+                                } else {
+                                    (
+                                        format!("剩余额度 {}/{}", q.quota_remaining, q.quota_total),
+                                        kit::C_GREY,
+                                    )
+                                };
+                                ui.label(RichText::new(txt).size(kit::T_AUX).color(color));
+                                ui.add_space(kit::SP2);
                             }
                             ui.label(RichText::new("游客端 · 导览").size(kit::T_AUX).color(kit::C_GREY));
                         });

@@ -36,11 +36,21 @@ pub enum EventId {
     SessionEnd,
     ApiError,
     AppError,
+    // ---- 客服上下文（16~21 项）----
+    SupportLogin,
+    SupportReplySent,
+    SupportSessionRequeued,
+    // ---- 计费上下文（22~26 项）----
+    OrderCreated,
+    OrderPaid,
+    OrderFailed,
+    QuotaExhausted,
+    PlanChanged,
 }
 
 impl EventId {
     /// 全部事件（字典自检 / 文档生成用）。
-    pub const ALL: [EventId; 11] = [
+    pub const ALL: [EventId; 19] = [
         EventId::AppStart,
         EventId::AppExit,
         EventId::RoleSelect,
@@ -52,6 +62,14 @@ impl EventId {
         EventId::SessionEnd,
         EventId::ApiError,
         EventId::AppError,
+        EventId::SupportLogin,
+        EventId::SupportReplySent,
+        EventId::SupportSessionRequeued,
+        EventId::OrderCreated,
+        EventId::OrderPaid,
+        EventId::OrderFailed,
+        EventId::QuotaExhausted,
+        EventId::PlanChanged,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -67,6 +85,14 @@ impl EventId {
             EventId::SessionEnd => "session_end",
             EventId::ApiError => "api_error",
             EventId::AppError => "app_error",
+            EventId::SupportLogin => "support_login",
+            EventId::SupportReplySent => "support_reply_sent",
+            EventId::SupportSessionRequeued => "support_session_requeued",
+            EventId::OrderCreated => "order_created",
+            EventId::OrderPaid => "order_paid",
+            EventId::OrderFailed => "order_failed",
+            EventId::QuotaExhausted => "quota_exhausted",
+            EventId::PlanChanged => "plan_changed",
         }
     }
 
@@ -93,7 +119,7 @@ pub fn current_platform() -> &'static str {
 /// 三端的代号。
 pub fn site_name(site: &str) -> &str {
     match site {
-        "visitor" | "merchant" | "server" => site,
+        "visitor" | "merchant" | "server" | "support" => site,
         _ => "unknown",
     }
 }
@@ -189,6 +215,73 @@ pub struct AppErrorProps {
     pub kind: String,
 }
 
+// ---- 客服事件属性 ----
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SupportLoginProps {
+    /// support
+    pub site: String,
+    /// 成功 / 失败（不记录用户名以外的账号信息，也不记录密码）
+    pub outcome: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SupportReplySentProps {
+    pub session_id: String,
+    /// 回复字数（不记录内容）
+    pub length: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SupportSessionRequeuedProps {
+    pub session_id: String,
+    /// offline / timeout
+    pub reason: String,
+}
+
+// ---- 计费事件属性（金额一律整数分） ----
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct OrderCreatedProps {
+    pub order_id: String,
+    pub plan_id: String,
+    /// 整数分
+    pub amount_cents: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct OrderPaidProps {
+    pub order_id: String,
+    pub plan_id: String,
+    /// 整数分
+    pub amount_cents: i64,
+    /// mock / real（当前只有 mock）
+    pub channel: String,
+    /// 本次是否真的入账（重复回调为 false）
+    pub credited: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct OrderFailedProps {
+    pub order_id: String,
+    /// mock_fail / illegal_state
+    pub reason: String,
+    pub code: i32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct QuotaExhaustedProps {
+    pub plan_id: String,
+    pub quota_total: u64,
+    pub quota_used: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PlanChangedProps {
+    pub from_plan: String,
+    pub to_plan: String,
+}
+
 /// 强类型事件属性：事件名与属性结构体一一对应，业务代码只能从这里进。
 #[derive(Debug, Clone)]
 pub enum EventProps {
@@ -203,6 +296,14 @@ pub enum EventProps {
     SessionEnd(SessionEndProps),
     ApiError(ApiErrorProps),
     AppError(AppErrorProps),
+    SupportLogin(SupportLoginProps),
+    SupportReplySent(SupportReplySentProps),
+    SupportSessionRequeued(SupportSessionRequeuedProps),
+    OrderCreated(OrderCreatedProps),
+    OrderPaid(OrderPaidProps),
+    OrderFailed(OrderFailedProps),
+    QuotaExhausted(QuotaExhaustedProps),
+    PlanChanged(PlanChangedProps),
 }
 
 impl EventProps {
@@ -219,6 +320,14 @@ impl EventProps {
             EventProps::SessionEnd(_) => EventId::SessionEnd,
             EventProps::ApiError(_) => EventId::ApiError,
             EventProps::AppError(_) => EventId::AppError,
+            EventProps::SupportLogin(_) => EventId::SupportLogin,
+            EventProps::SupportReplySent(_) => EventId::SupportReplySent,
+            EventProps::SupportSessionRequeued(_) => EventId::SupportSessionRequeued,
+            EventProps::OrderCreated(_) => EventId::OrderCreated,
+            EventProps::OrderPaid(_) => EventId::OrderPaid,
+            EventProps::OrderFailed(_) => EventId::OrderFailed,
+            EventProps::QuotaExhausted(_) => EventId::QuotaExhausted,
+            EventProps::PlanChanged(_) => EventId::PlanChanged,
         }
     }
 
@@ -235,6 +344,14 @@ impl EventProps {
             EventProps::SessionEnd(p) => json!(p),
             EventProps::ApiError(p) => json!(p),
             EventProps::AppError(p) => json!(p),
+            EventProps::SupportLogin(p) => json!(p),
+            EventProps::SupportReplySent(p) => json!(p),
+            EventProps::SupportSessionRequeued(p) => json!(p),
+            EventProps::OrderCreated(p) => json!(p),
+            EventProps::OrderPaid(p) => json!(p),
+            EventProps::OrderFailed(p) => json!(p),
+            EventProps::QuotaExhausted(p) => json!(p),
+            EventProps::PlanChanged(p) => json!(p),
         }
     }
 }
@@ -353,9 +470,45 @@ mod tests {
             "session_end",
             "api_error",
             "app_error",
+            // 16~26 项新增
+            "support_login",
+            "support_reply_sent",
+            "support_session_requeued",
+            "order_created",
+            "order_paid",
+            "order_failed",
+            "quota_exhausted",
+            "plan_changed",
         ] {
             assert!(EventId::parse(want).is_some(), "缺少事件：{want}");
         }
+    }
+
+    #[test]
+    fn billing_events_use_integer_cents() {
+        let v = EventProps::OrderPaid(OrderPaidProps {
+            order_id: "ord-1".into(),
+            plan_id: "pro".into(),
+            amount_cents: 9900,
+            channel: "mock".into(),
+            credited: true,
+        })
+        .to_value();
+        assert_eq!(v["amount_cents"], 9900);
+        assert!(v["amount_cents"].is_i64() || v["amount_cents"].is_u64(), "金额必须是整数分，不能是浮点：{v}");
+        let q = EventProps::QuotaExhausted(QuotaExhaustedProps {
+            plan_id: "free".into(),
+            quota_total: 20,
+            quota_used: 20,
+        })
+        .to_value();
+        assert_eq!(q["quota_used"], 20);
+    }
+
+    #[test]
+    fn support_site_is_recognised() {
+        assert_eq!(site_name("support"), "support");
+        assert_eq!(site_name("bogus"), "unknown");
     }
 
     #[test]

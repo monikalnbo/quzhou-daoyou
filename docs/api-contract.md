@@ -1,6 +1,6 @@
 # 三小妖上岗 · 统一 API 契约（唯一文档真源）
 
-本文档是三端（`visitor/` 游客、`merchant/` 商家、`server/` 后台）所有 HTTP 调用的
+本文档是四个端（`visitor/` 游客、`merchant/` 商家、`server/` 后台、`support/` 客服）所有 HTTP 调用的
 **唯一契约真源**。代码里对应的唯一真源是
 [`infrastructure/src/api_contract.rs`](../infrastructure/src/api_contract.rs)：
 响应外壳、错误码、请求 id 只在那一处定义，端点不得自创。
@@ -82,6 +82,17 @@
 | 429 | `42901` `RATE_LIMITED` | 请求过频 |
 | 500 | `50001` `INTERNAL` | 服务内部错误 |
 | 存储层错误 | `50002` `STORAGE` | 数据库 / 落盘错误 |
+| 401 | `40102` `SUPPORT_LOGIN_FAILED` | 客服账号或密码不对（不区分账号不存在 / 密码错，防账号探测） |
+| 401 | `40103` `SUPPORT_TOKEN_INVALID` | 客服 token 无效 / 过期 / 已登出 |
+| 403 | `40302` `SUPPORT_FORBIDDEN_SESSION` | 这条会话不属于当前客服 |
+| 404 | `40402` `SUPPORT_SESSION_NOT_FOUND` | 客服会话不存在 |
+| 409 | `40902` `HANDOFF_ILLEGAL_STATE` | 会话状态机拒绝这次迁移（不静默吞） |
+| 409 | `40903` `HANDOFF_ALREADY_CLAIMED` | 已被其他客服接单（抢单互斥） |
+| 402 | `40201` `QUOTA_EXHAUSTED` | 套餐额度用尽（UI 直接展示 message） |
+| 404 | `40403` `ORDER_NOT_FOUND` | 订单不存在 |
+| 409 | `40904` `ORDER_ILLEGAL_STATE` | 订单状态不允许该操作 |
+| 400 | `40004` `PLAN_UNKNOWN` | 套餐 id 不认识 |
+| 400 | `40005` `ORDER_AMOUNT_INVALID` | 金额必须是正整数（单位：分） |
 
 错误码常量定义位置：`infrastructure/src/api_contract.rs` 的 `pub mod code`。
 
@@ -111,6 +122,24 @@
 | GET / POST | `/handoffs` | 待处理转人工工单 / 发起转人工 | `[HandoffTicket]` / `HandoffTicket` |
 | POST | `/handoffs/accept` | 商家接受工单 | `HandoffTicket` |
 | POST | `/events` | 埋点批量上报 | `{accepted: n}` |
+| POST | `/support/login` | 客服登录（用户名 + 密码） | `{token, username, display_name, role}` |
+| POST | `/support/request` | 游客 / 商家转人工 `bot → waiting_human` | `SupportSessionView` |
+| GET | `/support/pending` | **需客服 token**：待接待列表（按等待时长倒序） | `[SupportPendingItem]` |
+| GET | `/support/mine` | **需客服 token**：我在接待的会话 | `[SupportSessionView]` |
+| GET | `/support/{session_id}` | **需客服 token**：会话详情（游客摘要 + 已发回复） | `SupportConversationView` |
+| POST | `/support/claim` | **需客服 token**：接单 `waiting_human → human`（抢单互斥） | `SupportSessionView` |
+| POST | `/support/{session_id}/reply` | **需客服 token**：回复游客 | `SupportReplyResponse` |
+| POST | `/support/{session_id}/close` | **需客服 token**：结束会话 `→ closed` | `SupportSessionView` |
+| GET | `/visitor/messages?session_key=&after=` | 游客端增量拉取人工回复 | `VisitorMessagesResponse` |
+| GET | `/plans` | 套餐列表（free / pro，含价格整数分与额度） | `[PlanView]` |
+| GET | `/quota` | 当前套餐用量 | `QuotaView` |
+| POST | `/quota/consume` | 扣一次额度（额度用尽 → 402/`40201`） | `QuotaView` |
+| POST | `/billing/plan` | 切换套餐 | `PlanView` |
+| POST | `/billing/orders` | 创建订单（状态 `pending`） | `OrderView` |
+| GET | `/billing/orders/{id}` | 查订单 | `OrderView` |
+| POST | `/billing/orders/{id}/mock-pay` | **仅演示用**：模拟支付（幂等） | `OrderView` |
+| POST | `/billing/orders/{id}/mock-fail` | **仅演示用**：模拟支付失败 | `OrderView` |
+| POST | `/billing/orders/{id}/cancel` | 取消订单 | `OrderView` |
 
 ### 转人工（handoff）
 
@@ -152,6 +181,229 @@
 请求体不是合法 JSON → `400` / `code=40001`。
 事件字段与隐私规则见 [docs/telemetry.md](telemetry.md)。
 
+
+---
+
+## 3.5 客服上下文（第 16~21 项）
+
+### 鉴权（与商家账号权限隔离）
+
+- 客服账号存在后台内存的账号表里（`infrastructure/src/support.rs`），密码只保存
+  **PBKDF2-SHA256（20000 轮）哈希**，格式 `pbkdf2-sha256$<rounds>$<salt>$<hex>`；
+  密码明文不进库、不进日志、不进错误 `message`。
+- `POST /v1/support/login` 成功返回 **不透明 token**（64 位十六进制，内存态，12 小时有效）；
+  登录失败统一返回 `401` / `40102`（不区分「账号不存在」与「密码错」）。
+- 客服管理端点（`/support/pending`、`/support/mine`、`/support/{id}`、`/support/claim`、
+  `/support/{id}/reply`、`/support/{id}/close`）必须带 **`X-Support-Token: <token>`**
+  （或 `Authorization: Bearer <token>`）；缺失 / 无效 → `401` / `40103`。
+  `X-App-Token` 仍然照常需要（两层鉴权叠加）。
+- 客服 token 拿不到任何商家管理端点权限；商家 token 也拿不到客服端点。
+
+演示账号：`kefu` / `sanxiao123`（**正式上线前必须换掉**，见第 6 节）。
+
+### 会话状态机（唯一真源：`api_contract::SessionState`）
+
+四个状态：`bot`（机器人）→ `waiting_human`（排队等人工）→ `human`（人工接待中）→ `closed`（结束）。
+
+| 迁移 | 触发端点 | 是否合法 |
+| --- | --- | --- |
+| `bot → waiting_human` | `POST /support/request` | ✅（记 `handoff_to_human_requested`） |
+| `waiting_human → human` | `POST /support/claim` | ✅（记 `handoff_accepted`） |
+| `waiting_human → closed` | `POST /support/{id}/close` | ✅ |
+| `human → closed` | `POST /support/{id}/close` | ✅ |
+| `human → waiting_human` | 接单超时 / 客服离线自动回收 | ✅（记 `support_session_requeued`） |
+| 其余一切迁移 | — | ❌ `409` / `40902`，错误 `message` 说明当前状态 |
+
+**抢单互斥**：`claim` 的「查状态 + 写 assigned_to」在同一次锁持有内完成
+（条件更新语义）。两个客服同时抢同一会话，只有一个拿到 `200`，
+另一个拿到 `409` / `40903`。
+**超时回收**：`human` 会话超过 5 分钟没有任何客服活动，或接单客服已离线（token 失效），
+在下一次 `GET /support/pending` 时自动退回 `waiting_human`（`assigned_to` 清空），
+不会卡死。
+
+### 请求 / 响应
+
+`POST /v1/support/login`
+
+```json
+{ "username": "kefu", "password": "sanxiao123" }
+```
+
+`data`：
+
+```json
+{ "token": "a1b2…（64 hex）", "username": "kefu", "display_name": "演示客服", "role": "support" }
+```
+
+`POST /v1/support/request`（游客 / 商家转人工）
+
+```json
+{
+  "session_key": "sess-1764672000",
+  "shop_id": "shop-...",
+  "channel": "visitor",
+  "visitor_pseudo": "dev-...（匿名设备标识，绝不含手机号 / 姓名）",
+  "message": "我要找人工"
+}
+```
+
+`data` = `SupportSessionView`：
+
+```json
+{
+  "session_id": "sess-1764672000",
+  "state": "waiting_human",
+  "shop_id": "shop-...",
+  "assigned_to": null,
+  "ticket_id": "t-1764672000123",
+  "created_ms": 1764672000000,
+  "updated_ms": 1764672000000
+}
+```
+
+`GET /v1/support/pending` → `data` 是数组，**按 `wait_ms` 倒序**（等最久的在前）：
+
+```json
+[{
+  "session_id": "sess-1764672000",
+  "visitor_pseudo": "dev-...",
+  "wait_ms": 42000,
+  "last_message_summary": "我要找人工",
+  "shop_id": "shop-...",
+  "shop_name": "衢州老字号",
+  "state": "waiting_human",
+  "created_ms": 1764672000000
+}]
+```
+
+`last_message_summary` 最多 40 字（超出截断加 `…`）。
+
+`GET /v1/support/{session_id}` → `SupportConversationView`（客服端对话界面用）：
+
+```json
+{
+  "session_id": "sess-1764672000",
+  "state": "human",
+  "shop_id": "shop-...",
+  "visitor_pseudo": "dev-...",
+  "visitor_summary": "我要找人工",
+  "assigned_to": "kefu",
+  "replies": [ { "session_id": "sess-1764672000", "seq": 1, "text": "您好，我是人工客服", "created_ms": 1764672005000 } ],
+  "next_after": 1
+}
+```
+
+> 后台**不保存游客聊天原文**（隐私约束），客服端只能看到「游客最近一条消息摘要」
+> 与自己发出的回复。
+
+`POST /v1/support/claim` 请求体 `{ "session_id": "sess-..." }` → `SupportSessionView`
+
+`POST /v1/support/{session_id}/reply` 请求体 `{ "text": "您好…" }` → `data`：
+
+```json
+{ "session_id": "sess-...", "seq": 1, "text": "您好…", "created_ms": 1764672005000 }
+```
+
+空 `text` → `400` / `40001`；会话不属于当前客服 → `403` / `40302`；
+状态不是 `human` → `409` / `40902`。
+
+`POST /v1/support/{session_id}/close` → `SupportSessionView`（`state = closed`）
+
+`GET /v1/visitor/messages?session_key=sess-...&after=0`（游客端轮询，增量）：
+
+```json
+{
+  "session_id": "sess-...",
+  "state": "human",
+  "messages": [ { "session_id": "sess-...", "seq": 1, "text": "您好…", "created_ms": 1764672005000 } ],
+  "next_after": 1
+}
+```
+
+`messages` 只含**人工客服**发的（不含 bot 回答）；`after` 传上次的 `next_after`，
+只返回 `seq > after` 的，不重复刷屏。
+
+---
+
+## 3.6 计费上下文（第 22~26 项，mock 支付）
+
+### 套餐与额度
+
+| 套餐 | `plan_id` | 额度上限（次） | 价格（整数分） |
+| --- | --- | --- | --- |
+| 免费 | `free` | 20 | 0 |
+| 专业 | `pro` | 2000 | 9900（= 99.00 元） |
+
+- 用量在**服务端**（`BillingStore`），游客端 / 商家端通过 `GET /v1/quota` 查剩余。
+- 每次 `POST /v1/chat` 先扣一次额度；用尽 → **`402` / `40201`**，
+  `message = "本套餐额度已用尽，请升级套餐"`，两端 UI 直接展示这句话。
+- 两端 UI 行为（第 22 项验收）：页眉常驻「剩余额度 x/y」（每 15 秒查询一次）；
+  用尽那一帧同时把文字变红、写一条 `quota_exhausted` 事件（两个端各记一次，
+  同一份额度用尽状态不重复刷）。收到 402/`40201` 时聊天区给一句
+  「本套餐额度已用尽…」的中文提示，**不会**悄悄改用离线知识库绕过计费。
+- **全系统金额只用整数分**（`amount_cents: i64`），任何地方都不出现浮点元。
+
+`GET /v1/plans` → `[PlanView]`：
+
+```json
+[
+  { "plan_id": "free", "name": "免费版", "quota_total": 20, "quota_used": 3, "quota_remaining": 17, "price_cents": 0 },
+  { "plan_id": "pro",  "name": "专业版", "quota_total": 2000, "quota_used": 0, "quota_remaining": 2000, "price_cents": 9900 }
+]
+```
+
+`GET /v1/quota` → `{ "plan_id": "free", "quota_total": 20, "quota_used": 3, "quota_remaining": 17 }`
+
+### 订单状态机
+
+`pending` → `paid` → `refunded`（预留）；`pending` → `cancelled`。
+
+| 迁移 | 端点 | 说明 |
+| --- | --- | --- |
+| （新建）→ `pending` | `POST /billing/orders` | 订单号 `ord-<毫秒>-<序号>` |
+| `pending → paid` | `POST /billing/orders/{id}/mock-pay` | **幂等**：重复调用只入账一次 |
+| `pending → cancelled` | `POST /billing/orders/{id}/cancel` | |
+| `pending → failed` | `POST /billing/orders/{id}/mock-fail` | 记 `order_failed` |
+| 其他 | — | `409` / `40904` |
+
+`POST /v1/billing/orders`
+
+```json
+{ "plan_id": "pro", "amount_cents": null }
+```
+
+`amount_cents` 省略时取套餐定价；显式给了必须是正整数，否则 `400` / `40005`。
+`plan_id` 不认识 → `400` / `40004`。
+`data` = `OrderView`：
+
+```json
+{
+  "order_id": "ord-1764672000123-1",
+  "plan_id": "pro",
+  "amount_cents": 9900,
+  "status": "pending",
+  "created_ms": 1764672000123,
+  "paid_ms": null,
+  "refunded_ms": null,
+  "credited": false
+}
+```
+
+`POST /v1/billing/orders/{id}/mock-pay` → 同一个 `OrderView`，第一次调用后
+`status = paid`、`paid_ms` 非空、`credited = true`，并**原子**把套餐切成该订单的套餐、
+重置用量（支付回调与额度入账在同一把锁内完成；入账失败不会把订单标成 `paid`）。
+连续调用三次：第一次 `credited=true`，第二次 / 第三次返回同样的订单且 `credited=true`、
+用量**不再重复增加**（幂等）。
+
+> ⚠️ **`mock-pay` / `mock-fail` 仅演示用，不接真钱、不接第三方支付 SDK。
+> 上线前必须删除这两个端点，或加开关默认关闭。**
+
+`POST /v1/billing/orders/{id}/cancel` → `OrderView`（`status = cancelled`）；
+已 `paid` 的订单取消 → `409` / `40904`。
+
+计费事件：`order_created` / `order_paid` / `order_failed` / `quota_exhausted` / `plan_changed`，
+字段沿用统一格式，金额一律整数分（见 `docs/telemetry.md`）。
+
 ---
 
 ## 4. 版本策略（不兼容变更要升版本）
@@ -166,6 +418,17 @@
 
 ---
 
+## 6. 上线前必须处理的演示项
+
+| 项目 | 现状 | 上线前 |
+| --- | --- | --- |
+| 客服演示账号 `kefu` / `sanxiao123` | 硬编码在 `support.rs` | 换成真实账号管理，删除硬编码 |
+| `mock-pay` / `mock-fail` | 无鉴权开关，直接可用 | 删除或加开关（默认关）+ 权限校验 |
+| 客服 token | 内存态，进程重启失效 | 换成持久化会话 / 刷新机制 |
+| 套餐额度 | 内存态 | 落库 + 计费对账 |
+
+---
+
 ## 5. 契约测试（在 GitHub Actions 上真跑）
 
 `infrastructure/tests/api_contract.rs`（`--features http-server`）会真起一个
@@ -177,6 +440,19 @@ axum 服务、绑真实本地端口、用真 HTTP 请求验证：
 - 不存在的路径 → 404 且 `code=40401`；
 - 转人工往返 + 事件上报落到 `data`；
 - 端口被占用时给可读错误、不 panic。
+
+`infrastructure/tests/support_billing.rs`（同样 `--features http-server`）另起真服务覆盖：
+
+- 客服登录鉴权（错密码 / 无 token / 假 token）；
+- 抢单互斥（两个客服抢同一会话只有一个成功）；
+- 非法状态迁移被拒（确定错误码）；
+- mock 支付幂等（连打三次只入账一次）；
+- 额度用尽返回 `40201`；
+- 全链路「游客转人工 → 客服看见 → 回复 → 游客收到」。
+
+```powershell
+cargo test -p sanguai-infrastructure --test support_billing --features http-server
+```
 
 运行命令（CI 里执行，勿在本地跑编译）：
 

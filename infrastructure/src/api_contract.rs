@@ -33,6 +33,32 @@ pub mod code {
     pub const INTERNAL: i32 = 50001;
     pub const STORAGE: i32 = 50002;
 
+    // ---- 客服上下文（16~21 项）----
+    /// 账号或密码不对（不区分「账号不存在」与「密码错」——避免账号探测）。
+    pub const SUPPORT_LOGIN_FAILED: i32 = 40102;
+    /// 客服 token 无效 / 过期 / 已登出。
+    pub const SUPPORT_TOKEN_INVALID: i32 = 40103;
+    /// 已登录客服无权操作这条会话（不属于自己）。
+    pub const SUPPORT_FORBIDDEN_SESSION: i32 = 40302;
+    /// 会话当前状态不允许这次操作（状态机拒绝）。
+    pub const HANDOFF_ILLEGAL_STATE: i32 = 40902;
+    /// 已被别的客服接单（抢单互斥失败）。
+    pub const HANDOFF_ALREADY_CLAIMED: i32 = 40903;
+    /// 会话不存在。
+    pub const SUPPORT_SESSION_NOT_FOUND: i32 = 40402;
+
+    // ---- 计费上下文（22~26 项）----
+    /// 额度用尽（游客端 / 商家端都要能读到这句）。
+    pub const QUOTA_EXHAUSTED: i32 = 40201;
+    /// 订单不存在。
+    pub const ORDER_NOT_FOUND: i32 = 40403;
+    /// 订单当前状态不允许这次操作（幂等重复支付按成功处理，不算错误）。
+    pub const ORDER_ILLEGAL_STATE: i32 = 40904;
+    /// 套餐 id 不认识。
+    pub const PLAN_UNKNOWN: i32 = 40004;
+    /// 金额非法（必须正整数分）。
+    pub const ORDER_AMOUNT_INVALID: i32 = 40005;
+
     /// HTTP 状态码 → 契约错误码（集中映射，端点不自创）。
     pub fn from_status(status: u16) -> i32 {
         match status {
@@ -62,6 +88,17 @@ pub mod code {
             RATE_LIMITED => "请求过于频繁，请稍后再试",
             INTERNAL => "服务内部错误",
             STORAGE => "存储错误",
+            SUPPORT_LOGIN_FAILED => "账号或密码不正确",
+            SUPPORT_TOKEN_INVALID => "客服登录已失效，请重新登录",
+            SUPPORT_FORBIDDEN_SESSION => "这条会话不属于当前客服",
+            HANDOFF_ILLEGAL_STATE => "会话当前状态不允许该操作",
+            HANDOFF_ALREADY_CLAIMED => "这条会话已被其他客服接单",
+            SUPPORT_SESSION_NOT_FOUND => "会话不存在",
+            QUOTA_EXHAUSTED => "本套餐额度已用尽，请升级套餐",
+            ORDER_NOT_FOUND => "订单不存在",
+            ORDER_ILLEGAL_STATE => "订单当前状态不允许该操作",
+            PLAN_UNKNOWN => "套餐不存在",
+            ORDER_AMOUNT_INVALID => "金额必须是正整数（单位：分）",
             _ => "未知错误",
         }
     }
@@ -177,6 +214,15 @@ pub fn envelope_bytes(status: u16, rid: &str, body: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&out).unwrap_or_default()
 }
 
+impl ApiError {
+    /// 转成统一外壳。`request_id` 与 `X-Request-Id` 头一致。
+    ///
+    /// 安全底线：错误 message 只写人能看懂的原因，**绝不带 token / 密码 / 手机号**。
+    pub fn to_envelope(&self, rid: &str) -> Envelope<serde_json::Value> {
+        Envelope::err(self.code, self.message.clone(), rid)
+    }
+}
+
 // ---------------- 可转人工（handoff）契约对象 ----------------
 
 /// 请求转人工。
@@ -227,6 +273,318 @@ pub fn status_from_error_text(text: &str) -> u16 {
     0
 }
 
+// ---------------- 客服 / 计费契约对象（16~30 项） ----------------
+
+/// 会话状态机（转人工）：`bot → waiting_human → human → closed`。
+/// 只允许白名单里的迁移，其余一律 [`code::HANDOFF_ILLEGAL_STATE`]。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// 机器人自动答复中。
+    Bot,
+    /// 访客已请求人工，排队等客服接单。
+    WaitingHuman,
+    /// 已有客服接单，人工对话中。
+    Human,
+    /// 已结束（客服结束或访客离开）。
+    Closed,
+}
+
+impl SessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionState::Bot => "bot",
+            SessionState::WaitingHuman => "waiting_human",
+            SessionState::Human => "human",
+            SessionState::Closed => "closed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "bot" => Some(SessionState::Bot),
+            "waiting_human" => Some(SessionState::WaitingHuman),
+            "human" => Some(SessionState::Human),
+            "closed" => Some(SessionState::Closed),
+            _ => None,
+        }
+    }
+
+    /// 合法迁移白名单（**唯一真源**，文档与实现都指这里）。
+    ///
+    /// * bot → waiting_human（访客点「转人工」）
+    /// * waiting_human → human（客服接单）
+    /// * waiting_human → closed（访客取消 / 队列超时放弃）
+    /// * human → closed（客服结束 / 访客离开）
+    /// * human → waiting_human（客服掉线或超时，自动回队列）
+    pub fn transition_allowed(from: SessionState, to: SessionState) -> bool {
+        matches!(
+            (from, to),
+            (SessionState::Bot, SessionState::WaitingHuman)
+                | (SessionState::WaitingHuman, SessionState::Human)
+                | (SessionState::WaitingHuman, SessionState::Closed)
+                | (SessionState::Human, SessionState::Closed)
+                | (SessionState::Human, SessionState::WaitingHuman)
+        )
+    }
+
+    /// 迁移被拒时统一返回这个错误（**不静默吞**）。
+    pub fn illegal(from: SessionState, to: SessionState) -> ApiError {
+        ApiError::new(
+            409,
+            code::HANDOFF_ILLEGAL_STATE,
+            format!(
+                "状态迁移被拒绝：{} → {} 不是合法迁移（允许：bot→waiting_human、waiting_human→human、waiting_human→closed、human→closed、human→waiting_human）",
+                from.as_str(),
+                to.as_str()
+            ),
+        )
+    }
+}
+
+/// 订单状态机：`pending → paid → refunded`，或 `pending → cancelled`。
+/// 重复支付（已 paid 再打 mock-pay）按**幂等成功**处理，不是非法迁移。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderState {
+    Pending,
+    Paid,
+    Refunded,
+    Cancelled,
+}
+
+impl OrderState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrderState::Pending => "pending",
+            OrderState::Paid => "paid",
+            OrderState::Refunded => "refunded",
+            OrderState::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn transition_allowed(from: OrderState, to: OrderState) -> bool {
+        matches!(
+            (from, to),
+            (OrderState::Pending, OrderState::Paid)
+                | (OrderState::Pending, OrderState::Cancelled)
+                | (OrderState::Paid, OrderState::Refunded)
+        )
+    }
+}
+
+/// 带确定业务错误码的接口错误。处理器统一返回它，由 HTTP 层转成外壳。
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub code: i32,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, code: i32, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            status,
+            code,
+            message: if message.trim().is_empty() {
+                crate::api_contract::code::text(code).to_string()
+            } else {
+                message
+            },
+        }
+    }
+
+    pub fn bad_request(code: i32, message: impl Into<String>) -> Self {
+        Self::new(400, code, message)
+    }
+
+    pub fn unauthorized(code: i32, message: impl Into<String>) -> Self {
+        Self::new(401, code, message)
+    }
+
+    pub fn forbidden(code: i32, message: impl Into<String>) -> Self {
+        Self::new(403, code, message)
+    }
+
+    pub fn not_found(code: i32, message: impl Into<String>) -> Self {
+        Self::new(404, code, message)
+    }
+
+    pub fn conflict(code: i32, message: impl Into<String>) -> Self {
+        Self::new(409, code, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(500, code::INTERNAL, message)
+    }
+}
+
+/// 客服登录请求（密码只在内存里比对，绝不落日志）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportLoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// 客服登录成功返回：不透明随机 token（存内存，进程重启即失效）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportLoginResponse {
+    pub token: String,
+    pub username: String,
+    pub display_name: String,
+    /// support（与商家账号权限隔离）
+    pub role: String,
+}
+
+/// 待接待列表项（按 `wait_ms` 倒序返回）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportPendingItem {
+    pub session_id: String,
+    /// 游客匿名标识（埋点里的 user_pseudo_id，绝不含手机号 / 姓名）
+    pub visitor_pseudo: String,
+    pub wait_ms: i64,
+    /// 最近一条消息摘要（截断，最多 40 字）
+    pub last_message_summary: String,
+    pub shop_id: String,
+    pub shop_name: String,
+    pub state: String,
+    pub created_ms: i64,
+}
+
+/// 客服回复。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportReplyRequest {
+    pub text: String,
+}
+
+/// 客服接单请求。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportClaimRequest {
+    pub session_id: String,
+}
+
+/// 游客 / 商家请求转人工（客服上下文入口）。
+///
+/// `visitor_pseudo` 只能是匿名标识（埋点同款 user_pseudo_id），
+/// **不允许**带手机号 / 身份证 / 姓名。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SupportHandoffRequest {
+    /// 游客端会话键（客户端本地会话 id）
+    pub session_key: String,
+    #[serde(default)]
+    pub shop_id: Option<String>,
+    /// visitor / merchant
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub visitor_pseudo: String,
+    /// 最近一条消息摘要（截断后展示，不是全文归档）
+    #[serde(default)]
+    pub message: String,
+}
+
+/// 回复成功返回（SEQ 供游客端增量拉取）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportReplyResponse {
+    pub session_id: String,
+    pub seq: u64,
+    pub text: String,
+    pub created_ms: i64,
+}
+
+/// 会话状态视图（客服端 / 游客端共用）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportSessionView {
+    pub session_id: String,
+    pub state: String,
+    pub shop_id: String,
+    pub assigned_to: Option<String>,
+    pub ticket_id: String,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// 客服端回看整段会话：会话状态 + 游客最近一条消息摘要 + 已发出的回复。
+/// 后台不保存游客聊天原文，客服端只展示摘要（隐私约束）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SupportConversationView {
+    pub session_id: String,
+    pub state: String,
+    pub shop_id: String,
+    /// 游客匿名标识（埋点里的 user_pseudo_id，不含手机号 / 姓名）
+    pub visitor_pseudo: String,
+    /// 游客最近一条消息摘要（截断）
+    pub visitor_summary: String,
+    pub assigned_to: Option<String>,
+    /// 客服回复，按 seq 递增
+    pub replies: Vec<SupportReplyResponse>,
+    /// 下次轮询该传的 after
+    pub next_after: u64,
+}
+
+/// 游客端轮询人工消息：`after` 为上次收到的 seq（默认 0）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct VisitorMessagesResponse {
+    pub session_id: String,
+    pub state: String,
+    /// 客服回复（只含人工客服发的，不含 bot）
+    pub messages: Vec<SupportReplyResponse>,
+    /// 下次轮询该传的 after
+    pub next_after: u64,
+}
+
+/// 套餐（free / pro）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PlanView {
+    pub plan_id: String,
+    pub name: String,
+    /// 额度上限（次数）
+    pub quota_total: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+    /// 升级价格（整数分）；free 为 0
+    pub price_cents: i64,
+}
+
+/// 额度视图（游客端 / 商家端可查）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct QuotaView {
+    pub plan_id: String,
+    pub quota_total: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+}
+
+/// 创建订单。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CreateOrderRequest {
+    pub plan_id: String,
+    /// 金额（整数分）。省略时取套餐定价；给了必须 > 0。
+    pub amount_cents: Option<i64>,
+}
+
+/// 订单视图。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct OrderView {
+    pub order_id: String,
+    pub plan_id: String,
+    /// 整数分（**全系统金额只用整数分**）
+    pub amount_cents: i64,
+    pub status: String,
+    pub created_ms: i64,
+    pub paid_ms: Option<i64>,
+    pub refunded_ms: Option<i64>,
+    /// 额度是否已入账（幂等标记：重复回调只生效一次）
+    pub credited: bool,
+}
+
+/// 切换套餐。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PlanChangeRequest {
+    pub plan_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +633,55 @@ mod tests {
         assert_eq!(code::from_status(404), code::NOT_FOUND);
         assert_eq!(code::from_status(409), code::CONFLICT);
         assert_eq!(code::from_status(500), code::INTERNAL);
+    }
+
+    #[test]
+    fn session_state_machine_whitelist() {
+        use SessionState::*;
+        // 合法迁移
+        assert!(SessionState::transition_allowed(Bot, WaitingHuman));
+        assert!(SessionState::transition_allowed(WaitingHuman, Human));
+        assert!(SessionState::transition_allowed(WaitingHuman, Closed));
+        assert!(SessionState::transition_allowed(Human, Closed));
+        assert!(SessionState::transition_allowed(Human, WaitingHuman));
+        // 非法迁移必须被拒
+        assert!(!SessionState::transition_allowed(Bot, Human));
+        assert!(!SessionState::transition_allowed(Bot, Closed));
+        assert!(!SessionState::transition_allowed(WaitingHuman, Bot));
+        assert!(!SessionState::transition_allowed(Human, Bot));
+        assert!(!SessionState::transition_allowed(Closed, Human));
+        assert!(!SessionState::transition_allowed(Closed, WaitingHuman));
+        // 被拒时有确定错误码，而不是静默吞
+        let e = SessionState::illegal(Closed, Human);
+        assert_eq!(e.code, code::HANDOFF_ILLEGAL_STATE);
+        assert_eq!(e.status, 409);
+        assert!(e.message.contains("closed → human"), "{}", e.message);
+    }
+
+    #[test]
+    fn order_state_machine_whitelist() {
+        use OrderState::*;
+        assert!(OrderState::transition_allowed(Pending, Paid));
+        assert!(OrderState::transition_allowed(Pending, Cancelled));
+        assert!(OrderState::transition_allowed(Paid, Refunded));
+        assert!(!OrderState::transition_allowed(Paid, Pending));
+        assert!(!OrderState::transition_allowed(Paid, Cancelled));
+        assert!(!OrderState::transition_allowed(Refunded, Paid));
+        assert!(!OrderState::transition_allowed(Cancelled, Paid));
+    }
+
+    #[test]
+    fn session_state_serde_is_snake_case() {
+        for (s, name) in [
+            (SessionState::Bot, "bot"),
+            (SessionState::WaitingHuman, "waiting_human"),
+            (SessionState::Human, "human"),
+            (SessionState::Closed, "closed"),
+        ] {
+            assert_eq!(s.as_str(), name);
+            assert_eq!(SessionState::parse(name), Some(s));
+            assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(name));
+        }
+        assert_eq!(SessionState::parse("nope"), None);
     }
 }

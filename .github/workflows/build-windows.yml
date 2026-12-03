@@ -18,23 +18,25 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # 整个 workspace 一起构建：三层 DDD 库各产出一个 dll，
-      # 三个 exe 与同一套 dll 配套（不要分开构建，否则 dll 不是同一批）
+      # 四个 exe 与同一套 dll 配套（不要分开构建，否则 dll 不是同一批）
       - name: Build release (workspace)
         run: cargo build --release --workspace
 
-      # 分发形态：三个一级文件夹，每端自带 exe + 同一套 dll。
+      # 分发形态：四个一级文件夹（visitor / merchant / server / support），
+      # 每端自带 exe + 同一套 dll。
       # 每个 exe 是独立入口，但都靠 prefer-dynamic + rpath $ORIGIN 加载同目录 dll，
-      # 所以 dll 必须与 exe 同目录；三份拷贝互不影响，任选一个文件夹拷走即可单独运行。
-      - name: Stage distribution files (three folders)
+      # 所以 dll 必须与 exe 同目录；四份拷贝互不影响，任选一个文件夹拷走即可单独运行。
+      - name: Stage distribution files (four folders)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($d in @("visitor", "merchant", "server")) {
+          foreach ($d in @("visitor", "merchant", "server", "support")) {
             New-Item -ItemType Directory -Force "dist/$d" | Out-Null
           }
           Copy-Item target/release/sanguai-visitor.exe   dist/visitor/
           Copy-Item target/release/sanguai-merchant.exe  dist/merchant/
           Copy-Item target/release/sanguai-server.exe    dist/server/
+          Copy-Item target/release/sanguai-support.exe   dist/support/
 
           # 必须用宿主三元组的 lib 目录：rustlib/ 下同时存在 i686-pc-windows-msvc，
           # 用 `*/lib/std-*.dll` 通配会先匹配到 32 位那份（坑过：exe 导入表里要的
@@ -45,7 +47,7 @@ jobs:
           if (-not $stdDll) { throw "找不到 Rust std 动态库 std-*.dll（$libdir）" }
           Write-Host "std dll: $($stdDll.FullName)"
 
-          foreach ($d in @("visitor", "merchant", "server")) {
+          foreach ($d in @("visitor", "merchant", "server", "support")) {
             Copy-Item target/release/*.dll "dist/$d/"
             Copy-Item $stdDll.FullName "dist/$d/"
           }
@@ -58,7 +60,7 @@ jobs:
             $fs.Position = $lfanew + 4; $m = $br.ReadUInt16()
             $br.Close(); $fs.Close(); return $m
           }
-          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server")) {
+          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server", "support:sanguai-support")) {
             $d = $t.Split(':')[0]; $exe = "$($t.Split(':')[1]).exe"; $path = "dist/$d/$exe"
             $machine = Get-PeMachine $path
             if ($machine -ne 0x8664) { throw "$path 不是 x86-64 PE（machine=0x$($machine.ToString('x4'))）" }
@@ -121,16 +123,32 @@ jobs:
           if ($n -lt 6) { throw "契约测试只跑了 $n 个，少于预期的 6 个" }
           Write-Host "API 契约集成测试通过：$n 个"
 
-      # 真实运行自检：从分发包里各启动一次三个端（单进程、各自退出），
+      # 客服 / 计费集成测试（第 16~30 项）：真起服务覆盖客服登录鉴权、抢单互斥、
+      # 非法状态迁移被拒、mock 支付幂等（连打三次只入账一次）、额度用尽错误码、
+      # 全链路「游客转人工 → 客服看见 → 回复 → 游客收到」。
+      - name: Integration tests (support + billing, real HTTP server)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test support_billing --features http-server 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "客服/计费集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 8) { throw "客服/计费测试只跑了 $n 个，少于预期的 8 个" }
+          Write-Host "客服/计费集成测试通过：$n 个"
+
+      # 真实运行自检：从分发包里各启动一次四个端（单进程、各自退出），
       # 让它们真的写日志，再把日志内容打印出来。不是读代码推断。
       # SANXIAOYAO_NO_DIALOG=1：panic 自检不要弹系统框。
-      - name: Runtime log check (three apps, real execution)
+      - name: Runtime log check (four apps, real execution)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $env:SANXIAOYAO_LOG_SELFTEST = "1"
           $env:SANXIAOYAO_NO_DIALOG = "1"
-          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server")) {
+          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server", "support:sanguai-support")) {
             $d = $t.Split(':')[0]; $app = $t.Split(':')[1]
             Write-Host "==== 启动 dist/$d/$app.exe ===="
             Push-Location "dist/$d"
@@ -367,16 +385,17 @@ jobs:
               printf '   （不含聊天原文 / 手机号 / 身份证 / 位置）。默认只存本地、不上报；\n'
               printf '   设置页「隐私与日志」可关上报、可导出日志。详见 docs/telemetry.md。\n\n'
               printf '%s\n\n' "$body"
-              printf '全部三个端：visitor（游客端）、merchant（商家端）、server（后台）。\n'
+              printf '全部四个端：visitor（游客端）、merchant（商家端）、server（后台）、support（客服端）。\n'
             } > "dist/$dir/怎么运行.txt"
           }
           write_note visitor  sanguai-visitor.exe  "游客端" $'给游客用的导览问答。可以离线用（后台连不上时自动用本地知识库）。\n不需要先启动后台也能打开。'
           write_note merchant sanguai-merchant.exe "商家端" $'给小妖店主用的客服台。\n要先启动 server/ 里的后台，再绑定店铺；否则会提示连不上后台。'
-          write_note server   sanguai-server.exe   "后台（服务端）" $'先启动它，再打开游客端 / 商家端。\n默认监听 8642 端口；API 与数据都在这里。'
+          write_note server   sanguai-server.exe   "后台（服务端）" $'先启动它，再打开游客端 / 商家端 / 客服端。\n默认监听 8642 端口；API 与数据都在这里。'
+          write_note support  sanguai-support.exe  "客服端" $'给人工客服坐席用的接待台：登录后看待接待列表、接单、回复游客。\n要先启动 server/ 里的后台；账号与商家账号权限隔离。\n演示账号 kefu / sanxiao123（正式上线前必须换掉并加真实账号管理）。'
 
           echo "==== 分发自检 ===="
           fail=0
-          for t in visitor:sanguai-visitor merchant:sanguai-merchant server:sanguai-server; do
+          for t in visitor:sanguai-visitor merchant:sanguai-merchant server:sanguai-server support:sanguai-support; do
             d="${t%%:*}"; exe="${t##*:}.exe"
             [ -s "dist/$d/$exe" ] || { echo "MISSING dist/$d/$exe"; fail=1; }
             [ -s "dist/$d/怎么运行.txt" ] || { echo "MISSING dist/$d/怎么运行.txt"; fail=1; }

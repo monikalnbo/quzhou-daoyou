@@ -1,0 +1,1275 @@
+//! 客服上下文（16~21 项）：账号 / token / 会话状态机 / 抢单互斥 / 回复投递。
+//!
+//! 设计要点（全部为**旁路新增**，不改动既有 domain/application 业务逻辑）：
+//! * 密码用成熟哈希库（`sha2`）做加盐 PBKDF2 风格迭代，**绝不明文落库、绝不进日志**。
+//! * token 是进程内不透明随机串（32 字节 hex），只看内存表，登出即失效。
+//! * 会话状态机唯一真源在 [`crate::api_contract::SessionState`]，这里只管存储与并发。
+//! * 抢单互斥：所有状态读改都在**同一把锁**里完成（条件更新语义），
+//!   两个客服并发抢同一会话，只有一个能拿到 `human`。
+//! * 客服掉线 / 接单超时：`reap_offline` 把 `human` 且客服不在线的会话退回
+//!   `waiting_human`（不卡死）。演示里还提供显式接口主动触发。
+//!
+//! 存储是内存（演示口径）；接口形状与落库无关，后续换 sled 只换实现。
+
+use crate::api_contract::{
+    code, ApiError, OrderState, OrderView, PlanView, QuotaView, SessionState, SupportLoginRequest,
+    SupportLoginResponse, SupportPendingItem, SupportReplyResponse, SupportSessionView,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// 接单后多久没有活动就视为超时（毫秒）。超时后自动回 `waiting_human`。
+pub const CLAIM_TIMEOUT_MS: i64 = 5 * 60 * 1000;
+
+/// 最近一条消息摘要最多保留的字数。
+pub const SUMMARY_MAX_CHARS: usize = 40;
+
+/// 密码哈希迭代次数。演示机器上单次登录 < 50ms，足够挡住暴力枚举的廉价尝试。
+pub const PBKDF2_ROUNDS: u32 = 20_000;
+
+// ================= 密码哈希（成熟库 sha2） =================
+
+/// 生成随机盐（16 字节 hex）。不依赖系统随机源：时间和进程号混合，
+/// 盐只用于「同密码不同哈希」，不承担密钥强度。
+pub fn new_salt() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u128)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+    let pid = std::process::id() as u128;
+    let mut x = nanos
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(seq << 64)
+        .wrapping_add(pid);
+    let mut out = String::with_capacity(32);
+    for _ in 0..2 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 29;
+        out.push_str(&format!("{:016x}", (x & 0xFFFF_FFFF_FFFF_FFFF) as u64));
+    }
+    out
+}
+
+fn digest(salt: &str, password: &str, rounds: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let mut material = format!("{salt}:{password}").into_bytes();
+    let mut h = Sha256::digest(&material);
+    for _ in 1..rounds {
+        let mut d = Sha256::new();
+        d.update(h);
+        d.update(&material);
+        h = d.finalize();
+    }
+    material.clear();
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    hex
+}
+
+/// 计算「盐 + 迭代哈希」的存储形态：`pbkdf2-sha256$<rounds>$<salt>$<hex>`。
+/// 解析方只看这个字符串，不接触明文。
+pub fn hash_password(password: &str) -> String {
+    hash_password_with(password, &new_salt(), PBKDF2_ROUNDS)
+}
+
+/// 可指定盐 / 轮数（单测用固定参数，保证确定性）。
+pub fn hash_password_with(password: &str, salt: &str, rounds: u32) -> String {
+    format!("pbkdf2-sha256${rounds}${salt}${}", digest(salt, password, rounds))
+}
+
+/// 校验密码：常数时间比较（长度不同直接 false，但不会提前泄露前缀）。
+pub fn verify_password(stored: &str, password: &str) -> bool {
+    let mut parts = stored.split('$');
+    let scheme = parts.next().unwrap_or("");
+    let rounds: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let salt = parts.next().unwrap_or("");
+    let want = parts.next().unwrap_or("");
+    if scheme != "pbkdf2-sha256" || rounds == 0 || salt.is_empty() || want.is_empty() {
+        return false;
+    }
+    let got = digest(salt, password, rounds);
+    if got.len() != want.len() {
+        return false;
+    }
+    // 逐字节异或累加：不因第一位不同就 return。
+    let mut diff = 0u8;
+    for (a, b) in got.as_bytes().iter().zip(want.as_bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+// ================= 账号 =================
+
+/// 内置客服账号（演示用）。密码只在**启动时**算一次哈希，明文不进任何日志 / 响应。
+pub const DEMO_SUPPORT_USER: &str = "kefu";
+/// 演示密码。仅在文档与演示启动脚本里出现；上线前必须改成真实账号体系。
+pub const DEMO_SUPPORT_PASSWORD: &str = "sanxiao123";
+
+#[derive(Clone)]
+struct Account {
+    username: String,
+    display_name: String,
+    password_hash: String,
+}
+
+/// 客服账号表：用户名 → 账号。密码哈希在构造时算好。
+pub struct Accounts {
+    by_name: HashMap<String, Account>,
+    /// 未知用户名也跑一次哈希校验，避免「账号不存在」比「密码错」快得多（时序侧信道）。
+    dummy_hash: String,
+}
+
+impl Accounts {
+    pub fn demo() -> Self {
+        let mut by_name = HashMap::new();
+        let acct = Account {
+            username: DEMO_SUPPORT_USER.to_string(),
+            display_name: "演示客服".to_string(),
+            password_hash: hash_password(DEMO_SUPPORT_PASSWORD),
+        };
+        by_name.insert(acct.username.clone(), acct);
+        Self {
+            by_name,
+            dummy_hash: hash_password("dummy-not-a-real-password"),
+        }
+    }
+
+    /// 用给定的（用户名，密码哈希）构造（单测 / 后续真实账号体系用）。
+    pub fn from_hashes(items: impl IntoIterator<Item = (String, String, String)>) -> Self {
+        let mut by_name = HashMap::new();
+        for (username, display_name, password_hash) in items {
+            by_name.insert(
+                username.clone(),
+                Account {
+                    username,
+                    display_name,
+                    password_hash,
+                },
+            );
+        }
+        Self {
+            by_name,
+            dummy_hash: hash_password("dummy-not-a-real-password"),
+        }
+    }
+
+    /// 校验登录。失败统一 [`code::SUPPORT_LOGIN_FAILED`]（不区分账号不存在 / 密码错）。
+    pub fn authenticate(&self, req: &SupportLoginRequest) -> Result<AccountView, ApiError> {
+        let username = req.username.trim();
+        match self.by_name.get(username) {
+            Some(a) => {
+                if verify_password(&a.password_hash, &req.password) {
+                    Ok(AccountView {
+                        username: a.username.clone(),
+                        display_name: a.display_name.clone(),
+                    })
+                } else {
+                    Err(ApiError::unauthorized(
+                        code::SUPPORT_LOGIN_FAILED,
+                        "账号或密码不正确",
+                    ))
+                }
+            }
+            None => {
+                // 仍然算一次（结果丢弃），把耗时拉平。
+                let _ = verify_password(&self.dummy_hash, &req.password);
+                Err(ApiError::unauthorized(
+                    code::SUPPORT_LOGIN_FAILED,
+                    "账号或密码不正确",
+                ))
+            }
+        }
+    }
+
+    pub fn exists(&self, username: &str) -> bool {
+        self.by_name.contains_key(username)
+    }
+}
+
+/// 登录成功后的账号视图（不含任何哈希 / 明文）。
+#[derive(Clone)]
+pub struct AccountView {
+    pub username: String,
+    pub display_name: String,
+}
+
+// ================= 会话 =================
+
+/// 一条人工会话（内存态）。
+#[derive(Clone)]
+struct SupportSession {
+    session_id: String,
+    state: SessionState,
+    shop_id: String,
+    visitor_pseudo: String,
+    ticket_id: String,
+    /// 当前接单客服用户名；`waiting_human` / `closed` 时清空。
+    assigned_to: Option<String>,
+    /// 进入 waiting_human 的时刻（算等待时长 / 超时）。
+    queued_ms: i64,
+    /// 接单时刻（算接单超时）。
+    claimed_ms: i64,
+    /// 客服最近一次操作时刻（回复也算活动）。
+    last_activity_ms: i64,
+    created_ms: i64,
+    updated_ms: i64,
+    last_message_summary: String,
+    /// 客服回复（游客端增量拉取）。
+    replies: Vec<SupportReplyResponse>,
+    /// 游客消息（占位 / 来自 chat 端点时可追加摘要用）。
+    _visitor_messages: Vec<String>,
+}
+
+fn next_seq(replies: &[SupportReplyResponse]) -> u64 {
+    replies.last().map(|r| r.seq + 1).unwrap_or(1)
+}
+
+fn summary_of(text: &str) -> String {
+    let t = text.trim().replace(['\n', '\r'], " ");
+    if t.chars().count() <= SUMMARY_MAX_CHARS {
+        t
+    } else {
+        let mut s: String = t.chars().take(SUMMARY_MAX_CHARS).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// 会话状态机错误：带确定错误码。
+fn illegal(from: SessionState, to: SessionState) -> ApiError {
+    SessionState::illegal(from, to)
+}
+
+/// 客服上下文的内存存储。
+pub struct SupportStore {
+    accounts: Accounts,
+    inner: Mutex<SupportInner>,
+}
+
+struct SupportInner {
+    /// token → 用户名（登出即删）。
+    tokens: HashMap<String, String>,
+    /// token 签发时刻（毫秒），用于展示 / 过期。
+    token_issued: HashMap<String, i64>,
+    /// session_id → 会话。
+    sessions: HashMap<String, SupportSession>,
+    /// session_id 的插入顺序（待接待排序稳定用）。
+    order: Vec<String>,
+}
+
+/// token 有效期（演示口径 12 小时）。
+pub const TOKEN_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn new_token() -> String {
+    // 32 字节 = 64 hex。混入时间 / 进程 / 计数器 + sha256 展开。
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let seed = format!(
+        "{}:{}:{}:{}",
+        now_ms(),
+        std::process::id(),
+        n,
+        new_salt()
+    );
+    use sha2::{Digest, Sha256};
+    let a = Sha256::digest(seed.as_bytes());
+    let b = Sha256::digest(&a);
+    let mut out = String::with_capacity(64);
+    for byte in a.iter().chain(b.iter()) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out.truncate(64);
+    out
+}
+
+impl SupportStore {
+    pub fn new(accounts: Accounts) -> Self {
+        Self {
+            accounts,
+            inner: Mutex::new(SupportInner {
+                tokens: HashMap::new(),
+                token_issued: HashMap::new(),
+                sessions: HashMap::new(),
+                order: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn demo() -> Self {
+        Self::new(Accounts::demo())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, SupportInner>, ApiError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApiError::internal("客服存储锁失败"))
+    }
+
+    // ---------- 登录 / token ----------
+
+    pub fn login(&self, req: &SupportLoginRequest) -> Result<SupportLoginResponse, ApiError> {
+        let acct = self.accounts.authenticate(req)?;
+        let token = new_token();
+        {
+            let mut g = self.lock()?;
+            g.tokens.insert(token.clone(), acct.username.clone());
+            g.token_issued.insert(token.clone(), now_ms());
+        }
+        // 日志里只记用户名，绝不带 token 与密码。
+        crate::applog::info("客服", format!("登录成功：{}", acct.username));
+        Ok(SupportLoginResponse {
+            token,
+            username: acct.username,
+            display_name: acct.display_name,
+            role: "support".to_string(),
+        })
+    }
+
+    /// 校验 token，返回用户名。过期 / 无效 → [`code::SUPPORT_TOKEN_INVALID`]。
+    pub fn verify_token(&self, token: &str) -> Result<String, ApiError> {
+        if token.trim().is_empty() {
+            return Err(ApiError::unauthorized(
+                code::SUPPORT_TOKEN_INVALID,
+                "缺少客服 token",
+            ));
+        }
+        let mut g = self.lock()?;
+        let Some(username) = g.tokens.get(token).cloned() else {
+            return Err(ApiError::unauthorized(
+                code::SUPPORT_TOKEN_INVALID,
+                "客服登录已失效，请重新登录",
+            ));
+        };
+        let issued = g.token_issued.get(token).copied().unwrap_or(0);
+        if now_ms().saturating_sub(issued) > TOKEN_TTL_MS {
+            g.tokens.remove(token);
+            g.token_issued.remove(token);
+            return Err(ApiError::unauthorized(
+                code::SUPPORT_TOKEN_INVALID,
+                "客服登录已过期，请重新登录",
+            ));
+        }
+        Ok(username)
+    }
+
+    pub fn logout(&self, token: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(u) = g.tokens.remove(token) {
+                g.token_issued.remove(token);
+                crate::applog::info("客服", format!("登出：{u}"));
+            }
+        }
+    }
+
+    /// 该客服是否在线（有未过期 token）。
+    pub fn is_online(&self, username: &str) -> bool {
+        let Ok(g) = self.inner.lock() else {
+            return false;
+        };
+        let now = now_ms();
+        g.tokens.iter().any(|(t, u)| {
+            u == username
+                && now.saturating_sub(g.token_issued.get(t).copied().unwrap_or(0)) <= TOKEN_TTL_MS
+        })
+    }
+
+    // ---------- 会话：创建 / 转人工 ----------
+
+    /// 访客/商家请求转人工：`bot → waiting_human`。
+    ///
+    /// 已存在会话时按状态机校验（非法迁移 → 409 + 确定错误码）；
+    /// 找不到则新建（初始状态 bot，然后立即迁移到 waiting_human）。
+    pub fn request_human(
+        &self,
+        session_id: &str,
+        shop_id: &str,
+        visitor_pseudo: &str,
+        summary: &str,
+    ) -> Result<SupportSessionView, ApiError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(ApiError::bad_request(
+                code::BAD_REQUEST,
+                "转人工需要 session_id",
+            ));
+        }
+        let mut g = self.lock()?;
+        let now = now_ms();
+        if !g.sessions.contains_key(session_id) {
+            let s = SupportSession {
+                session_id: session_id.to_string(),
+                state: SessionState::Bot,
+                shop_id: shop_id.to_string(),
+                visitor_pseudo: visitor_pseudo.to_string(),
+                ticket_id: format!("t-{now}"),
+                assigned_to: None,
+                queued_ms: 0,
+                claimed_ms: 0,
+                last_activity_ms: now,
+                created_ms: now,
+                updated_ms: now,
+                last_message_summary: summary_of(summary),
+                replies: Vec::new(),
+                _visitor_messages: Vec::new(),
+            };
+            g.order.push(session_id.to_string());
+            g.sessions.insert(session_id.to_string(), s);
+        }
+        {
+            let s = g.sessions.get_mut(session_id).expect("刚插入的会话一定在");
+            if !shop_id.trim().is_empty() {
+                s.shop_id = shop_id.to_string();
+            }
+            if !visitor_pseudo.trim().is_empty() {
+                s.visitor_pseudo = visitor_pseudo.to_string();
+            }
+            if !summary.trim().is_empty() {
+                s.last_message_summary = summary_of(summary);
+            }
+            if !SessionState::transition_allowed(s.state, SessionState::WaitingHuman) {
+                return Err(illegal(s.state, SessionState::WaitingHuman));
+            }
+            s.state = SessionState::WaitingHuman;
+            s.assigned_to = None;
+            s.queued_ms = now;
+            s.updated_ms = now;
+        }
+        let view = g
+            .sessions
+            .get(session_id)
+            .expect("刚插入或已存在的会话一定在")
+            .view();
+        Ok(view)
+    }
+
+    /// 会话是否已存在。
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.sessions.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    /// 记录游客最新一条消息摘要（不改变状态；用于待接待列表「最近一条消息」）。
+    pub fn note_visitor_message(&self, session_id: &str, summary: &str) {
+        if summary.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(s) = g.sessions.get_mut(session_id) {
+                s.last_message_summary = summary_of(summary);
+                s.last_activity_ms = now_ms();
+                s.updated_ms = now_ms();
+            }
+        }
+    }
+
+    // ---------- 待接待列表 ----------
+
+    /// 待接待列表：只列 `waiting_human`，按等待时长倒序（等最久的排第一）。
+    pub fn pending(&self, shop_names: &HashMap<String, String>) -> Result<Vec<SupportPendingItem>, ApiError> {
+        let g = self.lock()?;
+        let now = now_ms();
+        let mut items: Vec<SupportPendingItem> = g
+            .sessions
+            .values()
+            .filter(|s| s.state == SessionState::WaitingHuman)
+            .map(|s| SupportPendingItem {
+                session_id: s.session_id.clone(),
+                visitor_pseudo: s.visitor_pseudo.clone(),
+                wait_ms: now.saturating_sub(s.queued_ms),
+                last_message_summary: s.last_message_summary.clone(),
+                shop_id: s.shop_id.clone(),
+                shop_name: shop_names
+                    .get(&s.shop_id)
+                    .cloned()
+                    .unwrap_or_else(|| s.shop_id.clone()),
+                state: s.state.as_str().to_string(),
+                created_ms: s.created_ms,
+            })
+            .collect();
+        // 等得久的在前；同等待时长按创建时间兜底，保证顺序稳定。
+        items.sort_by(|a, b| b.wait_ms.cmp(&a.wait_ms).then(a.created_ms.cmp(&b.created_ms)));
+        Ok(items)
+    }
+
+    // ---------- 接单（互斥） ----------
+
+    /// 客服接单：`waiting_human → human`，并把 `assigned_to` 写成当前客服。
+    ///
+    /// **抢单互斥**：查找 + 判断 + 写在同一次锁持有内完成（条件更新语义）。
+    /// 已被别人接走 → [`code::HANDOFF_ALREADY_CLAIMED`]；状态不对 → [`code::HANDOFF_ILLEGAL_STATE`]。
+    pub fn claim(&self, session_id: &str, username: &str) -> Result<SupportSessionView, ApiError> {
+        let mut g = self.lock()?;
+        let now = now_ms();
+        let s = g
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        if s.state == SessionState::Human {
+            if s.assigned_to.as_deref() == Some(username) {
+                // 重复接单自己已接的会话：幂等成功。
+                return Ok(s.view());
+            }
+            return Err(ApiError::conflict(
+                code::HANDOFF_ALREADY_CLAIMED,
+                format!(
+                    "这条会话已被客服 {} 接单",
+                    s.assigned_to.clone().unwrap_or_default()
+                ),
+            ));
+        }
+        if !SessionState::transition_allowed(s.state, SessionState::Human) {
+            return Err(illegal(s.state, SessionState::Human));
+        }
+        s.state = SessionState::Human;
+        s.assigned_to = Some(username.to_string());
+        s.claimed_ms = now;
+        s.last_activity_ms = now;
+        s.updated_ms = now;
+        Ok(s.view())
+    }
+
+    /// 客服自己结束会话：`human → closed`（必须是自己接的单）。
+    pub fn close_by_support(&self, session_id: &str, username: &str) -> Result<SupportSessionView, ApiError> {
+        let mut g = self.lock()?;
+        let now = now_ms();
+        let s = g
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        if s.assigned_to.as_deref() != Some(username) {
+            return Err(ApiError::forbidden(
+                code::SUPPORT_FORBIDDEN_SESSION,
+                "这条会话不属于当前客服",
+            ));
+        }
+        if !SessionState::transition_allowed(s.state, SessionState::Closed) {
+            return Err(illegal(s.state, SessionState::Closed));
+        }
+        s.state = SessionState::Closed;
+        s.assigned_to = None;
+        s.updated_ms = now;
+        Ok(s.view())
+    }
+
+    /// 访客主动结束 / 取消排队：任意未结束状态 → closed。
+    pub fn close_by_visitor(&self, session_id: &str) -> Result<SupportSessionView, ApiError> {
+        let mut g = self.lock()?;
+        let now = now_ms();
+        let s = g
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        if !SessionState::transition_allowed(s.state, SessionState::Closed) {
+            return Err(illegal(s.state, SessionState::Closed));
+        }
+        s.state = SessionState::Closed;
+        s.assigned_to = None;
+        s.updated_ms = now;
+        Ok(s.view())
+    }
+
+    // ---------- 客服回复 ----------
+
+    /// 客服回复：必须是自己接单的 `human` 会话。
+    /// 返回带 seq 的回复对象，游客端按 seq 增量拉取。
+    pub fn reply(
+        &self,
+        session_id: &str,
+        username: &str,
+        text: &str,
+    ) -> Result<SupportReplyResponse, ApiError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ApiError::bad_request(code::BAD_REQUEST, "回复内容不能为空"));
+        }
+        let mut g = self.lock()?;
+        let now = now_ms();
+        let s = g
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        if s.assigned_to.as_deref() != Some(username) {
+            return Err(ApiError::forbidden(
+                code::SUPPORT_FORBIDDEN_SESSION,
+                "这条会话不属于当前客服",
+            ));
+        }
+        if s.state != SessionState::Human {
+            return Err(illegal(s.state, SessionState::Human));
+        }
+        let seq = next_seq(&s.replies);
+        let reply = SupportReplyResponse {
+            session_id: s.session_id.clone(),
+            seq,
+            text: text.to_string(),
+            created_ms: now,
+        };
+        s.replies.push(reply.clone());
+        s.last_activity_ms = now;
+        s.updated_ms = now;
+        Ok(reply)
+    }
+
+    /// 游客端拉取客服回复：`after` 之后的（严格大于）。同时把会话状态带回。
+    pub fn visitor_messages(
+        &self,
+        session_id: &str,
+        after: u64,
+    ) -> Result<(SessionState, Vec<SupportReplyResponse>, u64), ApiError> {
+        let g = self.lock()?;
+        let s = g
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        let messages: Vec<SupportReplyResponse> = s
+            .replies
+            .iter()
+            .filter(|r| r.seq > after)
+            .cloned()
+            .collect();
+        let next_after = s.replies.last().map(|r| r.seq).unwrap_or(after);
+        Ok((s.state, messages, next_after))
+    }
+
+    pub fn session_view(&self, session_id: &str) -> Option<SupportSessionView> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.sessions.get(session_id).map(|s| s.view()))
+    }
+
+    // ---------- 客服端视角：我的会话 ----------
+
+    /// 当前客服正在接待的会话（`human` 且 `assigned_to == username`）。
+    pub fn my_sessions(&self, username: &str) -> Result<Vec<SupportSessionView>, ApiError> {
+        let g = self.lock()?;
+        let mut v: Vec<SupportSessionView> = g
+            .sessions
+            .values()
+            .filter(|s| s.state == SessionState::Human && s.assigned_to.as_deref() == Some(username))
+            .map(|s| s.view())
+            .collect();
+        v.sort_by_key(|s| s.updated_ms);
+        Ok(v)
+    }
+
+    /// 会话里的客服回复（客服端回看自己发出的）。
+    pub fn replies(&self, session_id: &str) -> Vec<SupportReplyResponse> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.sessions.get(session_id).map(|s| s.replies.clone()))
+            .unwrap_or_default()
+    }
+
+    /// 客服端回看整段会话：游客摘要 + 客服回复（带顺序号）。
+    ///
+    /// 只返回「游客最近一条消息摘要」这条游客侧信息——后台不保存游客聊天原文
+    /// （埋点 / 隐私约束），客服能看到的是摘要与已发出的回复。
+    pub fn conversation(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::api_contract::SupportConversationView, ApiError> {
+        let g = self.lock()?;
+        let s = g
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| ApiError::not_found(code::SUPPORT_SESSION_NOT_FOUND, "会话不存在"))?;
+        Ok(crate::api_contract::SupportConversationView {
+            session_id: s.session_id.clone(),
+            state: s.state.as_str().to_string(),
+            shop_id: s.shop_id.clone(),
+            visitor_pseudo: s.visitor_pseudo.clone(),
+            visitor_summary: s.last_message_summary.clone(),
+            assigned_to: s.assigned_to.clone(),
+            replies: s.replies.clone(),
+            next_after: s.replies.last().map(|r| r.seq).unwrap_or(0),
+        })
+    }
+
+    // ---------- 超时 / 掉线回收 ----------
+
+    /// 回收：把「接单客服已离线」或「超过 [`CLAIM_TIMEOUT_MS`] 没动静」的 `human`
+    /// 会话退回 `waiting_human`。返回被回收的会话 id 列表（便于埋点 / 日志）。
+    ///
+    /// 幂等：多次调用只会回收仍然超时的那几条。
+    pub fn reap_offline(&self, now: i64) -> Vec<String> {
+        let Ok(mut g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        // 先在锁内算出「哪些客服在线」，避免再次加锁。
+        let mut online: HashMap<String, bool> = HashMap::new();
+        for (t, u) in g.tokens.iter() {
+            let issued = g.token_issued.get(t).copied().unwrap_or(0);
+            let ok = now.saturating_sub(issued) <= TOKEN_TTL_MS;
+            let entry = online.entry(u.clone()).or_insert(false);
+            *entry = *entry || ok;
+        }
+        let mut reaped = Vec::new();
+        for s in g.sessions.values_mut() {
+            if s.state != SessionState::Human {
+                continue;
+            }
+            let owner = s.assigned_to.clone().unwrap_or_default();
+            let gone = !online.get(&owner).copied().unwrap_or(false);
+            let idle = now.saturating_sub(s.last_activity_ms) > CLAIM_TIMEOUT_MS;
+            let since_claim = now.saturating_sub(s.claimed_ms) > CLAIM_TIMEOUT_MS;
+            if gone || idle || since_claim {
+                // human → waiting_human 在状态机白名单内。
+                s.state = SessionState::WaitingHuman;
+                s.assigned_to = None;
+                s.queued_ms = now;
+                s.updated_ms = now;
+                reaped.push(s.session_id.clone());
+            }
+        }
+        drop(g);
+        for id in &reaped {
+            crate::applog::info("客服", format!("会话 {id} 超过接单时限或客服离线，自动退回待接待队列"));
+        }
+        reaped
+    }
+}
+
+impl SupportSession {
+    fn view(&self) -> SupportSessionView {
+        SupportSessionView {
+            session_id: self.session_id.clone(),
+            state: self.state.as_str().to_string(),
+            shop_id: self.shop_id.clone(),
+            assigned_to: self.assigned_to.clone(),
+            ticket_id: self.ticket_id.clone(),
+            created_ms: self.created_ms,
+            updated_ms: self.updated_ms,
+        }
+    }
+}
+
+// ================= 计费（22~26 项） =================
+
+/// 套餐定义（唯一真源）。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub plan_id: String,
+    pub name: String,
+    /// 额度上限（次数）
+    pub quota_total: u64,
+    /// 升级价格（整数分）；free 为 0
+    pub price_cents: i64,
+}
+
+/// 内置套餐：free / pro。
+pub fn default_plans() -> Vec<Plan> {
+    vec![
+        Plan {
+            plan_id: "free".to_string(),
+            name: "免费版".to_string(),
+            quota_total: 20,
+            price_cents: 0,
+        },
+        Plan {
+            plan_id: "pro".to_string(),
+            name: "专业版".to_string(),
+            quota_total: 2000,
+            price_cents: 9900,
+        },
+    ]
+}
+
+struct BillingInner {
+    plan_id: String,
+    quota_used: u64,
+    orders: HashMap<String, Order>,
+    order_seq: u64,
+}
+
+#[derive(Clone)]
+struct Order {
+    order_id: String,
+    plan_id: String,
+    amount_cents: i64,
+    status: OrderState,
+    created_ms: i64,
+    paid_ms: Option<i64>,
+    refunded_ms: Option<i64>,
+    credited: bool,
+}
+
+impl Order {
+    fn view(&self) -> OrderView {
+        OrderView {
+            order_id: self.order_id.clone(),
+            plan_id: self.plan_id.clone(),
+            amount_cents: self.amount_cents,
+            status: self.status.as_str().to_string(),
+            created_ms: self.created_ms,
+            paid_ms: self.paid_ms,
+            refunded_ms: self.refunded_ms,
+            credited: self.credited,
+        }
+    }
+}
+
+/// 计费上下文存储（内存；额度在服务端，已用次数只增不减）。
+pub struct BillingStore {
+    plans: Vec<Plan>,
+    inner: Mutex<BillingInner>,
+}
+
+impl BillingStore {
+    pub fn new(plans: Vec<Plan>) -> Self {
+        Self {
+            plans,
+            inner: Mutex::new(BillingInner {
+                plan_id: "free".to_string(),
+                quota_used: 0,
+                orders: HashMap::new(),
+                order_seq: 0,
+            }),
+        }
+    }
+
+    pub fn demo() -> Self {
+        Self::new(default_plans())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, BillingInner>, ApiError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApiError::internal("计费存储锁失败"))
+    }
+
+    pub fn plan(&self, plan_id: &str) -> Option<&Plan> {
+        self.plans.iter().find(|p| p.plan_id == plan_id)
+    }
+
+    pub fn plans(&self) -> &[Plan] {
+        &self.plans
+    }
+
+    fn current_plan(&self, inner: &BillingInner) -> Plan {
+        self.plan(&inner.plan_id)
+            .cloned()
+            .unwrap_or_else(|| self.plans[0].clone())
+    }
+
+    /// 当前套餐 + 额度。
+    pub fn quota(&self) -> Result<QuotaView, ApiError> {
+        let g = self.lock()?;
+        let p = self.current_plan(&g);
+        Ok(QuotaView {
+            plan_id: p.plan_id,
+            quota_total: p.quota_total,
+            quota_used: g.quota_used,
+            quota_remaining: p.quota_total.saturating_sub(g.quota_used),
+        })
+    }
+
+    pub fn plan_view(&self) -> Result<PlanView, ApiError> {
+        let g = self.lock()?;
+        let p = self.current_plan(&g);
+        Ok(PlanView {
+            plan_id: p.plan_id,
+            name: p.name,
+            quota_total: p.quota_total,
+            quota_used: g.quota_used,
+            quota_remaining: p.quota_total.saturating_sub(g.quota_used),
+            price_cents: p.price_cents,
+        })
+    }
+
+    pub fn all_plans(&self) -> Vec<PlanView> {
+        let g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let used = g.quota_used;
+        self.plans
+            .iter()
+            .map(|p| PlanView {
+                plan_id: p.plan_id.clone(),
+                name: p.name.clone(),
+                quota_total: p.quota_total,
+                quota_used: used,
+                quota_remaining: p.quota_total.saturating_sub(used),
+                price_cents: p.price_cents,
+            })
+            .collect()
+    }
+
+    /// 消耗一次额度：用尽返回 [`code::QUOTA_EXHAUSTED`]（**先判断后自增，锁内完成**）。
+    pub fn consume_one(&self) -> Result<QuotaView, ApiError> {
+        let mut g = self.lock()?;
+        let p = self.current_plan(&g);
+        if g.quota_used >= p.quota_total {
+            return Err(ApiError::new(
+                402,
+                code::QUOTA_EXHAUSTED,
+                format!("本套餐额度已用尽（{} / {}）", g.quota_used, p.quota_total),
+            ));
+        }
+        g.quota_used += 1;
+        Ok(QuotaView {
+            plan_id: p.plan_id,
+            quota_total: p.quota_total,
+            quota_used: g.quota_used,
+            quota_remaining: p.quota_total.saturating_sub(g.quota_used),
+        })
+    }
+
+    /// 直接设额度已用（单测 / 演示把额度打满用）。
+    pub fn set_quota_used(&self, used: u64) -> Result<(), ApiError> {
+        let mut g = self.lock()?;
+        g.quota_used = used;
+        Ok(())
+    }
+
+    /// 创建订单：`pending`。金额必须为正整数分；省略则取套餐定价。
+    pub fn create_order(&self, plan_id: &str, amount_cents: Option<i64>) -> Result<OrderView, ApiError> {
+        let plan = self
+            .plan(plan_id)
+            .ok_or_else(|| ApiError::bad_request(code::PLAN_UNKNOWN, format!("套餐不存在：{plan_id}")))?
+            .clone();
+        let amount = amount_cents.unwrap_or(plan.price_cents);
+        if amount <= 0 {
+            return Err(ApiError::bad_request(
+                code::ORDER_AMOUNT_INVALID,
+                "订单金额必须是正整数（单位：分）",
+            ));
+        }
+        let mut g = self.lock()?;
+        g.order_seq += 1;
+        let now = now_ms();
+        let order_id = format!("ord-{now}-{}", g.order_seq);
+        let order = Order {
+            order_id: order_id.clone(),
+            plan_id: plan.plan_id,
+            amount_cents: amount,
+            status: OrderState::Pending,
+            created_ms: now,
+            paid_ms: None,
+            refunded_ms: None,
+            credited: false,
+        };
+        let view = order.view();
+        g.orders.insert(order_id, order);
+        Ok(view)
+    }
+
+    pub fn order(&self, order_id: &str) -> Result<OrderView, ApiError> {
+        let g = self.lock()?;
+        g.orders
+            .get(order_id)
+            .map(|o| o.view())
+            .ok_or_else(|| ApiError::not_found(code::ORDER_NOT_FOUND, "订单不存在"))
+    }
+
+    /// 模拟支付（**幂等**）：第一次把 `pending → paid` 并原子入账；
+    /// 之后再打多少次都只返回已 paid 的订单，不再入账。
+    ///
+    /// 「回调与入账原子」：状态改写与额度入账在同一次锁内完成，
+    /// 中途失败不会出现「订单已 paid 但额度没到」。
+    pub fn mock_pay(&self, order_id: &str) -> Result<(OrderView, bool), ApiError> {
+        let mut g = self.lock()?;
+        let now = now_ms();
+        // 先拿套餐额度（不改 g 之外的东西），再改订单。
+        let order = g
+            .orders
+            .get_mut(order_id)
+            .ok_or_else(|| ApiError::not_found(code::ORDER_NOT_FOUND, "订单不存在"))?;
+        match order.status {
+            OrderState::Paid => {
+                // 幂等：重复回调只生效一次。
+                return Ok((order.view(), false));
+            }
+            OrderState::Pending => {
+                // 合法迁移；入账在同一锁内，失败就不改状态。
+                if !OrderState::transition_allowed(order.status, OrderState::Paid) {
+                    return Err(ApiError::conflict(
+                        code::ORDER_ILLEGAL_STATE,
+                        "订单当前状态不允许支付",
+                    ));
+                }
+                order.status = OrderState::Paid;
+                order.paid_ms = Some(now);
+                order.credited = true;
+                // 升级到订单里的套餐（额度重置语义：换套餐即按新套餐上限重新计）。
+                g.plan_id = order.plan_id.clone();
+                g.quota_used = 0;
+                let view = order.view();
+                return Ok((view, true));
+            }
+            other => {
+                return Err(ApiError::conflict(
+                    code::ORDER_ILLEGAL_STATE,
+                    format!("订单状态 {} 不允许支付", other.as_str()),
+                ));
+            }
+        }
+    }
+
+    /// 模拟支付失败：订单保持 `pending`（可重试），返回确定状态。
+    pub fn mock_fail(&self, order_id: &str) -> Result<OrderView, ApiError> {
+        let g = self.lock()?;
+        let order = g
+            .orders
+            .get(order_id)
+            .ok_or_else(|| ApiError::not_found(code::ORDER_NOT_FOUND, "订单不存在"))?;
+        if order.status != OrderState::Pending {
+            return Err(ApiError::conflict(
+                code::ORDER_ILLEGAL_STATE,
+                format!("订单状态 {} 不能模拟支付失败", order.status.as_str()),
+            ));
+        }
+        Ok(order.view())
+    }
+
+    /// 取消订单：`pending → cancelled`。
+    pub fn cancel(&self, order_id: &str) -> Result<OrderView, ApiError> {
+        let mut g = self.lock()?;
+        let now = now_ms();
+        let order = g
+            .orders
+            .get_mut(order_id)
+            .ok_or_else(|| ApiError::not_found(code::ORDER_NOT_FOUND, "订单不存在"))?;
+        if !OrderState::transition_allowed(order.status, OrderState::Cancelled) {
+            return Err(ApiError::conflict(
+                code::ORDER_ILLEGAL_STATE,
+                format!("订单状态 {} 不允许取消", order.status.as_str()),
+            ));
+        }
+        order.status = OrderState::Cancelled;
+        order.refunded_ms = Some(now); // 不做退款，只记时间戳便于演示观察
+        Ok(order.view())
+    }
+
+    /// 切换套餐（演示）：换到 free 会清空已用额度。
+    pub fn change_plan(&self, plan_id: &str) -> Result<PlanView, ApiError> {
+        let plan = self
+            .plan(plan_id)
+            .ok_or_else(|| ApiError::bad_request(code::PLAN_UNKNOWN, format!("套餐不存在：{plan_id}")))?
+            .clone();
+        let mut g = self.lock()?;
+        g.plan_id = plan.plan_id.clone();
+        g.quota_used = 0;
+        Ok(PlanView {
+            plan_id: plan.plan_id,
+            name: plan.name,
+            quota_total: plan.quota_total,
+            quota_used: 0,
+            quota_remaining: plan.quota_total,
+            price_cents: plan.price_cents,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_never_contains_plaintext_and_verifies() {
+        let h = hash_password("sanxiao123");
+        assert!(h.starts_with("pbkdf2-sha256$"));
+        assert!(!h.contains("sanxiao123"), "哈希里绝不能出现明文");
+        assert!(verify_password(&h, "sanxiao123"));
+        assert!(!verify_password(&h, "sanxiao124"));
+        // 同一个密码两次哈希不一样（盐不同）。
+        assert_ne!(h, hash_password("sanxiao123"));
+    }
+
+    #[test]
+    fn verify_rejects_garbage_hash() {
+        for bad in ["", "plain", "pbkdf2-sha256$0$a$b", "md5$1$a$b"] {
+            assert!(!verify_password(bad, "x"), "坏哈希 {bad:?} 应校验失败");
+        }
+    }
+
+    #[test]
+    fn login_failure_is_uniform_and_has_no_token() {
+        let store = SupportStore::demo();
+        let err = store
+            .login(&SupportLoginRequest {
+                username: DEMO_SUPPORT_USER.to_string(),
+                password: "wrong".to_string(),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, code::SUPPORT_LOGIN_FAILED);
+        let err2 = store
+            .login(&SupportLoginRequest {
+                username: "nobody".to_string(),
+                password: "whatever".to_string(),
+            })
+            .unwrap_err();
+        assert_eq!(err2.code, err.code, "不存在的账号和密码错必须返回同一个错误码");
+        assert_eq!(err2.message, err.message);
+    }
+
+    #[test]
+    fn login_issues_opaque_token_that_can_be_verified() {
+        let store = SupportStore::demo();
+        let resp = store
+            .login(&SupportLoginRequest {
+                username: DEMO_SUPPORT_USER.to_string(),
+                password: DEMO_SUPPORT_PASSWORD.to_string(),
+            })
+            .unwrap();
+        assert_eq!(resp.token.len(), 64);
+        assert!(!resp.token.contains(DEMO_SUPPORT_PASSWORD));
+        assert_eq!(store.verify_token(&resp.token).unwrap(), DEMO_SUPPORT_USER);
+        assert_eq!(
+            store.verify_token("nope").unwrap_err().code,
+            code::SUPPORT_TOKEN_INVALID
+        );
+        store.logout(&resp.token);
+        assert_eq!(
+            store.verify_token(&resp.token).unwrap_err().code,
+            code::SUPPORT_TOKEN_INVALID
+        );
+    }
+
+    #[test]
+    fn state_machine_rejects_illegal_transitions_with_code() {
+        let store = SupportStore::demo();
+        // bot → waiting_human 合法
+        store.request_human("s1", "shop-1", "pseudo-1", "我要找人工").unwrap();
+        // 再次转人工（waiting_human → waiting_human）非法
+        let e = store.request_human("s1", "shop-1", "pseudo-1", "再转").unwrap_err();
+        assert_eq!(e.code, code::HANDOFF_ILLEGAL_STATE);
+        // 直接给 bot 会话回消息：不存在会话 → 404 而不是静默
+        let e = store.reply("missing", "kefu", "hi").unwrap_err();
+        assert_eq!(e.code, code::SUPPORT_SESSION_NOT_FOUND);
+    }
+
+    #[test]
+    fn claim_is_mutually_exclusive() {
+        let store = SupportStore::demo();
+        store.request_human("s2", "shop-1", "pseudo-2", "人工").unwrap();
+        // 同一把锁下条件更新：第一次成功，第二次被拒。
+        store.claim("s2", "kefu-a").unwrap();
+        let e = store.claim("s2", "kefu-b").unwrap_err();
+        assert_eq!(e.code, code::HANDOFF_ALREADY_CLAIMED);
+        // 自己重复接单是幂等成功。
+        assert_eq!(store.claim("s2", "kefu-a").unwrap().state, "human");
+    }
+
+    #[test]
+    fn pending_sorted_by_wait_desc() {
+        let store = SupportStore::demo();
+        // 用不同 queued_ms 制造等待时长差：先建的在前面等得更久。
+        store.request_human("old", "shop-1", "p", "第一条").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.request_human("new", "shop-2", "p", "第二条").unwrap();
+        let items = store.pending(&HashMap::new()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].session_id, "old", "等最久的排第一");
+        assert!(items[0].wait_ms >= items[1].wait_ms);
+        assert_eq!(items[0].last_message_summary, "第一条");
+    }
+
+    #[test]
+    fn reply_requires_ownership_and_delivers_to_visitor() {
+        let store = SupportStore::demo();
+        store.request_human("s3", "shop-1", "p", "人工").unwrap();
+        store.claim("s3", "kefu-a").unwrap();
+        // 别的客服不能替他回。
+        assert_eq!(
+            store.reply("s3", "kefu-b", "抢答").unwrap_err().code,
+            code::SUPPORT_FORBIDDEN_SESSION
+        );
+        let r = store.reply("s3", "kefu-a", "您好，我是人工客服").unwrap();
+        assert_eq!(r.seq, 1);
+        let (state, msgs, next) = store.visitor_messages("s3", 0).unwrap();
+        assert_eq!(state, SessionState::Human);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "您好，我是人工客服");
+        assert_eq!(next, 1);
+        // after=1 拉不到旧消息（增量语义）
+        let (_, msgs2, _) = store.visitor_messages("s3", 1).unwrap();
+        assert!(msgs2.is_empty());
+    }
+
+    #[test]
+    fn offline_support_is_requeued_not_stuck() {
+        let store = SupportStore::demo();
+        store.request_human("s4", "shop-1", "p", "人工").unwrap();
+        store.claim("s4", "kefu-a").unwrap();
+        // 现在是 offline（没有该客服 token），reap 应退回 waiting_human。
+        let reaped = store.reap_offline(now_ms());
+        assert_eq!(reaped, vec!["s4".to_string()]);
+        assert_eq!(store.session_view("s4").unwrap().state, "waiting_human");
+        // 回到队列后能被另一个客服接。
+        store.claim("s4", "kefu-b").unwrap();
+    }
+
+    #[test]
+    fn billing_quota_exhausts_with_central_code() {
+        let b = BillingStore::demo();
+        assert_eq!(b.quota().unwrap().quota_remaining, 20);
+        for _ in 0..20 {
+            b.consume_one().unwrap();
+        }
+        let e = b.consume_one().unwrap_err();
+        assert_eq!(e.code, code::QUOTA_EXHAUSTED);
+        assert_eq!(e.status, 402);
+    }
+
+    #[test]
+    fn mock_pay_is_idempotent_and_credits_once() {
+        let b = BillingStore::demo();
+        let order = b.create_order("pro", None).unwrap();
+        assert_eq!(order.status, "pending");
+        assert_eq!(order.amount_cents, 9900);
+        let (paid, credited) = b.mock_pay(&order.order_id).unwrap();
+        assert!(credited);
+        assert_eq!(paid.status, "paid");
+        // 连打两次：都返回已 paid，但不再入账。
+        let (again1, c1) = b.mock_pay(&order.order_id).unwrap();
+        let (again2, c2) = b.mock_pay(&order.order_id).unwrap();
+        assert!(!c1 && !c2);
+        assert_eq!(again1.status, "paid");
+        assert_eq!(again2.status, "paid");
+        // 入账后套餐已是 pro、额度 0 已用。
+        let q = b.quota().unwrap();
+        assert_eq!(q.plan_id, "pro");
+        assert_eq!(q.quota_used, 0);
+    }
+
+    #[test]
+    fn order_amount_must_be_positive_cents() {
+        let b = BillingStore::demo();
+        assert_eq!(
+            b.create_order("pro", Some(0)).unwrap_err().code,
+            code::ORDER_AMOUNT_INVALID
+        );
+        assert_eq!(
+            b.create_order("nope", None).unwrap_err().code,
+            code::PLAN_UNKNOWN
+        );
+    }
+
+    #[test]
+    fn mock_fail_leaves_order_pending() {
+        let b = BillingStore::demo();
+        let o = b.create_order("free", None).unwrap_err();
+        // free 价格 0 → 非法金额（演示口径：免费套餐不开单）
+        assert_eq!(o.code, code::ORDER_AMOUNT_INVALID);
+        let o = b.create_order("pro", None).unwrap();
+        assert_eq!(b.mock_fail(&o.order_id).unwrap().status, "pending");
+    }
+}
