@@ -187,7 +187,18 @@ fn collect_all_lines(dirs: &[&std::path::Path]) -> Vec<String> {
         files.sort();
         for f in files {
             if let Ok(text) = std::fs::read_to_string(&f) {
-                lines.extend(text.lines().map(|l| l.to_string()));
+                for l in text.lines().filter(|l| !l.trim().is_empty()) {
+                    // received-events.jsonl 的外层是 `{received_ms, request_id, event}`，
+                    // 它的 event 字段才是客户端那份事件；本机 events-*.jsonl 则是平铺事件。
+                    match serde_json::from_str::<serde_json::Value>(l) {
+                        Ok(v) if v.get("event").map(|e| e.is_object()).unwrap_or(false) => {
+                            if let Ok(s) = serde_json::to_string(&v["event"]) {
+                                lines.push(s);
+                            }
+                        }
+                        _ => lines.push(l.to_string()),
+                    }
+                }
             }
         }
     }
