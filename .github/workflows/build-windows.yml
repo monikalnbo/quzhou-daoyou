@@ -470,6 +470,11 @@ jobs:
           python3 - <<'PYCHECK'
           import glob, os, struct, sys
           bad = []
+          # 业务 dll 必须在 dist 根目录（Python 跑在 runner 的 Windows 根盘符下，
+          # 这里用相对路径，和上面的 bash 断言指向同一个 dist）。
+          for dll in ("sanguai_domain.dll", "sanguai_application.dll", "sanguai_infrastructure.dll"):
+              if not os.path.isfile(os.path.join("dist", dll)):
+                  bad.append("MISSING dist/%s" % dll)
           for p in sorted(glob.glob("dist/*/*.exe")):
               d = open(p, "rb").read()
               pe = struct.unpack_from("<I", d, 0x3c)[0]
