@@ -324,7 +324,11 @@ fn mock_pay_is_idempotent_credits_once() {
     assert_eq!(s, 200);
     assert_eq!(v["data"]["status"], "paid");
     assert_eq!(v["data"]["credited"], true);
-    // 第二、三次：仍然 paid，但 credited=false（幂等，不重复入账）。
+    // 第二、三次：订单仍是 paid、`credited` 仍是「已入账」这个事实（契约 §3.6），
+    // 但不会再次入账；「这一次有没有入账」在 order_paid 埋点的 `credited` 字段里
+    // （单测 `mock_pay_is_idempotent_and_credits_once` 断言了 false）。
+    // 幂等真正的证据：`paid_ms` 不被后续回调改写，且下面额度没有翻倍（重置为 2000）。
+    let paid_ms = v["data"]["paid_ms"].clone();
     for _ in 0..2 {
         let (s, v) = post_support(
             &srv.addr,
@@ -332,9 +336,9 @@ fn mock_pay_is_idempotent_credits_once() {
             &tok,
             serde_json::json!({}),
         );
-        assert_eq!(s, 200);
+        assert_eq!(s, 200, "{v}");
         assert_eq!(v["data"]["status"], "paid");
-        assert_eq!(v["data"]["credited"], false, "重复回调不能再次入账");
+        assert_eq!(v["data"]["paid_ms"], paid_ms, "重复回调不能改写支付时间：{v}");
     }
     // 入账后套餐为 pro，额度已重置为 0 已用（管理视图才看得到内部计数）。
     let (_, q) = get_support(&srv.addr, "/v1/quota", &tok);
