@@ -19,7 +19,7 @@ use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, SanGuaiServices, UnavailableAiGateway};
 use sanguai_domain::*;
 use sanguai_infrastructure::embedded::OfflineStore;
-use sanguai_infrastructure::http_client::HttpBackendClient;
+use sanguai_infrastructure::http_client::VisitorClient;
 use sanguai_infrastructure::api_contract::VisitorMessagesResponse;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry::event::*;
@@ -55,7 +55,7 @@ fn selftest(offline: bool) -> ! {
             .answer
             .clone()
     } else {
-        match HttpBackendClient::new(&conn).chat(&ChatRequest {
+        match VisitorClient::new(&conn).chat(&ChatRequest {
             context: "visitor".to_string(),
             shop_id: None,
             monster: "dujiao".to_string(),
@@ -276,6 +276,9 @@ struct VisitorApp {
     conn_status: String,
     /// 「隐私与日志」里导出结果的一行提示。
     log_status: String,
+    /// 隐藏的开发者开关（`SANXIAOYAO_DEV=1`）：默认关，界面上完全看不见。
+    /// 打开后才出现「后台连接」与「隐私与日志」（埋点开关 / 事件日志路径）两组。
+    dev_mode: bool,
     /// 上次落盘的偏好值，避免每帧写文件。
     last_anim_on: bool,
     last_volume: f32,
@@ -306,10 +309,10 @@ struct VisitorApp {
     handoff_rx: Receiver<(String, VisitorMessagesResponse)>,
     handoff_inflight: bool,
     next_handoff_poll: f64,
-    /// 第 22 项：套餐剩余额度（服务端计数，界面上只说次，不暴露内部实现）。
-    quota: Option<sanguai_infrastructure::api_contract::QuotaView>,
-    quota_tx: Sender<sanguai_infrastructure::api_contract::QuotaView>,
-    quota_rx: Receiver<sanguai_infrastructure::api_contract::QuotaView>,
+    /// 还能问几次（服务端只下发 `{remaining}`；界面只说次，不暴露内部计数）。
+    quota: Option<sanguai_infrastructure::api_contract::VisitorQuotaView>,
+    quota_tx: Sender<sanguai_infrastructure::api_contract::VisitorQuotaView>,
+    quota_rx: Receiver<sanguai_infrastructure::api_contract::VisitorQuotaView>,
     next_quota_poll: f64,
     /// 上次看到的剩余额度：用尽那一刻只记一次 quota_exhausted。
     last_quota_remaining: Option<u64>,
@@ -473,6 +476,7 @@ impl VisitorApp {
             token: conn.token,
             conn_status: String::new(),
             log_status: String::new(),
+            dev_mode: std::env::var("SANXIAOYAO_DEV").ok().as_deref() == Some("1"),
             last_anim_on: pf.anim,
             last_volume: pf.volume,
             last_telemetry: pf.telemetry_enabled,
@@ -754,7 +758,7 @@ impl VisitorApp {
             .collect();
         let device_name = format!("游客设备 {tail}");
         std::thread::spawn(move || {
-            let client = HttpBackendClient::new(&conn);
+            let client = VisitorClient::new(&conn);
             let req = ChatRequest {
                 context: "visitor".to_string(),
                 shop_id: None,
@@ -804,8 +808,7 @@ impl VisitorApp {
                         );
                         (
                             ChatResponse {
-                                answer: "本次咨询次数已用完，升级套餐后就可以继续问小妖啦。"
-                                    .to_string(),
+                                answer: "今天的免费次数用完了，明天再来吧。".to_string(),
                                 source: "quota".to_string(),
                                 suggestions: Vec::new(),
                                 session_id: None,
@@ -868,7 +871,7 @@ impl VisitorApp {
                 visitor_pseudo: pseudo,
                 message: summary,
             };
-            let client = HttpBackendClient::new(&conn);
+            let client = VisitorClient::new(&conn);
             match client.support_request(&req) {
                 Ok(v) => applog::info(
                     "转人工",
@@ -920,7 +923,7 @@ impl VisitorApp {
                 .map(|k| (k.clone(), self.handoff_after.get(k).copied().unwrap_or(0)))
                 .collect();
             std::thread::spawn(move || {
-                let client = HttpBackendClient::new(&conn);
+                let client = VisitorClient::new(&conn);
                 for (k, after) in jobs {
                     if let Ok(r) = client.visitor_messages(&k, after) {
                         let _ = tx.send((k, r));
@@ -1010,7 +1013,7 @@ impl VisitorApp {
             let conn = self.conn();
             let tx = self.ping_tx.clone();
             std::thread::spawn(move || {
-                let ok = HttpBackendClient::new(&conn).quick_ping().is_ok();
+                let ok = VisitorClient::new(&conn).quick_ping().is_ok();
                 let _ = tx.send(ok);
             });
         }
@@ -1022,18 +1025,16 @@ impl VisitorApp {
     /// 只认成功结果；连不上就保留上次值，不给用户弹错误。
     fn poll_quota(&mut self, ctx: &egui::Context) {
         while let Ok(q) = self.quota_rx.try_recv() {
-            if q.quota_remaining == 0 && self.last_quota_remaining != Some(0) {
+            if q.remaining == 0 && self.last_quota_remaining != Some(0) {
+                // 埋点照旧只落本地 jsonl（内容不回显到界面）。
                 telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
-                    plan_id: q.plan_id.clone(),
-                    quota_total: q.quota_total,
-                    quota_used: q.quota_used,
+                    plan_id: String::new(),
+                    quota_total: 0,
+                    quota_used: 0,
                 }));
-                applog::info(
-                    "额度",
-                    format!("套餐额度已用尽：{}/{}", q.quota_used, q.quota_total),
-                );
+                applog::info("额度", "免费次数已用完");
             }
-            self.last_quota_remaining = Some(q.quota_remaining);
+            self.last_quota_remaining = Some(q.remaining);
             self.quota = Some(q);
         }
         let now = now_secs();
@@ -1042,7 +1043,7 @@ impl VisitorApp {
             let conn = self.conn();
             let tx = self.quota_tx.clone();
             std::thread::spawn(move || {
-                if let Ok(q) = HttpBackendClient::new(&conn).quota() {
+                if let Ok(q) = VisitorClient::new(&conn).quota() {
                     let _ = tx.send(q);
                 }
             });
@@ -1583,6 +1584,9 @@ impl VisitorApp {
                 );
                 // 后台连接与上面两项同属「通用」组：不再单独起一节标题，
                 // 否则抽屉里会出现「通用 / 后台连接」两个同级小节，层级多一级。
+                // 只有隐藏开发者开关打开时才画：正常游客看不到接口地址 / token 表单，
+                // 也看不到埋点开关与日志路径。
+                if self.dev_mode {
                 ui.add_space(kit::SP3);
                 let mut conn_ids: Vec<egui::Id> = Vec::new();
                 let saved = kit::conn_form_flat_ids(
@@ -1607,7 +1611,7 @@ impl VisitorApp {
                         "配置",
                         format!("保存连接配置：{}，token {}", conn.base_url, applog::mask(&conn.token)),
                     );
-                    self.conn_status = match HttpBackendClient::new(&conn).ping() {
+                    self.conn_status = match VisitorClient::new(&conn).quick_ping() {
                         Ok(()) => {
                             self.offline_now = false;
                             applog::info("连接", "后台连接成功");
@@ -1672,6 +1676,7 @@ impl VisitorApp {
                         RichText::new(&self.log_status).size(kit::T_AUX).color(kit::C_GREY),
                     );
                 }
+                } // dev_mode：开发者开关关闭时不画连接表单与隐私日志
                 ui.add_space(kit::SP5);
                 kit::hline(ui);
                 ui.add_space(kit::SP3);
@@ -1809,23 +1814,19 @@ impl eframe::App for VisitorApp {
                         ui.label(RichText::new("三小妖上岗").size(kit::T_BODY).strong().color(kit::C_TEAL));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.input_offline() {
-                                ui.label(RichText::new("后台离线").size(kit::T_AUX).color(kit::C_GOLD));
+                                // 「后台」是技术词，游客只需要知道现在发不出去。
+                                ui.label(RichText::new("暂时连不上").size(kit::T_AUX).color(kit::C_GOLD));
                             } else if self.offline_now {
                                 // 本轮这一句是离线回答的标注（后台请求失败、走了本地知识库）
                                 ui.label(RichText::new("离线模式").size(kit::T_AUX).color(kit::C_GREY));
                             }
-                            // 第 22 项：剩余额度轮询展示；用尽时红色并可读提示。
+                            // 第 22 项：剩余次数轮询展示。游客端只说「还能问几次」，
+                            // 不出现套餐名、总额度、已用计数等内部信息。
                             if let Some(q) = &self.quota {
-                                let (txt, color) = if q.quota_remaining == 0 {
-                                    (
-                                        format!("额度已用尽（{}/{}）", q.quota_used, q.quota_total),
-                                        kit::C_RED,
-                                    )
+                                let (txt, color) = if q.remaining == 0 {
+                                    ("今天的免费次数用完了".to_string(), kit::C_RED)
                                 } else {
-                                    (
-                                        format!("剩余额度 {}/{}", q.quota_remaining, q.quota_total),
-                                        kit::C_GREY,
-                                    )
+                                    (format!("今天还能问 {} 次", q.remaining), kit::C_GREY)
                                 };
                                 ui.label(RichText::new(txt).size(kit::T_AUX).color(color));
                                 ui.add_space(kit::SP2);

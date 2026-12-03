@@ -547,13 +547,31 @@ pub struct PlanView {
     pub price_cents: i64,
 }
 
-/// 额度视图（游客端 / 商家端可查）。
+/// 额度视图（管理视图：商家端 / 服务端）。
+///
+/// 含套餐标识与内部计数；**不下发给游客端** —— 游客端只看 `VisitorQuotaView`。
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct QuotaView {
     pub plan_id: String,
     pub quota_total: u64,
     pub quota_used: u64,
     pub quota_remaining: u64,
+}
+
+/// 游客端额度视图：只回答「现在还能问几次」，不暴露套餐标识、总额度、
+/// 已用计数等内部字段。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VisitorQuotaView {
+    /// 还能问几次（0 = 今天免费次数用完了）
+    pub remaining: u64,
+}
+
+impl From<&QuotaView> for VisitorQuotaView {
+    fn from(q: &QuotaView) -> Self {
+        Self {
+            remaining: q.quota_remaining,
+        }
+    }
 }
 
 /// 创建订单。

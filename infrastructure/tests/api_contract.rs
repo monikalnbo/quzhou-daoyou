@@ -4,7 +4,7 @@
 //! * 统一外壳 `{code,message,data,request_id}` 与 `X-Request-Id` 响应头；
 //! * 集中定义的错误码（401 → 40101，404 → 40401）；
 //! * `/v1` 新前缀与 `/api` 旧别名同时可用（旧客户端不回归）；
-//! * `/healthz` 不鉴权可探活；
+//! * `/healthz` 只对本机回环开放（不鉴权，但远端一律 404）；
 //! * 转人工闭环（下单 → 列表 → 接受）与埋点批次接收。
 #![cfg(feature = "http-server")]
 
@@ -73,7 +73,12 @@ fn start_server(tag: &str) -> TestServer {
             .unwrap();
         let _ = room.block_on(async move {
             let listener = tokio::net::TcpListener::bind(&listen).await?;
-            axum::serve(listener, router(services)).await
+            // /healthz 只对公司本机回环开放，需要 ConnectInfo（测试探活来自 127.0.0.1）。
+            axum::serve(
+                listener,
+                router(services).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
         });
     });
     let srv = TestServer { addr };
@@ -126,8 +131,9 @@ fn read(resp: Result<ureq::Response, ureq::Error>) -> (u16, serde_json::Value, O
 }
 
 #[test]
-fn healthz_is_open_and_enveloped() {
+fn healthz_is_loopback_only_and_enveloped() {
     let srv = start_server("health");
+    // 本机回环：200 + 统一外壳。
     let (status, v, rid) = read(ureq::get(&format!("http://{}/healthz", srv.addr)).call());
     assert_eq!(status, 200);
     assert_eq!(v["code"], 0, "健康检查也必须走统一外壳：{v}");
@@ -135,7 +141,9 @@ fn healthz_is_open_and_enveloped() {
     assert!(v["data"]["ok"].as_bool().unwrap_or(false), "{v}");
     assert!(rid.as_deref().map(|s| s.starts_with("req-")).unwrap_or(false), "缺 X-Request-Id：{rid:?}");
     assert_eq!(v["request_id"].as_str(), rid.as_deref(), "body 与响应头的 request_id 必须一致");
-    assert!(v["data"]["version"].as_str().unwrap_or("").starts_with('v'), "{v}");
+    // 不再公开版本、店铺数等部署细节（游客端在界面/接口都看不到技术信息）。
+    assert!(v["data"].get("version").is_none(), "健康检查不应公开版本号：{v}");
+    assert_eq!(v["data"].as_object().map(|o| o.len()), Some(1), "{v}");
 }
 
 #[test]

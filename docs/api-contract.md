@@ -16,7 +16,7 @@
 | --- | --- |
 | 传输 | HTTP/1.1，报文 `application/json; charset=utf-8` |
 | 版本前缀 | 业务路由统一 `/v1/...`；`/api/...` 作为**旧版兼容别名**保留（同一份路由挂两次） |
-| 鉴权 | 除 `/healthz` 外，全部请求必须带请求头 `X-App-Token: <app_token>`；不对返回 401 |
+| 鉴权 | 除 `/healthz`（仅本机回环可达）外，全部请求必须带 `X-App-Token: <app_token>`；管理端点另需 `X-Support-Token`，缺/错返回 401 |
 | 请求 id | 每个请求由服务端现场生成 `request_id`：写进响应头 `X-Request-Id`、响应体 `request_id`、后台日志 |
 | 端口 | 默认 `8642`（代码唯一默认值 `SERVER_PORT`），可用环境变量 `SANGUAI_PORT` 覆盖（纯数字才认）；监听 `0.0.0.0:<port>` |
 | 保留字段 | `code` / `message` / `data` / `request_id` 为外壳保留字段，业务数据只能放在 `data` 里 |
@@ -29,19 +29,16 @@
   `端口已被占用：0.0.0.0:8642 已经有程序在监听。请关掉占用者，或设环境变量 SANGUAI_PORT 换一个端口。`
 - 无权限绑定低端口时同样给中文提示（见 `bind_error_text()`）。
 
-### 健康检查 `GET /healthz`（无需鉴权）
+### 健康检查 `GET /healthz`（仅本机回环）
 
 ```json
-{
-  "code": 0,
-  "message": "ok",
-  "data": { "ok": true, "service": "sanguai-server", "version": "v1", "shops": 3 },
-  "request_id": "req-1764672000000-0000"
-}
+{ "code": 0, "message": "ok", "data": { "ok": true }, "request_id": "req-1764672000000-0000" }
 ```
 
-（与所有端点一样包在统一外壳里；`data` 里才是探活信息。）
-`/healthz` **不带** `X-App-Token` 要求，供反向代理 / 桌面端「在线」指示灯 / CI 冒烟测试用。
+- 只有**来自本机回环地址**（`127.0.0.1` / `::1`）的请求能拿到 200；远端一律 **404**。
+  它不是任何一端可用的「接口面」，游客端 / 商家端 / 客服端判在线都走各自鉴权过的
+  `/v1/ping` 或管理接口。
+- `data` 只留存活事实 `{ "ok": true }`，不再公开版本号、店铺数等部署细节。
 
 ---
 
@@ -131,15 +128,15 @@
 | POST | `/support/{session_id}/reply` | **需客服 token**：回复游客 | `SupportReplyResponse` |
 | POST | `/support/{session_id}/close` | **需客服 token**：结束会话 `→ closed` | `SupportSessionView` |
 | GET | `/visitor/messages?session_key=&after=` | 游客端增量拉取人工回复 | `VisitorMessagesResponse` |
-| GET | `/plans` | 套餐列表（free / pro，含价格整数分与额度） | `[PlanView]` |
-| GET | `/quota` | 当前套餐用量 | `QuotaView` |
-| POST | `/quota/consume` | 扣一次额度（额度用尽 → 402/`40201`） | `QuotaView` |
-| POST | `/billing/plan` | 切换套餐 | `PlanView` |
-| POST | `/billing/orders` | 创建订单（状态 `pending`） | `OrderView` |
-| GET | `/billing/orders/{id}` | 查订单 | `OrderView` |
-| POST | `/billing/orders/{id}/mock-pay` | **仅演示用**：模拟支付（幂等） | `OrderView` |
-| POST | `/billing/orders/{id}/mock-fail` | **仅演示用**：模拟支付失败 | `OrderView` |
-| POST | `/billing/orders/{id}/cancel` | 取消订单 | `OrderView` |
+| GET | `/quota` | 按调用身份返回：游客/商家 → `VisitorQuotaView`（只有 `remaining`）；带客服 token → `QuotaView` | `VisitorQuotaView` / `QuotaView` |
+| GET | `/plans` | **需客服 token**：套餐列表（free / pro，含价格整数分与额度） | `[PlanView]` |
+| POST | `/quota/consume` | **需客服 token**：扣一次额度（用尽 → 402/`40201`） | `QuotaView` |
+| POST | `/billing/plan` | **需客服 token**：切换套餐 | `PlanView` |
+| POST | `/billing/orders` | **需客服 token**：创建订单（`pending`） | `OrderView` |
+| GET | `/billing/orders/{id}` | **需客服 token**：查订单 | `OrderView` |
+| POST | `/billing/orders/{id}/mock-pay` | **需客服 token，仅演示用**：模拟支付（幂等） | `OrderView` |
+| POST | `/billing/orders/{id}/mock-fail` | **需客服 token，仅演示用**：模拟支付失败 | `OrderView` |
+| POST | `/billing/orders/{id}/cancel` | **需客服 token**：取消订单 | `OrderView` |
 
 ### 转人工（handoff）
 
@@ -334,13 +331,18 @@
 | 免费 | `free` | 20 | 0 |
 | 专业 | `pro` | 2000 | 9900（= 99.00 元） |
 
-- 用量在**服务端**（`BillingStore`），游客端 / 商家端通过 `GET /v1/quota` 查剩余。
-- 每次 `POST /v1/chat` 先扣一次额度；用尽 → **`402` / `40201`**，
-  `message = "本套餐额度已用尽，请升级套餐"`，两端 UI 直接展示这句话。
-- 两端 UI 行为（第 22 项验收）：页眉常驻「剩余额度 x/y」（每 15 秒查询一次）；
-  用尽那一帧同时把文字变红、写一条 `quota_exhausted` 事件（两个端各记一次，
-  同一份额度用尽状态不重复刷）。收到 402/`40201` 时聊天区给一句
-  「本套餐额度已用尽…」的中文提示，**不会**悄悄改用离线知识库绕过计费。
+- 用量在**服务端**（`BillingStore`）。`GET /v1/quota` 按调用身份返回不同视图：
+  游客端 / 商家端（只有 `X-App-Token`）拿 `{ "remaining": 17 }`；客服 token 才拿到
+  含 `plan_id` / `quota_total` / `quota_used` 的完整管理视图。
+- 每次 `POST /v1/chat` 先扣一次额度；用尽 → **`402` / `40201`**。错误 body 的
+  `message` 对游客端只给一句人话（「今天的免费次数用完了，明天再来吧」），
+  不拼接 `code=`。
+- 游客端页面只显示「今天还能问 N 次 / 今天的免费次数用完了」，**不出现**套餐名、
+  总额度、已用计数、升级引导；用尽那一帧把文字变红并写一条 `quota_exhausted`
+  事件（本地 jsonl，不回显界面）。收到 402 时聊天区给一句人话提示，**不会**悄悄
+  改用离线知识库绕过计费。
+- 套餐 / 计费管理（`/v1/plans`、`/v1/billing/*`、`/v1/quota/consume`）**全部需要
+  客服 token**；游客端程序里连这些调用入口都没有（见下文「游客端接口白名单」）。
 - **全系统金额只用整数分**（`amount_cents: i64`），任何地方都不出现浮点元。
 
 `GET /v1/plans` → `[PlanView]`：
@@ -352,7 +354,9 @@
 ]
 ```
 
-`GET /v1/quota` → `{ "plan_id": "free", "quota_total": 20, "quota_used": 3, "quota_remaining": 17 }`
+`GET /v1/quota`（游客 / 商家）→ `{ "remaining": 17 }`
+
+`GET /v1/quota`（带客服 token）→ `{ "plan_id": "free", "quota_total": 20, "quota_used": 3, "quota_remaining": 17 }`
 
 ### 订单状态机
 
@@ -423,18 +427,38 @@
 | 项目 | 现状 | 上线前 |
 | --- | --- | --- |
 | 客服演示账号 `kefu` / `sanxiao123` | 硬编码在 `support.rs` | 换成真实账号管理，删除硬编码 |
-| `mock-pay` / `mock-fail` | 无鉴权开关，直接可用 | 删除或加开关（默认关）+ 权限校验 |
+| `mock-pay` / `mock-fail` | 需客服 token；无独立开关，直接可用 | 删除或加开关（默认关） |
 | 客服 token | 内存态，进程重启失效 | 换成持久化会话 / 刷新机制 |
 | 套餐额度 | 内存态 | 落库 + 计费对账 |
 
 ---
+
+## 4.1 游客端接口白名单（visitor）
+
+游客端程序（`visitor/`）只用 [`VisitorClient`](../infrastructure/src/http_client.rs)，
+方法只有下面 5 个，别的一概没有调用面：
+
+| 方法 | 路径 | 鉴权 | 用途 |
+| --- | --- | --- | --- |
+| `quick_ping` | `GET /v1/ping` | `X-App-Token` | 在线指示灯 |
+| `chat` | `POST /v1/chat` | `X-App-Token` | 问答 |
+| `support_request` | `POST /v1/support/request` | `X-App-Token` | 转人工 |
+| `visitor_messages` | `GET /v1/visitor/messages` | `X-App-Token` | 增量拉人工回复 |
+| `quota` | `GET /v1/quota` | `X-App-Token` | 只剩 `{remaining}` |
+
+不在白名单里的东西：客服工作台（`/v1/support/pending|claim|reply|close|mine`）、
+计费管理（`/v1/plans`、`/v1/quota/consume`、`/v1/billing/*`）、商家管理
+（`/v1/shops*`、`/v1/report*`、`/v1/stats*`、`/v1/logs*`）、健康检查 `/healthz`。
+这些**服务端同样会拒**：管理端点缺客服 token 返回 `401 / 40103`，`/healthz` 非本机
+一律 404。测试用例 `visitor_token_cannot_reach_admin_endpoints`
+（`infrastructure/tests/support_billing.rs`）逐条打了一遍。
 
 ## 5. 契约测试（在 GitHub Actions 上真跑）
 
 `infrastructure/tests/api_contract.rs`（`--features http-server`）会真起一个
 axum 服务、绑真实本地端口、用真 HTTP 请求验证：
 
-- `/healthz` 免鉴权且带统一外壳；
+- `/healthz` 只对本机回环开放且带统一外壳（远端 404）；
 - `/v1/...` 与 `/api/...` 两个前缀都能用；
 - 鉴权失败 → 401 且 `code=40101`；
 - 不存在的路径 → 404 且 `code=40401`；
@@ -448,7 +472,9 @@ axum 服务、绑真实本地端口、用真 HTTP 请求验证：
 - 非法状态迁移被拒（确定错误码）；
 - mock 支付幂等（连打三次只入账一次）；
 - 额度用尽返回 `40201`；
-- 全链路「游客转人工 → 客服看见 → 回复 → 游客收到」。
+- 全链路「游客转人工 → 客服看见 → 回复 → 游客收到」；
+- 游客端（只有 `X-App-Token`）打客服 / 计费管理端点一律 401（`visitor_token_cannot_reach_admin_endpoints`）；
+- 游客端 `/v1/quota` 只有 `{remaining}`，不含套餐标识与内部计数。
 
 ```powershell
 cargo test -p sanguai-infrastructure --test support_billing --features http-server

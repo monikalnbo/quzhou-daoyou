@@ -1,5 +1,13 @@
 //! 后台 HTTP 客户端（基础设施层传输实现）：游客端 / 商家端用它调后台用例契约。
 //! 普通 HTTP/JSON over TCP，可跑在 Tailscale 虚拟局域网、普通局域网或本机回环上。
+//!
+//! **按端分层（游客端最小面）**：
+//! * [`HttpBackendClient`] 是商家端 / 服务端客户端（店铺、问答、报表、会话……）。
+//! * [`VisitorClient`] 只给游客端用，**只暴露游客真正需要的那几个接口**；游客程序的
+//!   依赖里根本没有客服 / 计费管理 / 埋点上报 / 健康检查的调用入口。
+//! * 计费管理（套餐 / 额度 / 下单 / 模拟支付）只在 [`SupportClient`] 上，
+//!   且服务端要求客服 token —— 游客端与商家端都没有这条调用面。
+//! * [`SupportClient`] 是客服端客户端（登录后带客服 token）。
 
 use crate::ConnConfig;
 use sanguai_application::*;
@@ -112,21 +120,6 @@ impl HttpBackendClient {
 
     pub fn ping(&self) -> Result<(), String> {
         let _: serde_json::Value = self.get("/v1/ping")?;
-        Ok(())
-    }
-
-    /// 轻量探活：连接超时 1.5 秒、整体 2 秒。
-    ///
-    /// 界面每隔十几秒用它判断「小妖在不在线」。不能用上面那个 30 秒超时的
-    /// [`Self::ping`]：后台不在时会把探测线程挂半分钟，离线提示要等很久才出来。
-    pub fn quick_ping(&self) -> Result<(), String> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(1500))
-            .timeout(Duration::from_secs(2))
-            .build();
-        // `/healthz` 不鉴权、不吃业务压力，最适合做桌面端「在线」指示灯。
-        let url = format!("{}/healthz", self.base);
-        agent.get(&url).call().map_err(Self::err_text)?;
         Ok(())
     }
 
@@ -299,10 +292,114 @@ impl HttpBackendClient {
         };
         self.post("/v1/events", &body)
     }
+}
 
-    // ---------------- 契约 v1：客服 / 计费（16~30 项） ----------------
+/// 游客端客户端：**只有游客真正需要的接口**。
+///
+/// 这里刻意不提供客服 / 计费管理 / 埋点上报 / 健康检查入口 —— 「界面上没按钮」
+/// 不是安全措施，调用面本身就没这些东西才是。游客目录树里也没有别的 HTTP 客户端。
+pub struct VisitorClient {
+    base: String,
+    token: String,
+}
 
-    /// 游客 / 商家转人工：`bot → waiting_human`。
+impl VisitorClient {
+    pub fn new(conn: &ConnConfig) -> Self {
+        Self {
+            base: conn.base_url.trim_end_matches('/').to_string(),
+            token: conn.token.clone(),
+        }
+    }
+
+    /// 游客端接口白名单：**唯一一份**定义（`pub`，测试也读它）。
+    ///
+    /// 加新方法时必须同步加到这里；`visitor_surface_equals_whitelist` 测试会
+    /// 逐条比对文档白名单，防止「后天又长出一个游客不该有的调用面」。
+    pub const ALLOWED_PATHS: [&'static str; 5] = [
+        "/v1/ping",
+        "/v1/chat",
+        "/v1/support/request",
+        "/v1/visitor/messages",
+        "/v1/quota",
+    ];
+
+    /// 这个路径是否属于游客端白名单。
+    pub fn allows_path(path: &str) -> bool {
+        let p = path.split('?').next().unwrap_or(path);
+        Self::ALLOWED_PATHS.contains(&p)
+    }
+
+    /// 调试构建里再兜一层：万一以后有人给游客端加了白名单外的调用，
+    /// 这里会当场炸（`visitor_surface_equals_whitelist` 也会一起报）。
+    fn assert_whitelisted(path: &str) {
+        debug_assert!(
+            Self::allows_path(path),
+            "游客端调用了白名单外的接口：{path}"
+        );
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build()
+    }
+
+    fn get<T: for<'de> serde::Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        Self::assert_whitelisted(path);
+        let url = format!("{}{}", self.base, path);
+        let v: serde_json::Value = self
+            .agent()
+            .get(&url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        HttpBackendClient::decode(v)
+    }
+
+    fn post<B: serde::Serialize, T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        Self::assert_whitelisted(path);
+        let url = format!("{}{}", self.base, path);
+        let v: serde_json::Value = self
+            .agent()
+            .post(&url)
+            .set("X-App-Token", &self.token)
+            .send_json(serde_json::to_value(body).map_err(|e| e.to_string())?)
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        HttpBackendClient::decode(v)
+    }
+
+    /// 在线指示灯：走鉴权过的 `/v1/ping`（连接超时 1.5 秒、整体 2 秒），
+    /// 不再碰 `/healthz` —— 健康检查端点对游客端关闭。
+    pub fn quick_ping(&self) -> Result<(), String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(1500))
+            .timeout(Duration::from_secs(2))
+            .build();
+        let url = format!("{}/v1/ping", self.base);
+        let v: serde_json::Value = agent
+            .get(&url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        HttpBackendClient::decode::<serde_json::Value>(v).map(|_| ())
+    }
+
+    /// 问小妖（唯一的内容接口，服务端在其中完成额度扣减）。
+    pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, String> {
+        self.post("/v1/chat", req)
+    }
+
+    /// 游客请求转人工：`bot → waiting_human`。
     pub fn support_request(
         &self,
         req: &crate::api_contract::SupportHandoffRequest,
@@ -310,7 +407,7 @@ impl HttpBackendClient {
         self.post("/v1/support/request", req)
     }
 
-    /// 游客端增量拉取人工客服回复。
+    /// 增量拉取人工客服回复。
     pub fn visitor_messages(
         &self,
         session_key: &str,
@@ -322,13 +419,8 @@ impl HttpBackendClient {
         ))
     }
 
-    /// 套餐列表（游客端 / 商家端看剩余额度用）。
-    pub fn plans(&self) -> Result<Vec<crate::api_contract::PlanView>, String> {
-        self.get("/v1/plans")
-    }
-
-    /// 当前套餐额度。
-    pub fn quota(&self) -> Result<crate::api_contract::QuotaView, String> {
+    /// 只读自己的剩余可用次数（数据层已收窄成 `{remaining}`，见 `VisitorQuotaView`）。
+    pub fn quota(&self) -> Result<crate::api_contract::VisitorQuotaView, String> {
         self.get("/v1/quota")
     }
 }
@@ -463,5 +555,15 @@ impl SupportClient {
             &format!("/v1/support/{session_id}/close"),
             &serde_json::json!({}),
         )
+    }
+
+    /// 套餐列表（管理视图：含价格与额度上限，仅客服 / 商家管理端可调）。
+    pub fn plans(&self) -> Result<Vec<crate::api_contract::PlanView>, String> {
+        self.get("/v1/plans")
+    }
+
+    /// 当前套餐额度（管理视图：含内部计数，仅客服 / 商家管理端可调）。
+    pub fn quota(&self) -> Result<crate::api_contract::QuotaView, String> {
+        self.get("/v1/quota")
     }
 }

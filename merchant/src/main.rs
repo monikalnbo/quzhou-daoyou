@@ -11,7 +11,7 @@ use eframe::egui;
 use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
 use sanguai_domain::*;
-use sanguai_infrastructure::api_contract::QuotaView;
+use sanguai_infrastructure::api_contract::VisitorQuotaView;
 use sanguai_infrastructure::http_client::HttpBackendClient;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry;
@@ -128,9 +128,9 @@ struct MerchantApp {
     /// 埋点上报开关（默认关，落在用户配置目录）。
     prefs: Prefs,
     // 套餐额度（第 22 项）：服务端算好，这里只轮询展示剩余次数。
-    quota: Option<QuotaView>,
-    quota_rx: Receiver<QuotaView>,
-    quota_tx: Sender<QuotaView>,
+    quota: Option<VisitorQuotaView>,
+    quota_rx: Receiver<VisitorQuotaView>,
+    quota_tx: Sender<VisitorQuotaView>,
     next_quota_poll: std::time::Instant,
     /// 上次看到的额度：用尽那一刻只发一次 quota_exhausted，不刷屏。
     last_quota_remaining: Option<u64>,
@@ -270,19 +270,17 @@ impl MerchantApp {
     /// 第 22 项：后台算额度，客户端只查询展示。15 秒一轮，后台不在线就保留上次值。
     fn poll_quota(&mut self) {
         while let Ok(q) = self.quota_rx.try_recv() {
-            // 用尽：游客端 / 商家端各记一次 quota_exhausted（不刷屏）。
-            if q.quota_remaining == 0 && self.last_quota_remaining != Some(0) {
+            // 用尽：商家端记一次 quota_exhausted（不刷屏）。管理视图（套餐标识、
+            // 总数/已用）只能从客服管理接口拿，这里只看游客同款的 `remaining`。
+            if q.remaining == 0 && self.last_quota_remaining != Some(0) {
                 telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
-                    plan_id: q.plan_id.clone(),
-                    quota_total: q.quota_total,
-                    quota_used: q.quota_used,
+                    plan_id: String::new(),
+                    quota_total: 0,
+                    quota_used: 0,
                 }));
-                applog::info(
-                    "额度",
-                    format!("套餐额度已用尽：{}/{}", q.quota_used, q.quota_total),
-                );
+                applog::info("额度", "免费次数已用完");
             }
-            self.last_quota_remaining = Some(q.quota_remaining);
+            self.last_quota_remaining = Some(q.remaining);
             self.quota = Some(q);
         }
         let now = std::time::Instant::now();
@@ -452,18 +450,12 @@ impl eframe::App for MerchantApp {
                 kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
                 // 第 22 项：剩余额度（服务端计数）。用尽时红色并给出可读提示。
                 if let Some(q) = &self.quota {
-                    let txt = if q.quota_remaining == 0 {
-                        format!(
-                            "本套餐额度已用尽（{}/{}）：可在客服端升级套餐",
-                            q.quota_used, q.quota_total
-                        )
+                    let txt = if q.remaining == 0 {
+                        "剩余次数已用完".to_string()
                     } else {
-                        format!(
-                            "本套餐「{}」剩余额度 {}/{}",
-                            q.plan_id, q.quota_remaining, q.quota_total
-                        )
+                        format!("今天还能问 {} 次", q.remaining)
                     };
-                    let color = if q.quota_remaining == 0 { kit::C_RED } else { kit::C_GREY };
+                    let color = if q.remaining == 0 { kit::C_RED } else { kit::C_GREY };
                     ui.label(RichText::new(txt).size(kit::T_AUX).color(color));
                     ui.add_space(6.0);
                 }

@@ -103,14 +103,21 @@ async fn envelope(req: Request<axum::body::Body>, next: Next) -> Response {
     Response::from_parts(parts, axum::body::Body::from(body))
 }
 
-/// 不做鉴权的探活端点（反向代理 / 桌面端「在线」指示灯用）。
-async fn healthz(State(st): State<ServerState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "ok": true,
-        "service": "sanguai-server",
-        "version": crate::api_contract::API_VERSION,
-        "shops": st.services.list_public_shops().len(),
-    }))
+/// 探活端点：**只对本机回环开放**（反向代理 / 桌面端「在本机自己探活」用）。
+///
+/// 远端调用一律 404 —— 游客端、商家端、客服端都不通过它判在线（各自走鉴权过的
+/// `/v1/ping` 或管理接口），健康检查也不再是任何一端可用的「接口面」。
+/// 响应里只留存活事实，不公开版本、店铺数等部署细节。
+async fn healthz(State(_st): State<ServerState>, req: Request<axum::body::Body>) -> Response {
+    let from_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false);
+    if !from_loopback {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// 访客请求转人工：进内存队列，返回工单。
@@ -251,13 +258,11 @@ async fn chat(
                 quota_total: q.as_ref().map(|v| v.quota_total).unwrap_or(0),
                 quota_used: q.as_ref().map(|v| v.quota_used).unwrap_or(0),
             }));
+            // 只回人话，不回显 `code=40201` —— 客户端靠状态码判断用尽，
+            // 界面上不该出现错误码这类技术信息。
             return Err((
                 StatusCode::PAYMENT_REQUIRED,
-                format!(
-                    "{}（code={}）",
-                    e.message,
-                    crate::api_contract::code::QUOTA_EXHAUSTED
-                ),
+                "今天的免费次数用完了，明天再来吧".to_string(),
             ));
         }
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
@@ -859,9 +864,17 @@ async fn plans_list(State(st): State<ServerState>) -> Json<Vec<crate::api_contra
     Json(st.billing.all_plans())
 }
 
-async fn quota_get(State(st): State<ServerState>) -> Response {
+/// `/v1/quota`：同一路径，按调用身份给不同视图。
+///
+/// * 只有 `X-App-Token`（游客端 / 商家端）→ 只回 `{remaining}`（`VisitorQuotaView`）；
+/// * 带客服 token（管理端）→ 完整的 `QuotaView`（含套餐标识与内部计数）。
+///
+/// 这样游客端「能调用的接口」里根本没有拿到内部计数的路径，而不是靠界面上不显示。
+async fn quota_get(State(st): State<ServerState>, req: Request<axum::body::Body>) -> Response {
+    let is_admin = st.support.verify_token(&support_token(&req)).is_ok();
     match st.billing.quota() {
-        Ok(q) => Json(q).into_response(),
+        Ok(q) if is_admin => Json(q).into_response(),
+        Ok(q) => Json(crate::api_contract::VisitorQuotaView::from(&q)).into_response(),
         Err(e) => api_err(e),
     }
 }
@@ -882,6 +895,20 @@ async fn quota_consume(State(st): State<ServerState>) -> Response {
             api_err(e)
         }
     }
+}
+
+/// 游客端错误文案：只回一句人话。
+///
+/// 外壳仍是 `{code,message,data,request_id}`（由 envelope 统一包），但游客界面
+/// 不该出现 `code=40201`、堆栈、内部诊断信息，所以这里不给 message 拼接码值。
+#[allow(dead_code)]
+fn visitor_err(e: ApiError) -> Response {
+    let msg = if e.code == crate::api_contract::code::QUOTA_EXHAUSTED {
+        "今天的免费次数用完了，明天再来吧".to_string()
+    } else {
+        "刚刚没连上小妖，稍后再试".to_string()
+    };
+    (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), msg).into_response()
 }
 
 async fn create_order(
@@ -995,9 +1022,18 @@ fn business_routes() -> Router<ServerState> {
         .route("/support/login", post(support_login))
         .route("/support/request", post(support_request_handler))
         .route("/visitor/messages", get(visitor_messages))
-        // ---- 计费（22~26 项）：套餐 / 额度 / 订单 ----
-        .route("/plans", get(plans_list))
+        // ---- 额度（22 项）：游客端 / 商家端都走这一条，按调用身份返回不同视图 ----
+        //     同一个路径绝不把套餐标识、总额度、已用计数下发给游客。
         .route("/quota", get(quota_get))
+}
+
+/// 计费管理路由（套餐列表 / 额度消耗 / 下单 / 模拟支付）。
+///
+/// **必须带客服 token**（挂在 [`support_admin_routes`] 下）：
+/// 这些是管理动作，游客端没有调用面，商家端也没有 —— 与「界面不显示」无关。
+fn billing_admin_routes() -> Router<ServerState> {
+    Router::new()
+        .route("/plans", get(plans_list))
         .route("/quota/consume", post(quota_consume))
         .route("/billing/plan", post(change_plan))
         .route("/billing/orders", post(create_order))
@@ -1016,6 +1052,7 @@ fn support_admin_routes() -> Router<ServerState> {
         .route("/support/:session_id", get(support_conversation))
         .route("/support/:session_id/reply", post(support_reply))
         .route("/support/:session_id/close", post(support_close))
+        .merge(billing_admin_routes())
 }
 
 /// 游客/商家转人工：`bot → waiting_human`（走状态机，非法迁移给确定错误码）。
@@ -1147,10 +1184,14 @@ pub async fn serve_with_shutdown_hook(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { bind_error_text(addr, &e).into() })?;
-    println!("sanguai-server 监听 {addr}（健康检查 http://{addr}/healthz）");
-    axum::serve(listener, router(services))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    println!("sanguai-server 监听 {addr}");
+    // ConnectInfo：/healthz 靠它判断「是不是本机」，远端一律 404。
+    axum::serve(
+        listener,
+        router(services).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     println!("sanguai-server 已停止接收请求，正在落盘数据…");
     hook.on_shutdown();
     println!("sanguai-server 数据已落盘，退出。");

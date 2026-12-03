@@ -94,11 +94,15 @@ jobs:
       # 埋点：事件字典（11 个事件名齐全 / snake_case / 字段完整 / 匿名 id 形状）、
       # 有界队列满丢弃计数、写盘失败静默降级、默认关闭只落本地、上传前脱敏规则。
       # 用 pwsh 额外断言「真的跑了且数量够」，防止过滤器写错时 0 个测试也算绿。
+      # `--test-threads=1 --nocapture`：这几个用例会真起写盘线程 / 本地 TCP 服务，
+      # 并发跑时 Windows 上曾整步 45 分钟没有任何输出（run 47114176717 被卡到取消）。
+      # 串行 + 直通输出后，卡在哪个用例一眼能看见；再加 15 分钟硬超时兜底。
       - name: "Unit tests (telemetry - event dict / drop / degrade / redact)"
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $out = cargo test -p sanguai-infrastructure --lib telemetry 2>&1
+          $out = cargo test -p sanguai-infrastructure --lib telemetry -- --test-threads=1 --nocapture 2>&1
           $out | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "telemetry 单测失败（退出码 $LASTEXITCODE）" }
           $txt = $out -join "`n"
@@ -111,10 +115,11 @@ jobs:
       # 验证统一外壳 / 集中错误码 / v1 与 api 双前缀 / healthz / 转人工 / 事件上报 /
       # 端口占用不 panic。feature = http-server。
       - name: Integration tests (API contract, real HTTP server)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $out = cargo test -p sanguai-infrastructure --test api_contract --features http-server 2>&1
+          $out = cargo test -p sanguai-infrastructure --test api_contract --features http-server -- --test-threads=1 --nocapture 2>&1
           $out | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "API 契约集成测试失败（退出码 $LASTEXITCODE）" }
           $txt = $out -join "`n"
@@ -127,16 +132,18 @@ jobs:
       # 非法状态迁移被拒、mock 支付幂等（连打三次只入账一次）、额度用尽错误码、
       # 全链路「游客转人工 → 客服看见 → 回复 → 游客收到」。
       - name: Integration tests (support + billing, real HTTP server)
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $out = cargo test -p sanguai-infrastructure --test support_billing --features http-server 2>&1
+          $out = cargo test -p sanguai-infrastructure --test support_billing --features http-server -- --test-threads=1 --nocapture 2>&1
           $out | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "客服/计费集成测试失败（退出码 $LASTEXITCODE）" }
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 8) { throw "客服/计费测试只跑了 $n 个，少于预期的 8 个" }
+          # 现在文件里共 11 个用例（含本轮新增的「游客端调不到管理接口」「游客白名单」）。
+          if ($n -lt 11) { throw "客服/计费测试只跑了 $n 个，少于预期的 11 个" }
           Write-Host "客服/计费集成测试通过：$n 个"
 
       # 真实运行自检：从分发包里各启动一次四个端（单进程、各自退出），
@@ -374,7 +381,13 @@ jobs:
               printf '2. 本文件夹里的 dll 必须和 %s 放在一起，不要单独拷走 exe。\n' "$app"
               printf '   需要拷给别人时，整个 %s/ 文件夹一起拷。\n' "$dir"
               printf '3. 首次运行若被 SmartScreen 拦截，点「更多信息 -> 仍要运行」。\n'
-              printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
+              if [ "$dir" = visitor ]; then
+                printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置；\n'
+                printf '   只有开发者才需要改地址/token：设环境变量 SANXIAOYAO_DEV=1 启动后，\n'
+                printf '   设置抽屉里才会出现「后台连接」一项。\n\n'
+              else
+                printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
+              fi
               printf '5. 运行日志（出问题时看这里）\n'
               printf '   默认写在 exe 同目录的 logs\\ 文件夹里，例如 logs\\%s-20261203-081500.log\n' "$dir"
               printf '   如果程序被放在只读位置（写不进去），会自动改存到：\n'
@@ -382,8 +395,13 @@ jobs:
               printf '   出问题时，把 logs 文件夹里「最新那个 .log」原样发出来就行，纯文本，记事本能直接打开。\n'
               printf '   双击启动不会弹黑色命令行窗口，这是正常的；日志就在上面那个文件里。\n\n'
               printf '6. 隐私：程序会在 %%APPDATA%%\\SanXiaoYao\\logs\\events-YYYYMMDD.jsonl 记匿名事件日志\n'
-              printf '   （不含聊天原文 / 手机号 / 身份证 / 位置）。默认只存本地、不上报；\n'
-              printf '   设置页「隐私与日志」可关上报、可导出日志。详见 docs/telemetry.md。\n\n'
+              printf '   （不含聊天原文 / 手机号 / 身份证 / 位置）。默认只存本地、不上报。\n'
+              if [ "$dir" = visitor ]; then
+                printf '   游客界面上不显示日志路径与埋点开关；开发者设 SANXIAOYAO_DEV=1 后\n'
+                printf '   才会出现「隐私与日志」（可关上报、可导出）。详见 docs/telemetry.md。\n\n'
+              else
+                printf '   设置页「隐私与日志」可关上报、可导出日志。详见 docs/telemetry.md。\n\n'
+              fi
               printf '%s\n\n' "$body"
               printf '全部四个端：visitor（游客端）、merchant（商家端）、server（后台）、support（客服端）。\n'
             } > "dist/$dir/怎么运行.txt"

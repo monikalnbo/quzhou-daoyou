@@ -88,7 +88,13 @@ fn start_server(tag: &str) -> TestServer {
             .unwrap();
         let _ = room.block_on(async move {
             let listener = tokio::net::TcpListener::bind(&listen).await?;
-            axum::serve(listener, router_with_stores(services, support, billing)).await
+            // /healthz 只对本机回环开放，需要 ConnectInfo；测试探活来自 127.0.0.1。
+            axum::serve(
+                listener,
+                router_with_stores(services, support, billing)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
         });
     });
     let srv = TestServer { addr };
@@ -289,6 +295,9 @@ fn illegal_state_transitions_are_rejected_with_codes() {
 #[test]
 fn mock_pay_is_idempotent_credits_once() {
     let srv = start_server("pay");
+    // 计费管理是管理动作：先拿客服 token（游客端连调用面都没有）。
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
     let (s, v) = post(
         &srv.addr,
         "/v1/billing/orders",
@@ -300,36 +309,59 @@ fn mock_pay_is_idempotent_credits_once() {
     assert_eq!(v["data"]["amount_cents"], 9900);
 
     // 第一次支付：入账。
-    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-pay"), serde_json::json!({}));
+    let (s, v) = post_support(
+        &srv.addr,
+        &format!("/v1/billing/orders/{order}/mock-pay"),
+        &tok,
+        serde_json::json!({}),
+    );
     assert_eq!(s, 200);
     assert_eq!(v["data"]["status"], "paid");
     assert_eq!(v["data"]["credited"], true);
     // 第二、三次：仍然 paid，但 credited=false（幂等，不重复入账）。
     for _ in 0..2 {
-        let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-pay"), serde_json::json!({}));
+        let (s, v) = post_support(
+            &srv.addr,
+            &format!("/v1/billing/orders/{order}/mock-pay"),
+            &tok,
+            serde_json::json!({}),
+        );
         assert_eq!(s, 200);
         assert_eq!(v["data"]["status"], "paid");
         assert_eq!(v["data"]["credited"], false, "重复回调不能再次入账");
     }
-    // 入账后套餐为 pro，额度已重置为 0 已用。
-    let (_, q) = get(&srv.addr, "/v1/quota");
+    // 入账后套餐为 pro，额度已重置为 0 已用（管理视图才看得到内部计数）。
+    let (_, q) = get_support(&srv.addr, "/v1/quota", &tok);
     assert_eq!(q["data"]["plan_id"], "pro");
     assert_eq!(q["data"]["quota_used"], 0);
+    // 游客端同一路径只拿 `{remaining}`：没有套餐标识、总额度、已用计数。
+    let (s, q) = get(&srv.addr, "/v1/quota");
+    assert_eq!(s, 200);
+    assert!(q["data"].get("plan_id").is_none(), "游客端不能看到套餐标识：{q}");
+    assert!(q["data"].get("quota_used").is_none(), "游客端不能看到内部计数：{q}");
+    assert_eq!(q["data"]["remaining"], 2000);
 }
 
 #[test]
 fn quota_exhausted_returns_central_code() {
     let srv = start_server("quota");
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
     // free 上限 20：连消耗 20 次成功，第 21 次 402 + QUOTA_EXHAUSTED。
     for i in 0..20 {
-        let (s, v) = post(&srv.addr, "/v1/quota/consume", serde_json::json!({}));
+        let (s, v) = post_support(&srv.addr, "/v1/quota/consume", &tok, serde_json::json!({}));
         assert_eq!(s, 200, "第 {i} 次消耗失败：{v}");
     }
-    let (s, v) = post(&srv.addr, "/v1/quota/consume", serde_json::json!({}));
+    let (s, v) = post_support(&srv.addr, "/v1/quota/consume", &tok, serde_json::json!({}));
     assert_eq!(s, 402);
     assert_eq!(v["code"], code::QUOTA_EXHAUSTED);
     // UI 能直接读提示。
     assert!(v["message"].as_str().unwrap().contains("额度"));
+    // 游客端查额度：只剩 `{remaining}`，用尽就是 0，且不带内部计数。
+    let (s, q) = get(&srv.addr, "/v1/quota");
+    assert_eq!(s, 200, "{q}");
+    assert_eq!(q["data"]["remaining"], 0);
+    assert!(q["data"].get("quota_used").is_none(), "游客端不该看到内部计数：{q}");
 }
 
 #[test]
@@ -398,9 +430,15 @@ fn full_chain_visitor_handoff_support_reply_visitor_receives() {
 }
 
 #[test]
-fn plans_and_quota_are_visible_from_clients() {
+fn plans_and_quota_are_admin_only() {
     let srv = start_server("plans");
+    // 没有客服 token：游客端 / 商家端都进不去（不是靠界面藏入口）。
     let (s, v) = get(&srv.addr, "/v1/plans");
+    assert_eq!(s, 401, "游客端不能读套餐列表：{v}");
+    assert_eq!(v["code"], code::SUPPORT_TOKEN_INVALID);
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
+    let (s, v) = get_support(&srv.addr, "/v1/plans", &tok);
     assert_eq!(s, 200);
     let plans = v["data"].as_array().unwrap();
     assert!(plans.iter().any(|p| p["plan_id"] == "free"));
@@ -413,19 +451,117 @@ fn plans_and_quota_are_visible_from_clients() {
 #[test]
 fn mock_fail_and_cancel_follow_order_state_machine() {
     let srv = start_server("fail");
-    let (_, v) = post(&srv.addr, "/v1/billing/orders", serde_json::json!({ "plan_id": "pro" }));
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
+    let (_, v) = post_support(
+        &srv.addr,
+        "/v1/billing/orders",
+        &tok,
+        serde_json::json!({ "plan_id": "pro" }),
+    );
     let order = v["data"]["order_id"].as_str().unwrap().to_string();
     // mock-fail 后仍 pending（可重试）。
-    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-fail"), serde_json::json!({}));
+    let (s, v) = post_support(
+        &srv.addr,
+        &format!("/v1/billing/orders/{order}/mock-fail"),
+        &tok,
+        serde_json::json!({}),
+    );
     assert_eq!(s, 200);
     assert_eq!(v["data"]["status"], "pending");
     // 取消 → cancelled；再支付 → 409 非法状态。
-    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/cancel"), serde_json::json!({}));
+    let (s, v) = post_support(
+        &srv.addr,
+        &format!("/v1/billing/orders/{order}/cancel"),
+        &tok,
+        serde_json::json!({}),
+    );
     assert_eq!(s, 200);
     assert_eq!(v["data"]["status"], "cancelled");
-    let (s, v) = post(&srv.addr, &format!("/v1/billing/orders/{order}/mock-pay"), serde_json::json!({}));
+    let (s, v) = post_support(
+        &srv.addr,
+        &format!("/v1/billing/orders/{order}/mock-pay"),
+        &tok,
+        serde_json::json!({}),
+    );
     assert_eq!(s, 409);
     assert_eq!(v["code"], code::ORDER_ILLEGAL_STATE);
+}
+
+/// 游客端只有 `X-App-Token`：客服管理 / 计费管理接口一律 401（确定错误码），
+/// 证明「界面藏入口」不是唯一防线 —— 调用面本身就进不去。
+#[test]
+fn visitor_token_cannot_reach_admin_endpoints() {
+    let srv = start_server("visitor-deny");
+    let cases = [
+        ("GET", "/v1/support/pending"),
+        ("GET", "/v1/support/mine"),
+        ("GET", "/v1/support/sess-x"),
+        ("GET", "/v1/plans"),
+        ("POST", "/v1/quota/consume"),
+        ("POST", "/v1/billing/plan"),
+        ("POST", "/v1/billing/orders"),
+        ("GET", "/v1/billing/orders/o-x"),
+        ("POST", "/v1/billing/orders/o-x/mock-pay"),
+        ("POST", "/v1/billing/orders/o-x/cancel"),
+    ];
+    for (method, path) in cases {
+        let (s, v) = if method == "GET" {
+            get(&srv.addr, path)
+        } else {
+            post(&srv.addr, path, serde_json::json!({}))
+        };
+        assert_eq!(s, 401, "{method} {path} 游客端不应可达：{v}");
+        assert_eq!(v["code"], code::SUPPORT_TOKEN_INVALID, "{method} {path}");
+    }
+
+    // 游客端真正需要的接口照常可用：转人工、轮询回复、查剩余次数。
+    let (s, v) = request_human(&srv.addr, "sess-vd-1", "shop-1");
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = get(&srv.addr, "/v1/visitor/messages?session_key=sess-vd-1&after=0");
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = get(&srv.addr, "/v1/quota");
+    assert_eq!(s, 200, "{v}");
+    assert!(v["data"].get("quota_used").is_none(), "游客端不该看到内部计数：{v}");
+    assert!(v["data"].get("plan_id").is_none(), "游客端不该看到套餐标识：{v}");
+}
+
+/// 游客端调用面 = 白名单（唯一一处在 `VisitorClient::ALLOWED_PATHS`）：
+/// 客服 / 计费 / 健康检查 / 商家管理路径都不在白名单里。
+#[test]
+fn visitor_surface_equals_whitelist() {
+    use sanguai_infrastructure::http_client::VisitorClient;
+    for p in [
+        "/v1/ping",
+        "/v1/chat",
+        "/v1/support/request",
+        "/v1/visitor/messages",
+        "/v1/quota",
+    ] {
+        assert!(VisitorClient::allows_path(p), "白名单漏了 {p}");
+    }
+    for p in [
+        "/healthz",
+        "/v1/support/login",
+        "/v1/support/pending",
+        "/v1/support/mine",
+        "/v1/support/claim",
+        "/v1/support/sess-1/reply",
+        "/v1/plans",
+        "/v1/quota/consume",
+        "/v1/billing/plan",
+        "/v1/billing/orders",
+        "/v1/billing/orders/o-1/mock-pay",
+        "/v1/shops",
+        "/v1/report/weekly",
+        "/v1/events",
+    ] {
+        assert!(!VisitorClient::allows_path(p), "游客端不该有 {p} 这条调用面");
+    }
+    // 查询串不影响判定（增量拉回复带 ?session_key=&after=）。
+    assert!(VisitorClient::allows_path(
+        "/v1/visitor/messages?session_key=s&after=0"
+    ));
 }
 
 /// 待接待列表排序：等得久的在前。这里只做形状断言（CI 时间抖动大，

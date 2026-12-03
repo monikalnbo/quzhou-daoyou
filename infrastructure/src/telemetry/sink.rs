@@ -182,6 +182,23 @@ impl Drop for EventSink {
 fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
     // 目录建不出来就静默降级：下一条写入照样尝试，失败只记数。
     let _ = fs::create_dir_all(&dir);
+    // 连目录本身都不是目录（比如事件目录被指到某个普通文件下面）：
+    // 继续「每条都打开一次必然失败的路径」只会白耗 IO，且 drop 时的 flush
+    // 可能在 CI 上被拖到超时（run 47123485026 卡在埋点单测这一步）。
+    // 直接收摊：后面每条消息都按「写失败」计数 —— 行为不变，只是不再空转。
+    if dir.exists() && !dir.is_dir() {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                Msg::Line(_) => {
+                    shared.write_fails.fetch_add(1, Ordering::Relaxed);
+                }
+                Msg::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+            }
+        }
+        return;
+    }
     let mut cur: Option<(PathBuf, u64)> = None;
     while let Ok(msg) = rx.recv() {
         match msg {
