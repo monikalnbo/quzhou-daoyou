@@ -13,8 +13,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -43,18 +43,18 @@ struct Shared {
     dropped: AtomicU64,
     write_fails: AtomicU64,
     written: AtomicU64,
+    /// 收到「收摊」信号：写入线程每个轮询周期检查一次，队列满也能退出。
+    stopped: AtomicBool,
 }
+
+/// 写入线程的轮询周期：只在「等消息」时用，平时被 `recv` 唤醒不受影响。
+const POLL: Duration = Duration::from_millis(100);
 
 enum Msg {
     Line(String),
     /// 刷盘确认。用 `Sender`（非阻塞）而不是 `SyncSender`：确认通道只带一个
     /// `()`，不需要同步通道的容量语义，也避免 flush 在消费线程卡住时被拖死。
     Flush(Sender<()>),
-    /// 收摊：处理完这条就退出（在 `Drop` 里发，**不能让写入线程无限期等**）。
-    /// 之前只靠「丢掉 `tx` 让 `rx.recv()` 返回 Err 退出」，但 `Drop` 跑的时候
-    /// `tx` 要到字段析构才真正释放，写入线程还在 `recv()` 里等 —— 队列满时
-    /// Windows CI 上直接挂到工作流超时（run 47131617225 卡 15 分钟）。
-    Stop,
 }
 
 /// 事件写入器（持有后台线程）。
@@ -93,6 +93,7 @@ impl EventSink {
             dropped: AtomicU64::new(0),
             write_fails: AtomicU64::new(0),
             written: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         });
         let thread_shared = shared.clone();
         let thread_dir = dir.clone();
@@ -124,6 +125,7 @@ impl EventSink {
                 dropped: AtomicU64::new(0),
                 write_fails: AtomicU64::new(0),
                 written: AtomicU64::new(0),
+                stopped: AtomicBool::new(false),
             }),
             handle: Mutex::new(None),
             dir,
@@ -169,14 +171,19 @@ impl EventSink {
 
     /// 等写入线程把积压写完并退出。
     ///
-    /// 队列满时 `flush` 会直接返回 false（不排队），所以这里先补发 `Stop`：
-    /// `sync_channel` 满了 `try_send` 也送不进去，就用 `send_timeout` 给它
-    /// 最多 2 秒把积压消费掉 —— 这是后台线程，2 秒远小于原来挂死的 15 分钟。
+    /// 不能只靠「丢掉 `tx` 让 `recv()` 返回 Err」：`Drop` 跑的时候 `tx` 要到
+    /// 字段析构才真正释放，而队列满时（`queue_full_drops_and_counts` 用容量 1
+    /// 且没有消费者）任何消息都塞不进去，写入线程会一直卡在 `recv()`，
+    /// Windows CI 上直接挂到工作流超时（run 47131617225，15 分钟零输出）。
+    /// `SyncSender::send_timeout` 是不稳定 API（run 47135474095：E0658）。
+    ///
+    /// 所以：`stopped` 标志 + 写入线程用 `recv_timeout` 轮询（见 [`POLL`]），
+    /// 队列满也能在 ~100ms 内收摊。`flush` 已尽力把队列里的事件写完；
+    /// 队列满时剩下的积压在这里按「丢弃」处理（本来就会在下一个 `try_send`
+    /// 里被丢掉，这里只是提前收摊）。
     pub fn shutdown(&self) {
         self.flush(Duration::from_secs(2));
-        let _ = self
-            .tx
-            .send_timeout(Msg::Stop, Duration::from_secs(2));
+        self.shared.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut g) = self.handle.lock() {
             if let Some(h) = g.take() {
                 let _ = h.join();
@@ -191,6 +198,24 @@ impl Drop for EventSink {
     }
 }
 
+/// 取下一个消息：队列空时最多等 [`POLL`]，顺便检查「收摊」标志。
+///
+/// 用 `recv_timeout` 而不是 `recv`：队列满时信号塞不进来，写入线程
+/// 也能在一个轮询周期内看到 `stopped` 并退出，`join` 不会被拖到超时。
+/// 队列里还剩的事件不再处理：它们本来就会在下一次 `try_send` 时被计入丢弃。
+fn next_msg(rx: &Receiver<Msg>, shared: &Shared) -> Option<Msg> {
+    loop {
+        if shared.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        match rx.recv_timeout(POLL) {
+            Ok(m) => return Some(m),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
     // 目录建不出来就静默降级：下一条写入照样尝试，失败只记数。
     let _ = fs::create_dir_all(&dir);
@@ -199,7 +224,7 @@ fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
     // 可能在 CI 上被拖到超时（run 47123485026 卡在埋点单测这一步）。
     // 直接收摊：后面每条消息都按「写失败」计数 —— 行为不变，只是不再空转。
     if dir.exists() && !dir.is_dir() {
-        while let Ok(msg) = rx.recv() {
+        while let Some(msg) = next_msg(&rx, &shared) {
             match msg {
                 Msg::Line(_) => {
                     shared.write_fails.fetch_add(1, Ordering::Relaxed);
@@ -207,13 +232,12 @@ fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
                 Msg::Flush(ack) => {
                     let _ = ack.send(());
                 }
-                Msg::Stop => break,
             }
         }
         return;
     }
     let mut cur: Option<(PathBuf, u64)> = None;
-    while let Ok(msg) = rx.recv() {
+    while let Some(msg) = next_msg(&rx, &shared) {
         match msg {
             Msg::Line(line) => {
                 let day = day_of(&line).unwrap_or_else(|| chrono::Local::now().format("%Y%m%d").to_string());
@@ -230,8 +254,6 @@ fn writer_loop(dir: PathBuf, rx: Receiver<Msg>, shared: Arc<Shared>) {
             Msg::Flush(ack) => {
                 let _ = ack.send(());
             }
-            // 前面的消息都已按顺序处理完，直接收摊。
-            Msg::Stop => break,
         }
     }
 }
