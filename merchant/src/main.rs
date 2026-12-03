@@ -1,3 +1,7 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+// Windows 上以 GUI 子系统链接：双击运行不弹黑色控制台窗口。
+// 日志走文件（见 infrastructure/src/applog.rs），不需要控制台；
+// 从已有的控制台/CI 启动时，标准输出仍会接过去。
 //! 《三小妖上岗》商家端（商家上下文，sanguai-merchant）。
 //! 只做界面与协议适配：本店客服聊天、雇小妖注册、本店问答管理、本店统计，
 //! 全部走后台 API 且只以本店 shop_id 访问——看不到其他商家的数据

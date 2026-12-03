@@ -1,3 +1,7 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+// Windows 上以 GUI 子系统链接：双击运行不弹黑色控制台窗口。
+// 日志走文件（见 infrastructure/src/applog.rs），不需要控制台；
+// 从已有的控制台/CI 启动时，标准输出仍会接过去。
 //! 《三小妖上岗》游客端（导览上下文，sanguai-visitor）。
 //! 只做界面与协议适配：聊天优先走后台 API；后台连不上时，自动用内嵌知识库
 //! 跑同一套应用层用例（离线模式，界面小字标注）。不含任何商家 / 后台功能。

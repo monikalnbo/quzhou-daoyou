@@ -170,7 +170,8 @@ jobs:
               printf '   默认写在 exe 同目录的 logs\\ 文件夹里，例如 logs\\%s-20261203-081500.log\n' "$dir"
               printf '   如果程序被放在只读位置（写不进去），会自动改存到：\n'
               printf '     %%LOCALAPPDATA%%\\SanXiaoYao\\logs\\\n'
-              printf '   出问题时，把 logs 文件夹里「最新那个 .log」原样发出来就行，纯文本，记事本能直接打开。\n\n'
+              printf '   出问题时，把 logs 文件夹里「最新那个 .log」原样发出来就行，纯文本，记事本能直接打开。\n'
+              printf '   双击启动不会弹黑色命令行窗口，这是正常的；日志就在上面那个文件里。\n\n'
               printf '%s\n\n' "$body"
               printf '全部三个端：visitor（游客端）、merchant（商家端）、server（后台）。\n'
             } > "dist/$dir/怎么运行.txt"
@@ -200,6 +201,27 @@ jobs:
             echo "dist 里混进了 logs/ 或 *.log，必须排除"
             exit 1
           fi
+          # 不许弹黑色控制台窗口：从 PE 头直接读，exe 必须是 GUI 子系统（2），
+          # 且不得导入 GetConsoleWindow / AllocConsole 这类控制台 API。
+          python3 - <<'PYCHECK'
+          import glob, struct, sys
+          bad = []
+          for p in sorted(glob.glob("dist/*/*.exe")):
+              d = open(p, "rb").read()
+              pe = struct.unpack_from("<I", d, 0x3c)[0]
+              subsystem = struct.unpack_from("<H", d, pe + 24 + 68)[0]
+              print(f"  {p}: subsystem={subsystem} ({'GUI' if subsystem == 2 else 'CONSOLE' if subsystem == 3 else '?'})")
+              if subsystem != 2:
+                  bad.append(f"{p} 不是 GUI 子系统，双击会弹控制台")
+              for api in (b"GetConsoleWindow", b"AllocConsole", b"AttachConsole"):
+                  if api in d:
+                      bad.append(f"{p} 引用了控制台 API {api.decode()}")
+              if len(glob.glob(p.rsplit('/', 1)[0] + "/std-*.dll")) != 1:
+                  bad.append(f"{p} 所在文件夹 std dll 数量异常")
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          PYCHECK
           echo "---- dist ----"
           find dist -maxdepth 2 -type f | sort
           echo "---- 顶层 ----"

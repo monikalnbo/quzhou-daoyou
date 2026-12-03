@@ -1,3 +1,7 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+// Windows 上以 GUI 子系统链接：双击运行不弹黑色控制台窗口。
+// 日志走文件（见 infrastructure/src/applog.rs），不需要控制台；
+// 从已有的控制台/CI 启动时，标准输出仍会接过去。
 //! 《三小妖上岗》后台端（平台上下文，sanguai-server）。
 //! 接口层职责：协议适配与界面——HTTP API 由基础设施层提供、用例由应用层编排、
 //! 本文件只负责组装与管理窗口，不直接碰 sled / HTTP 细节。
