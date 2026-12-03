@@ -627,13 +627,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # 先按 workspace 的唯一定义（server 依赖启用了 http-server）把三层 dll
-          # 和全部 exe 一次性编好，保证 dist 里 server 用的 dll 就是这份。
+          # 按 workspace 的唯一定义（server 依赖启用了 http-server）把三层 dll、
+          # 四个 GUI exe 和 chain_probe **一次**编好：同一条命令 = 同一套特性，
+          # dll 只有一份。**不要**再单独 `-p sanguai-infrastructure --bin chain_probe`，
+          # 那会按默认特性（没有 http-server）重编 dll，把 server 需要的那份冲掉。
           cargo build --release --workspace
           if ($LASTEXITCODE -ne 0) { throw "workspace 重编失败（退出码 $LASTEXITCODE）" }
-          # 再单独编探针（此时 Cargo 复用上面那份带 http-server 的 dll，不会再甩掉 axum）。
-          cargo build -p sanguai-infrastructure --release --bin chain_probe
-          if ($LASTEXITCODE -ne 0) { throw "chain_probe 编译失败（退出码 $LASTEXITCODE）" }
+          if (-not (Test-Path "target/release/chain_probe.exe")) {
+            throw "workspace 重编后没有 chain_probe.exe（bin 目标没被 workspace 构建带上？）"
+          }
 
           # 用刚编出来的 dll 刷新分发包，探针和 server 才能共用同一份 ABI。
           foreach ($d in @("visitor", "merchant", "server", "support")) {
