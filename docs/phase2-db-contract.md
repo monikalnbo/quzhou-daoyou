@@ -138,21 +138,21 @@ pub struct ChatSession {
     pub id: String,            // sess-{ms:x}-{seq:x}
     pub channel: String,       // visitor | shop
     pub device_id: String,
-    pub shop_id: Option<String>, // 请求所带店铺；纯导览（未带店铺）为 None
+    pub shop_id: Option<String>, // 请求所带店铺原样值；未带店铺为 None（空白串会原样保留）
     pub monster: String,       // dujiao | baibu | yaguai
     pub started_at_ms: i64,
     pub last_active_ms: i64,
-    pub turn_count: u64,
+    pub turn_count: u64,       // 含首次提问；复用时 +1
     pub closed: bool,
-    pub day: String,           // %Y-%m-%d
+    pub day: String,           // %Y-%m-%d（本地时区）
 }
 
 pub struct SessionStart {
-    pub channel: String,
-    pub device_id: String,     // 空则仓储生成 dev-*
-    pub shop_id: Option<String>,
-    pub monster: String,       // 空则店铺小妖 / dujiao
-    pub device_name: String,
+    pub channel: String,       // visitor | shop；空则 visitor
+    pub device_id: String,     // 空则仓储生成 dev-*（每次新生成 = 每次新会话）
+    pub shop_id: Option<String>, // 参与复用键的原样值；咨询记录侧空白串会被归为 None
+    pub monster: String,       // 空则店铺小妖 / dujiao；非空时参与复用键
+    pub device_name: String,   // 空则不覆盖设备已有名
 }
 
 pub struct SessionQuery {
@@ -174,18 +174,27 @@ pub trait SessionRepository: Send + Sync {
 }
 ```
 
-`start_or_resume` 语义：同 `device_id + channel + shop_id + day + monster` 且未关闭 → 复用
-（`turn_count += 1`、刷新 `last_active_ms`）；否则新建。小妖优先级：
-入参 `monster` > 店铺配置 `Shop.monster` > `dujiao`（店铺 id 不存在时也回退 `dujiao`，
-真正的「店铺不存在」`NotFound` 由应用层 `ask_shop_session` 返回）。
+`start_or_resume` 语义（以 `infrastructure/src/sled_store.rs` / `embedded.rs` 实现为准）：
+过滤条件为 **未关闭 + `device_id`（trim 后）+ `channel`（trim 后）+ `shop_id`（原样比较）
++ `day`（本地时区 `%Y-%m-%d`）+ 小妖条件**，命中则复用（`turn_count += 1`、刷新
+`last_active_ms`，并把 `monster` 刷成本次解析值）；否则新建（`turn_count = 1`）。
+小妖优先级：入参 `monster`（trim 后）> 店铺配置 `Shop.monster` > `dujiao`（店铺 id 不存在
+时也回退 `dujiao`，真正的「店铺不存在」`NotFound` 由应用层 `ask_shop_session` 返回，空白
+`shop_id` 的 shop 请求为 `InvalidInput`）。未知小妖 → `InvalidInput`。
 
 会话归属按小妖区分（2026-12-03 修正）：
 - **入参 `monster` 非空**（游客在头像台切了某只小妖，或商家端指定）：`monster` 参与复用键，
-  **换小妖即开新会话**，会话 id 随之改变；
+  **换小妖即开新会话**，会话 id 随之改变；切回旧小妖时，若那段旧会话仍未关闭且仍是当天，
+  会复用**旧会话**（不是再开一段，`turn_count` 继续累加）。
 - **入参 `monster` 为空**（旧客户端未带小妖）：不参与复用键，按上面的优先级解析出实际小妖后
   照旧按「设备·渠道·店铺·天」复用（结果与店铺配置一致）；
 - 因此同一小妖 · 同设备 · 同渠道 · 同店铺 · 当天仍只有一段活跃会话（不会退化成一问一段），
   不同小妖各自一段。`close` 幂等；关闭后再 `start_or_resume` 会新建会话。
+
+`shop_id` 比较是**原样 `Option<String>` 比较**：`None` 与 `Some("   ")`（空白串）是两把
+不同的复用键，会各开一段会话；空白串只在下游咨询记录 / 统计里被当作「无店铺」（见 §4.5）。
+设备 `device_id` 为空时每次调用都会生成新的 `dev-*`，等于每次都开新会话，调用方必须自行
+持久化 `device_id`。
 
 `SledPlatformStore` 的实现位置：`infrastructure/src/sled_store.rs`（`impl SessionRepository`）。
 `OfflineStore`（`embedded.rs`）提供内存等价实现（会话仅存内存，进程退出即失）。
@@ -425,13 +434,23 @@ impl SanGuaiServices {
 `weekly_report()` / `weekly_items()` 的样例回退规则：窗口内真实咨询为 0 且未带
 店铺/小妖过滤时，才回退阶段 1 的样例条目（`asked = 0`），避免把样例误当某店真实数据。
 
-游客会话的店铺归属（2026-12-03 修正）：`ask_visitor_session` 把入参 `SessionStart.shop_id`
-原样落到**会话与咨询记录**（`ChatSession.shop_id` / `ConsultationRecord.shop_id`）；
-只有 `shop_id` 缺失或为空白串时才记 `null`（纯导览），**不强制必填**、不影响提问。
-因此游客在某店铺（游客端配置 / 自动发现所选店铺）提问时，该店按店铺筛选的周报
-（`weekly_aggregate(shop_id)`）与今日统计（`today_shop_total`）能看到这条咨询。
-并非调用方 `ask_visitor_session` 的旧行为——旧实现在应用层把 `shop_id` 写死为 `None`，
-导致游客咨询永远归到 `(null)` 桶。
+游客会话的店铺归属（2026-12-03 修正，以代码为准）：
+
+- `ask_visitor_session` 先做 `shop_id.clone().filter(|s| !s.trim().is_empty())` 得到
+  「有效店铺」，再交给 `ask_session`：
+  - **咨询记录**（`ConsultationRecord.shop_id`）与周报 / 今日统计用的是这个有效店铺：
+    缺失、`null`、空白串一律落 `None`（纯导览，统计进 `shop_id: null` 桶）；
+  - **会话**（`ChatSession.shop_id`）由仓储 `start_or_resume` 落的是
+    `SessionStart.shop_id` **原样值**，所以显式传空白串时会话里会保留 `"   "`；
+  - **设备**（`DeviceProfile.shop_id`）同样保留注册时传入的原样值。
+- 传了非空白 `shop_id`（游客端配置 / 自动发现所选店铺）：咨询记录、会话都落该店，该店按
+  店铺筛选的周报（`weekly_aggregate(shop_id)`）与今日统计（`today_shop_total`）能看到这条咨询。
+- 不传 / 传 `null` / 传空白串：**不强制必填**、照常提问与回答，咨询记录记 `null`。
+- 旧行为（本次修复前）：应用层把游客咨询的 `shop_id` 写死为 `None`，导致游客咨询永远归到
+  `(null)` 桶，按店铺筛选的周报 / 今日统计恒为 0。
+
+> 易错项：不要把「空白串」当成规范用法——会话键与设备档案会保留空白串（见 §4.1），
+> 它只会在咨询统计侧被归为无店铺。客户端要么不传 `shop_id`，要么传真实店铺 id。
 
 ### 4.6 HTTP 接口（`infrastructure/src/http_server.rs`）
 
@@ -457,13 +476,24 @@ impl SanGuaiServices {
 | GET | `/api/discovery/info` | — | `DiscoveryInfo{server_id,shops}` |
 | GET | `/api/storage/info` | — | `SchemaInfo` |
 
-`POST /api/chat` 兼容行为：
-- 不带 `device_id` / `session_id`：走阶段 1 用例（`ask_visitor` / `ask_shop`），响应
-  `session_id` 为 `null`；旧客户端零改动。
-- 带了任一个：走会话用例（自动开始/恢复会话、登记设备、记录咨询并回填
-  `session_id` 与 `topic`）；只给 `session_id` 时用会话里的设备/店铺/小妖补全入参。
-- 游客（`context=visitor`）显式带 `shop_id`：落到会话与咨询记录（`shop_id` 可空不强制）；
+`POST /api/chat` 兼容行为（`infrastructure/src/http_server.rs` 的 `chat` 处理）：
+- `device_id` 与 `session_id` 都为空（含只传空白串）：走阶段 1 用例（`ask_visitor` /
+  `ask_shop`），**不建会话**，响应 `session_id` 为 `null`；旧客户端零改动。
+- 带了任一个非空：走会话用例（自动开始/恢复会话、登记设备、记录咨询并回填
+  `session_id` 与 `topic`）。
+- `session_id` 非空时，先按 id 查旧会话，**只补空缺**：`device_id` 为空补旧会话的、
+  `shop_id` 为 `None` 补旧会话的、`monster` 为空补旧会话的、`channel` 为空补旧会话的；
+  显式传入的值优先，不会被旧会话覆盖。
+- 由此有两种均可的客户端用法：① 只持续传 `session_id`，让服务端补全设备/店铺/小妖；
+  ② 同时传 `device_id` + 当前小妖 + 店铺，由服务端按 §4.1 的复用键决定复用还是新开。
+  两种方式下，**以响应里的 `session_id` 为准**更新本地保存值。
+- 游客（`context=visitor`）显式带 `shop_id`：会话 / 咨询记录的落库差异见 §4.5；
   `monster` 非空时参与会话归属，换小妖即换会话（见 §4.1）。
+- 反例（不要这样用）：客户端先 `DELETE /api/sessions/:old` 关闭旧会话，紧接着仍拿
+  `:old` 当 `session_id` 发问。旧会话已关闭，`start_or_resume` 不会复用它，但补全逻辑仍会
+  把旧会话的 `monster` 填进来，结果是在同设备同店铺同小妖下**新开一段会话**：`turn_count`
+  从 1 重新计，统计里的 `sessions` 被放大。切小妖只需换 `monster`（或只带旧 `session_id`
+  不换小妖），无需也不应先 DELETE。
 
 ---
 
@@ -656,7 +686,16 @@ weekly_aggregate / query_consultations / schema_info / server_id`。
    `device_id + device_name`，从响应取 `session_id` 继续会话。
 3. 头像台切小妖：下一步提问直接换 `monster`；**换小妖会开新会话**（会话 id 变化），
    同一小妖连续提问按 `device + channel + shop + day + monster` 自动复用，无需手动开
-   新会话；客户端以响应里的 `session_id` 为准即可。
-4. 统计面板：`GET /api/report/aggregate?days=7`（按店铺看 `shops[]`，按主题看
-   `topics[]`，按时间窗传 `from_ms/to_ms`）。
-5. 会话/设备调试页：`GET /api/sessions`、`GET /api/devices`。
+   新会话；客户端以响应里的 `session_id` 为准即可。**不要**在切小妖时先
+   `DELETE /api/sessions/:id` 再把旧 id 传回去——旧会话关闭后服务端会新开一段，导致
+   `turn_count` 归 1、统计 `sessions` 被放大（见 §4.6 反例）。旧会话保留在库里可查，
+   本来就是按小妖分段的预期形状。
+4. 店铺归属：游客选中店铺后，提问带真实 `shop_id`（不要传空白串）；该店周报与今日统计
+   才能看到这条咨询（见 §4.5）。不选店铺就不传，不影响提问，统计进 `shop_id: null` 桶。
+5. 统计面板：`GET /api/report/aggregate?days=7`（按店铺看 `shops[]`，按主题看
+   `topics[]`，按时间窗传 `from_ms/to_ms`）。注意 `GET /api/stats/today` 的 `total`
+   恒为全站今日总数，`shop_id` 只作用于 `by_monster` 与 `shop_total`（见 §4.6）。
+6. 会话/设备调试页：`GET /api/sessions`、`GET /api/devices`。列表类接口都有默认条数/上限：
+   会话列表 `limit` 默认 100、上限 1000；咨询检索 `limit` 默认 200、上限 5000；
+   阶段 1 的 `chatlog:<day>` 每日最多保留 200 条（`LEGACY_LOG_CAP`）。传超限值会被截到上限，
+   不会报错。
