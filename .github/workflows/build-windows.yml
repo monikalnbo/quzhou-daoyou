@@ -126,6 +126,8 @@ jobs:
           $t2 = Get-Content $l2.FullName -Raw
           if ($t2 -notmatch "程序异常退出" -or $t2 -notmatch "出错位置") { throw "panic 没有写进日志" }
           Write-Host "panic 日志已写入：$($l2.Name)"
+          Write-Host "---- panic 日志前 12 行（真实落盘内容）----"
+          Get-Content $l2.FullName -TotalCount 12
 
           # 自检产生的 logs 不能进包。
           Get-ChildItem dist -Directory | ForEach-Object {
