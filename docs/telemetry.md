@@ -36,7 +36,7 @@
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `event` | string | 事件名，snake_case，取值见第 3 节，只能是枚举里的 11 个之一 |
+| `event` | string | 事件名，snake_case，取值见第 3 节，只能是枚举里的 19 个之一 |
 | `ts` | int | UTC 毫秒时间戳 |
 | `session_id` | string | 本次运行的匿名会话 id |
 | `user_pseudo_id` | string | 本地生成的匿名 UUID（36 字符） |

@@ -1458,7 +1458,8 @@ impl VisitorApp {
                     RichText::new(if self.thinking {
                         format!("{} 正回着上一条，说完再问。", monster_by_id(&self.cur).name)
                     } else if self.input_offline() {
-                        "当前连不上后台，这里的快捷问也发不出去。".to_string()
+                        // 游客不该看到「后台」这种技术词。
+                        "当前连不上，这里的快捷问也发不出去。".to_string()
                     } else {
                         format!("问{}点什么，发送后回到对话区。", monster_by_id(&self.cur).name)
                     })
