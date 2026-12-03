@@ -76,7 +76,7 @@
 | 条目 | 状态 | 证据 | 怎么自己验 |
 | --- | --- | --- | --- |
 | 只保留头像台 / 聊天区 / 输入框 / 必要的状态与额度提示 | 做到 | `visitor/src/main.rs`：历史栏 `SidePanel("visitor-history")`、头像台 `kit::avatar_header`（`visitor-top` 面板内）、聊天区 `CentralPanel` → `kit::chat_history`、输入框 `TopBottomPanel("visitor-compose")` → `kit::chat_compose`；状态/额度在页眉右侧 | 双击 `visitor\sanguai-visitor.exe`，界面上从上到下就是：历史按钮、名字与状态、头像台、聊天气泡、输入框 |
-| 不出现套餐 / 价格 / 充值 / 会员 | 做到 | 源码里 `充值 / 会员 / 价格 / 专业版` 命中 0 处；`套餐` 只在页眉那行注释里出现（UI 不渲染） | 自己看界面：没有任何价格、套餐、购买入口 |
+| 不出现套餐 / 价格 / 充值 / 会员 | 做到 | 源码里 `充值 / 会员 / 价格 / 专业版` 命中 0 处；`套餐` 只在 `:1781` 一句注释里出现（UI 不渲染） | 自己看界面：没有任何价格、套餐、购买入口 |
 | 不出现客服工作台 / 工单 | 做到 | 源码 `工单 / support/pending` 命中 0 处 | 界面上没有「工单」「待接待」这些词 |
 | 不出现商家管理项 | 做到 | 游客端只有 `VisitorClient` 那 5 个接口（`http_client.rs:318`） | 游客端界面上没有店铺、商品、报表 |
 | 不出现健康检查 / 接口调试 | 做到 | `healthz` 在游客端源码命中 0 处；`/healthz` 也不在白名单里；抽屉里**没有**任何「测试连接」控件（连接表单已整段删除，不是门控） | 界面上没有「检查后台」「测试连接」之类按钮，任何环境变量都变不出来 |
@@ -84,30 +84,58 @@
 | 不出现开发者区块（不是灰掉/折叠/门控，而是不渲染） | 做到 | 连接表单（原 `if self.dev_mode` 段）已从源码**整体删除**；`dev_mode` 字段与 `SANXIAOYAO_DEV` 读取一并删除，源码里已无 `dev_mode` / `SANXIAOYAO_DEV` | 用 `set SANXIAOYAO_DEV=1` 再启动，抽屉里也不会出现「后台连接」或日志目录 |
 | 不出现端口号 / 接口地址 / request_id / 日志路径 | 做到 | 抽屉里不再渲染 `telemetry::sink::default_dir()` 路径；`token` 表单已删除；源码 `8642 / request_id / http://` 仅出现在网络层（`conn()` 等），不出现在任何 UI 文案 | 界面上（含错误提示）搜不到 `8642`、`http://` 或 `%APPDATA%` |
 | 游客端接口收窄到 5 条白名单，且真访问不到管理接口 | 做到 | `http_client.rs:318 ALLOWED_PATHS`（5 条）；`:334 assert_whitelisted`；用例 `visitor_token_cannot_reach_admin_endpoints`（10 个管理端点全 401+40103）、`visitor_surface_equals_whitelist` | 看 `Integration tests (support + billing)` 里这两条通过 |
-| `/v1/quota` 对游客只回 `remaining`，不泄露已用次数与套餐 | 做到 | `api_contract.rs:564 VisitorQuotaView`（唯一字段 `remaining`）；`http_server.rs:873 quota_get` 按 token 分叉 | 浏览器带 `X-App-Token: sanguai-demo` 开 `/v1/quota`，`data` 里只有 `remaining` |
-| 额度用尽不绕过计费 | 做到 | `visitor/src/main.rs:811` 只提示一句人话，不再切离线知识库 | 把额度聊完，看到提示后继续发还是同样的提示，不会「绕过」得到回答 |
+| `/v1/quota` 对游客只回 `remaining`，不泄露已用次数与套餐 | 做到 | `api_contract.rs:564 VisitorQuotaView`（唯一字段 `remaining`）；`http_server.rs:875 quota_get` 按 token 分叉 | 浏览器带 `X-App-Token: sanguai-demo` 开 `/v1/quota`，`data` 里只有 `remaining` |
+| 额度用尽不绕过计费 | 做到 | `visitor/src/main.rs:805` 只提示一句人话，不再切离线知识库 | 把额度聊完，看到提示后继续发还是同样的提示，不会「绕过」得到回答 |
 
 游客端没有开发者模式：源码里没有 `dev_mode` 字段，也不读 `SANXIAOYAO_DEV`。
 设置抽屉固定只有「小妖 / 找小妖问问 / 通用 / 隐私与日志」四组，连接表单与日志目录
 路径都不渲染。日志需要人工排查时，直接看 `%APPDATA%\SanXiaoYao\logs\`。
 
+### 游客端现在到底画了哪些区块（逐个，对应 `visitor/src/main.rs`）
+
+| # | 区块 | 位置 | 说明 |
+| --- | --- | --- | --- |
+| 1 | 左侧对话历史栏 `SidePanel::left("visitor-history")` | `:1705`，列表 `kit::history_panel` `:1731` | 宽窗口常驻，`‹` 折叠；窄窗口走 `:1923` 的浮层 |
+| 2 | 顶栏 `TopBottomPanel::top("visitor-top")` | `:1744` | 页眉「三小妖上岗」+ `☰ 历史`、状态「暂时连不上 / 离线模式」、剩余次数 `:1786`、「游客端 · 导览」`:1791` |
+| 3 | 头像台 `kit::avatar_header` | `:1797` | 圆头像 + 名字 + 状态，已验收体验，未改 |
+| 4 | 底部输入区 `TopBottomPanel::bottom("visitor-compose")` | `:1807` → `kit::chat_compose` `:1827` | 输入框 / 发送 / 讲个故事 / 打卡线 |
+| 5 | 消息流 `CentralPanel` | `:1856` → `kit::chat_history` `:1868`，空态 `kit::empty_state` `:1866` | 气泡 + 「人工客服」标签 |
+| 6 | 右下角设置按钮 `kit::settings_fab` | `:1991` | 打开抽屉 |
+| 7 | 首次引导层 `fn guide` | `:2052` | 只在首次打开出现一次，三只小妖三张卡 |
+| 8 | 抽屉 `fn drawer` | `:1349` | 见下 8.1~8.4 |
+
+抽屉四组（`fn drawer`）：
+
+| 组 | 行号 | 内容 |
+| --- | --- | --- |
+| ① 小妖 | `:1381` | 选小妖（一行一只，点头像/整行切换） |
+| ② 找小妖问问 | `:1449` | 3 条快捷问 + 自由输入 + 发送 / 讲个故事 / 打卡线 |
+| ③ 通用 | `:1549` | 音量 `:1551`、动画 `:1569` |
+| ④ 隐私与日志 | `:1587` | 上传使用数据开关 `:1589`（默认关）、隐私说明 `:1599`、事件日志导出 `:1609`、版本信息 `:1630` |
+| 底部 | `:1641` | 清空当前对话 / 清空全部历史 |
+
+**不存在**（源码里连渲染代码都没有，不是灰掉或门控）：后台连接表单（地址 / token）、
+事件日志目录路径、健康检查 / 测试连接、套餐 / 计费 / 额度明细 / 账单、工单 / 待接待队列、
+商家会话列表、开发者调试区块、`request_id` / 端口号等运维信息。
+
 ---
 
 ## 四、artifacts 真实目录树
 
-来自 run **47151770782**（提交 `7e956e8`，结论 **success**，24 个步骤全绿，含上传 artifact）的
-`SanXiaoYao-Windows` artifact，解压后逐项 `find`/`ls` 的**真实结果**（本地证据文件：
-`evidence/artifact-tree-47151770782.txt`、`evidence/run-47151770782-full.log`；
-更早一次同结构全绿运行的完整列表见 `evidence/artifact-tree-47147918844.txt`）。
+来自 run **47154847704**（提交 `b6d48d2`，游客端区块收窄后的定稿，结论 **success**，
+24 个步骤全绿，含上传 artifact）的 `SanXiaoYao-Windows` artifact，解压后逐项
+`find`/`ls` 的**真实结果**（本地证据文件：`evidence/artifact-tree-47154847704.txt`、
+`evidence/run-47154847704-full.log`；更早的全绿运行见
+`evidence/artifact-tree-47151770782.txt`、`evidence/artifact-tree-47147918844.txt`）。
 
 ```
 SanXiaoYao-Windows/
-├── visitor/     sanguai-visitor.exe   30352384 B
+├── visitor/     sanguai-visitor.exe   30342144 B
 │                sanguai_domain.dll     2006528 B
 │                sanguai_application.dll  111104 B
 │                sanguai_infrastructure.dll 13277184 B
 │                std-1f187c4060916d30.dll  863744 B
-│                怎么运行.txt             1717 B
+│                怎么运行.txt             1614 B
 ├── merchant/    sanguai-merchant.exe + 同四件 dll + 怎么运行.txt
 ├── server/      sanguai-server.exe   + 同四件 dll + 怎么运行.txt
 ├── support/     sanguai-support.exe  + 同四件 dll + 怎么运行.txt
@@ -120,13 +148,13 @@ SanXiaoYao-Windows/
 - 四个 exe 的 PE `subsystem=2`（GUI，双击不弹黑窗），PE machine=`0x8664`（x86-64）。
 - 每个子文件夹里各自带 **3 个业务 dll + 1 个 `std-<hash>.dll`**，且 exe 导入表点名的
   那份 std dll 名字对得上（工作流 `Stage distribution files` 硬校验）。
-- 共 **94 个文件**、解压后约 **188 MB**（run 47151770782 实测）。
+- 共 **94 个文件**、解压后约 **188 MB**（run 47154847704 实测）。
 - **分发包已无 CI 运行残留**：这份包里 `visitor/` 下**没有** `logs/`、`*.log`、
   `sanguai_*_db`（本地 `find` 命中 0 条）。早期 run 47147918844 的包曾混进
   自检产生的 `sanguai_visitor_db/`，提交 `02d9ca7` 新增 `Strip CI run state from dist`
-  步骤显式删除并列入自检黑名单；run 47151770782 第 18 步输出
+  步骤显式删除并列入自检黑名单；run 47154847704 第 18 步输出
   `dist/visitor/sanguai_visitor_db` → `==== dist 已清理：无 logs / *.log / sanguai_*_db ====`，
-  整次运行 `completed success`。**明天演示请下载 47151770782 这一包。**
+  整次运行 `completed success`。**明天演示请下载 47154847704 这一包。**
 
 ---
 
@@ -135,7 +163,7 @@ SanXiaoYao-Windows/
 ### 1. 下载安装包
 
 1. 浏览器打开 `https://github.com/monikalnbo/quzhou-daoyou/actions`。
-2. 点最新一次带绿色对勾的 `Build Windows`（**run 47151770782**，提交 `7e956e8`，`completed success`）。
+2. 点最新一次带绿色对勾的 `Build Windows`（**run 47154847704**，提交 `b6d48d2`，`completed success`）。
 3. 页面拉到最下面 **Artifacts** → 点 **SanXiaoYao-Windows** 下载。
 4. 解压到全英文无空格路径，例如 `D:\sanxiaoyao`（必须整个压缩包解压，不要只拖 exe）。
 
@@ -215,5 +243,7 @@ SanXiaoYao-Windows\
 | 47147176251 | 2023231 | ❌ 第 19 步：业务 dll 检查找错位置（查到 dist 根目录） |
 | 47147918844 | c001226 | ✅ success：20 个步骤全绿，产出 artifact（该包 `visitor/` 里混了 `sanguai_visitor_db/`，已由 02d9ca7 修掉） |
 | 47149424418 | 02d9ca7 | ✅ success：24 个步骤全绿，第 18 步 `Strip CI run state from dist` 通过，artifact 94 文件、无残留 |
-| **47151770782** | **7e956e8** | ✅ **success：24 个步骤全绿（`completed success`），非绿步骤 0 个；telemetry 单测 25（含 `queue_full_drops_and_counts ... ok`）、契约 6（含 `busy_port_error_is_readable_not_panicking`）、客服/计费 11；四个 exe 均 subsystem=2；artifact 94 文件、无 logs/*.log/sanguai_*_db。本文第四节即此包，明天演示用它** |
+| 47151770782 | 7e956e8 | ✅ success：24 个步骤全绿；telemetry 单测 25（含 `queue_full_drops_and_counts ... ok`）、契约 6、客服/计费 11；artifact 94 文件、无残留 |
+| 47154726263 | 3d33e38 | ✅ success：游客端删除开发者区块后的第一次全绿，24 个步骤非绿 0（此提交只多一处注释，被 b6d48d2 取代） |
+| **47154847704** | **b6d48d2** | ✅ **success：24 个步骤全绿（`completed success`），非绿步骤 0 个；telemetry 单测 25（含 `queue_full_drops_and_counts ... ok`）、契约 6（含 `busy_port_error_is_readable_not_panicking`）、客服/计费 11；四个 exe 均 subsystem=2；artifact 94 文件、无 logs/*.log/sanguai_*_db。`visitor/怎么运行.txt` 已无 `SANXIAOYAO_DEV` / 「后台连接」字样。本文第四节即此包，明天演示用它** |
 | 47138055625 / 47139589067 / 47140742182 / 47142730657 / 47143844145 / 47144696080 | — | ❌ 失败，逐条原因见验收报告「六、运行记录」 |
