@@ -345,7 +345,12 @@ jobs:
           $env:SANGUAI_PORT = "$port"
 
           Write-Host "==== 启动 dist/server/sanguai-server.exe（--headless，端口 $port） ===="
-          $srv = Start-Process -FilePath ".\sanguai-server.exe" -WorkingDirectory (Resolve-Path "dist/server").Path -ArgumentList "--headless" -PassThru -NoNewWindow
+          # FilePath 必须用绝对路径：Start-Process 按「当前目录」解析相对路径，
+          # 不按 -WorkingDirectory（run 47162631092 就是在这里红的）。
+          $srvDir = (Resolve-Path "dist/server").Path
+          $srvExe = Join-Path $srvDir "sanguai-server.exe"
+          if (-not (Test-Path $srvExe)) { throw "找不到分发包里的 server：$srvExe" }
+          $srv = Start-Process -FilePath $srvExe -WorkingDirectory $srvDir -ArgumentList "--headless" -PassThru -NoNewWindow
           $deadline = (Get-Date).AddSeconds(30)
           $ready = $false
           while ((Get-Date) -lt $deadline) {
