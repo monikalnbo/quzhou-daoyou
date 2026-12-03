@@ -81,7 +81,7 @@
 | 不出现商家管理项 | 做到 | 游客端只有 `VisitorClient` 那 5 个接口（`http_client.rs:318`） | 游客端界面上没有店铺、商品、报表 |
 | 不出现健康检查 / 接口调试 | 做到 | `healthz` 在游客端源码命中 0 处；`/healthz` 也不在白名单里；抽屉里**没有**任何「测试连接」控件（连接表单已整段删除，不是门控） | 界面上没有「检查后台」「测试连接」之类按钮，任何环境变量都变不出来 |
 | 游客端只有上报开关 + 隐私说明 + 版本信息 | 做到 | `visitor/src/main.rs` `fn drawer` 的「隐私与日志」组：`上传使用数据` 开关、隐私说明一句、`事件日志 · 导出`、`版本 v… · 游客端` | 双击打开 → 右下角设置 → 「隐私与日志」里就这四项 |
-| 不出现开发者区块（不是灰掉/折叠/门控，而是不渲染） | 做到 | 连接表单（原 `if self.dev_mode` 段）已从源码**整体删除**；`dev_mode` 字段与 `SANXIAOYAO_DEV` 读取一并删除，源码里已无 `dev_mode` / `SANXIAOYAO_DEV` | 用 `set SANXIAOYAO_DEV=1` 再启动，抽屉里也不会出现「后台连接」或日志目录 |
+| 不出现开发者区块（不是灰掉/折叠/门控，而是不渲染） | 做到 | 连接表单（原 `if self.dev_mode` 段）已从源码**整体删除**；`dev_mode` 字段与 `SANXIAOYAO_DEV` 读取一并删除（`grep dev_mode` 命中 0；`SANXIAOYAO_DEV` 只剩模块注释 `:275` 里一句「不渲染…之类的开关」，无任何读取或 UI） | 用 `set SANXIAOYAO_DEV=1` 再启动，抽屉里也不会出现「后台连接」或日志目录 |
 | 不出现端口号 / 接口地址 / request_id / 日志路径 | 做到 | 抽屉里不再渲染 `telemetry::sink::default_dir()` 路径；`token` 表单已删除；源码 `8642 / request_id / http://` 仅出现在网络层（`conn()` 等），不出现在任何 UI 文案 | 界面上（含错误提示）搜不到 `8642`、`http://` 或 `%APPDATA%` |
 | 游客端接口收窄到 5 条白名单，且真访问不到管理接口 | 做到 | `http_client.rs:318 ALLOWED_PATHS`（5 条）；`:334 assert_whitelisted`；用例 `visitor_token_cannot_reach_admin_endpoints`（10 个管理端点全 401+40103）、`visitor_surface_equals_whitelist` | 看 `Integration tests (support + billing)` 里这两条通过 |
 | `/v1/quota` 对游客只回 `remaining`，不泄露已用次数与套餐 | 做到 | `api_contract.rs:564 VisitorQuotaView`（唯一字段 `remaining`）；`http_server.rs:875 quota_get` 按 token 分叉 | 浏览器带 `X-App-Token: sanguai-demo` 开 `/v1/quota`，`data` 里只有 `remaining` |
