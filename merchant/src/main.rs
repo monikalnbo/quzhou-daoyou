@@ -381,17 +381,19 @@ impl MerchantApp {
             return;
         };
         let monster = monster_by_id(&shop.monster);
+        // 头像台直接落在页面米白上：只有一个圆框，外面没有卡片/底板。
+        kit::avatar_stage2(
+            ui,
+            &self.assets,
+            &monster,
+            self.thinking,
+            -1.0,
+            Some(&format!("{} · 值班中", shop.name)),
+        );
+        ui.add_space(12.0);
+        // 对话区仍是白色卡片（与头像台分开，避免给头像台垫底）。
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            kit::avatar_stage2(
-                ui,
-                &self.assets,
-                &monster,
-                self.thinking,
-                -1.0,
-                Some(&format!("{} · 值班中", shop.name)),
-            );
-            ui.add_space(12.0);
             let avatar = self.assets.avatar(&shop.monster).cloned();
             let action = kit::chat_panel(
                 ui,

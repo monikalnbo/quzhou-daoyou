@@ -37,9 +37,10 @@ pub const C_INK: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x26);
 pub const C_GREY: Color32 = Color32::from_rgb(0x8A, 0x86, 0x7C);
 pub const C_LINE: Color32 = Color32::from_rgb(0xE4, 0xDD, 0xCC);
 pub const C_IMG_BG: Color32 = Color32::from_rgb(0xF4, 0xEA, 0xE2);
-/// 头像台专用深色底：舞台感更强，突出动画本身。
-pub const C_STAGE_TOP: Color32 = Color32::from_rgb(0x1B, 0x53, 0x5F);
-pub const C_STAGE_BOTTOM: Color32 = Color32::from_rgb(0x0F, 0x33, 0x3C);
+
+// 头像台曾有 C_STAGE_TOP/C_STAGE_BOTTOM 深色舞台底（#1B535F/#0F333C），
+// 用户反馈「小妖上场不需要打底，就一个圆框」，已删除；头像台现在只有一个
+// 金线描边的圆，圆外直接是页面米白 C_BG。
 
 // ---------------- 字号层级（页面级统一） ----------------
 /// 页标题
@@ -710,9 +711,10 @@ impl DemoPlan {
 }
 
 // ---------------- 头像台 ----------------
-/// 头像台高度：大舞台，给 10 秒动画足够展示空间。
+/// 头像台高度：圆框 + 圆下名字/状态，给 10 秒动画足够展示空间。
 pub const STAGE_HEIGHT: f32 = 212.0;
-const STAGE_AVATAR: f32 = 152.0;
+/// 圆框半径：直径 152，与原来的头像图同尺寸。
+pub const STAGE_CIRCLE_R: f32 = 76.0;
 const ANIM_FPS: f64 = 7.0;
 
 /// 顶部头像台（旧签名，保留兼容）：内部转调用 `avatar_stage2`。
@@ -727,11 +729,16 @@ pub fn avatar_stage(
     avatar_stage2(ui, assets, monster, busy, -1.0, extra_status);
 }
 
-/// 头像台（阶段 2）：深色舞台 + 大动画 + 名字/角色层级 + 上岗证式角标。
+/// 头像台：**只有一个圆框，角色在圆里**，挂在页面顶部。
 ///
-/// - 播放：空闲时静态立绘轻微浮动，`busy`（回复中）按约 7fps 循环播放 10 秒动画；
-/// - 切换：`switch_t` 为切换开始时刻（秒），<0 表示不在切换态，切换后 0.45 秒淡入；
-/// - 降级：没有动画帧就放静态立绘；连立绘也没有就画占位圆盘 + 名字首字。
+/// - 圆外不画任何底板/卡片/色块，直接露页面米白 `C_BG`；
+/// - 圆内只放角色画面（素材本身是透明底），并用圆形网格把圆外部分裁掉；
+/// - 圆框只用 1px 金线描边，不填充。
+///
+/// 状态：空闲时静态立绘轻微浮动；`busy`（回复中）按约 7fps 循环播放 10 秒动画；
+/// `switch_t` 为切换开始时刻（秒），<0 表示不在切换态，切换后 0.45 秒淡入；
+/// 没有纹理时降级为「占位圆 + 名字首字」。名字/状态/角标都是普通文字，
+/// 用页面上的墨色与灰色，不压深色底（所以不再需要任何背景）。
 pub fn avatar_stage2(
     ui: &mut egui::Ui,
     assets: &Assets,
@@ -757,35 +764,11 @@ pub fn avatar_stage2(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), STAGE_HEIGHT), egui::Sense::hover());
     let painter = ui.painter_at(area);
 
-    // 舞台底：上下两段深色，越往底越深（模拟竖向渐变）
-    let rounds = egui::Rounding::same(16.0);
-    painter.rect_filled(area, rounds, C_STAGE_TOP);
-    let bottom = egui::Rect::from_min_max(
-        egui::pos2(area.left(), area.top() + STAGE_HEIGHT * 0.45),
-        area.max,
-    );
-    painter.rect_filled(bottom, rounds, C_STAGE_BOTTOM);
-
-    // 舞台聚光：头像后方一圈金色柔光
     let cx = area.center().x;
-    let avatar_c = egui::pos2(cx, area.top() + 80.0);
-    let glow_r = STAGE_AVATAR * 0.50;
-    for (k, alpha) in [(1.0f32, 6u8), (0.8, 10), (0.6, 16)] {
-        painter.circle_filled(
-            avatar_c,
-            glow_r * k + 18.0,
-            Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), alpha),
-        );
-    }
-    // 圆形头像底盘 + 金线描边
-    painter.circle_filled(avatar_c, STAGE_AVATAR * 0.56, Color32::from_rgb(0x12, 0x3A, 0x43));
-    painter.circle_stroke(
-        avatar_c,
-        STAGE_AVATAR * 0.56,
-        egui::Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 150)),
-    );
+    let circle_c = egui::pos2(cx, area.top() + STAGE_CIRCLE_R + 6.0);
+    let circle_r = STAGE_CIRCLE_R;
 
-    // 切换瞬间：整体淡入（透明度过渡）
+    // 切换瞬间：整体淡入（透明度过渡）。只作用于角色图，圆框始终可见。
     let fade = if switching {
         ((time - switch_t) / 0.45).clamp(0.0, 1.0) as f32
     } else {
@@ -793,38 +776,42 @@ pub fn avatar_stage2(
     };
     let tint = Color32::from_white_alpha((fade * 255.0) as u8);
     let bob = if animating { 0.0 } else { (time * 1.4).sin() as f32 * 3.0 };
-    let img_c = egui::pos2(cx, avatar_c.y + bob);
+    let img_c = egui::pos2(cx, circle_c.y + bob);
 
     match tex {
         Some(t) => {
-            let rect = egui::Rect::from_center_size(img_c, egui::vec2(STAGE_AVATAR, STAGE_AVATAR));
-            painter.image(
-                t.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                tint,
-            );
+            // 角色画面比圆略大，人物撑满圆；用圆形网格逐顶点算距离剔除外圈，
+            // 实现圆形裁切（文字/人物不会溢出圆外）。
+            let side = circle_r * 2.0 + 2.0;
+            let rect = egui::Rect::from_center_size(img_c, egui::vec2(side, side));
+            avatar_in_circle(&painter, t.id(), rect, circle_c, circle_r - 0.5, tint);
         }
         None => {
-            // 降级占位：名字首字 + 圆盘
-            let initial = monster.name.chars().next().unwrap_or('妖');
+            // 降级占位：圆里只放名字首字，不铺任何底色（圆内仍是页面米白）
             painter.text(
-                img_c,
+                circle_c,
                 egui::Align2::CENTER_CENTER,
-                initial,
-                egui::FontId::new(56.0, egui::FontFamily::Proportional),
-                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 160),
+                monster.name.chars().next().unwrap_or('妖'),
+                egui::FontId::new(circle_r * 0.9, egui::FontFamily::Proportional),
+                C_TEAL,
             );
         }
     }
 
-    // 名字与角色：白字反压在深色舞台上
+    // 金线描边：只是轮廓，不填充。
+    painter.circle_stroke(
+        circle_c,
+        circle_r,
+        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 170)),
+    );
+
+    // 名字与状态：普通文字，直接落在页面米白上。
     painter.text(
-        egui::pos2(cx, area.top() + 170.0),
+        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + 22.0),
         egui::Align2::CENTER_CENTER,
         monster.name,
         egui::FontId::new(20.0, egui::FontFamily::Proportional),
-        Color32::WHITE,
+        C_TEAL,
     );
     let status = if animating {
         "上场中…".to_string()
@@ -834,21 +821,21 @@ pub fn avatar_stage2(
         format!("{} · 在线", monster.role)
     };
     painter.text(
-        egui::pos2(cx, area.top() + 192.0),
+        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + 44.0),
         egui::Align2::CENTER_CENTER,
         status,
         egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
-        Color32::from_rgb(0xD7, 0xC9, 0xA0),
+        C_GREY,
     );
 
-    // 右上角：动画状态角标（帧计数 / 静态 / 占位）
+    // 右上角：动画状态角标（帧计数 / 静态 / 占位）。文字，不铺底。
     let frames = assets.frame_count(monster.id);
     let (badge, color) = if frames == 0 {
-        ("静态立绘".to_string(), Color32::from_rgb(0xD7, 0xC9, 0xA0))
+        ("静态立绘".to_string(), C_GREY)
     } else if animating {
-        (format!("动画 {frames} 帧 · 播放中"), Color32::from_rgb(0xE8, 0xC4, 0x6A))
+        (format!("动画 {frames} 帧 · 播放中"), C_GOLD)
     } else {
-        (format!("动画 {frames} 帧 · 待机"), Color32::from_rgb(0xD7, 0xC9, 0xA0))
+        (format!("动画 {frames} 帧 · 待机"), C_GREY)
     };
     painter.text(
         egui::pos2(area.right() - 14.0, area.top() + 14.0),
@@ -857,6 +844,49 @@ pub fn avatar_stage2(
         egui::FontId::new(11.5, egui::FontFamily::Proportional),
         color,
     );
+}
+
+/// 把一张带透明底的图以 `rect` 铺进去，但只保留落在 `center/r` 圆内的部分。
+///
+/// egui 没有内置圆形裁剪，这里用「圆心 + 圆弧上的 N 个点」做三角扇：
+/// 每个顶点的 uv 按 rect 线性算出，所以贴图与整张矩形一样精确；
+/// 扇形的边都在圆内（弦比弧短），圆外一个像素都不会画出来。
+fn avatar_in_circle(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: egui::Rect,
+    center: egui::Pos2,
+    r: f32,
+    tint: Color32,
+) {
+    const N: usize = 160;
+    let uv_of = |p: egui::Pos2| {
+        egui::pos2(
+            (p.x - rect.left()) / rect.width(),
+            (p.y - rect.top()) / rect.height(),
+        )
+    };
+    let mut mesh = egui::Mesh::with_texture(tex);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: uv_of(center),
+        color: tint,
+    });
+    for k in 0..N {
+        let a = k as f32 / N as f32 * std::f32::consts::TAU;
+        let p = center + egui::vec2(a.cos(), a.sin()) * r;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: p,
+            uv: uv_of(p),
+            color: tint,
+        });
+    }
+    for k in 0..N as u32 {
+        let a = 1 + k;
+        let b = 1 + (k + 1) % N as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// 小妖上岗证：金色描边小牌（金色只做描边，不做填充）。
