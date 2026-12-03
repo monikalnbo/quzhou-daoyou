@@ -81,7 +81,9 @@ pub fn init(site: &str, version: &str) -> &'static Telemetry {
 
 /// 已初始化则返回，用于「没有 UI 也能记一笔」的场景。
 pub fn global() -> Option<&'static Telemetry> {
-    GLOBAL.get()
+    // OnceLock 里存的是 Arc（为了让上报线程持有弱引用）；这里解引用成 &Telemetry，
+    // Arc 本身活得和进程一样久，所以返回 'static 引用是安全的。
+    GLOBAL.get().map(|t| &**t)
 }
 
 /// 记一条事件（未初始化时静默忽略——埋点永远不能影响主流程）。
@@ -288,7 +290,7 @@ impl Telemetry {
         }
         // 缓冲空时补发上次失败的批次。
         let pending_lines = {
-            let Ok(mut g) = self.inner.lock() else { return };
+            let Ok(g) = self.inner.lock() else { return };
             if !g.upload.enabled {
                 return;
             }

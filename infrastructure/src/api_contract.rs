@@ -166,8 +166,12 @@ pub fn envelope_bytes(status: u16, rid: &str, body: &[u8]) -> Vec<u8> {
             } else {
                 text
             };
-            serde_json::to_value(Envelope::err(code::from_status(status), msg, rid))
-                .unwrap_or_default()
+            serde_json::to_value(Envelope::<serde_json::Value>::err(
+                code::from_status(status),
+                msg,
+                rid,
+            ))
+            .unwrap_or_default()
         }
     };
     serde_json::to_vec(&out).unwrap_or_default()

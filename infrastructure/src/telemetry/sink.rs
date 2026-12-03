@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -47,7 +47,9 @@ struct Shared {
 
 enum Msg {
     Line(String),
-    Flush(SyncSender<()>),
+    /// 刷盘确认。用 `Sender`（非阻塞）而不是 `SyncSender`：确认通道只带一个
+    /// `()`，不需要同步通道的容量语义，也避免 flush 在消费线程卡住时被拖死。
+    Flush(Sender<()>),
 }
 
 /// 事件写入器（持有后台线程）。
@@ -148,7 +150,7 @@ impl EventSink {
 
     /// 阻塞等待队列里已有事件全部落盘（退出前调用；最多等 `timeout`）。
     pub fn flush(&self, timeout: Duration) -> bool {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         if self.tx.send(Msg::Flush(done_tx)).is_err() {
             return false;
         }

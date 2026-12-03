@@ -67,7 +67,7 @@ async fn envelope(req: Request<axum::body::Body>, next: Next) -> Response {
     let rid = new_request_id();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let mut resp = next.run(req).await;
+    let resp = next.run(req).await;
     let status = resp.status();
     let (mut parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024)
