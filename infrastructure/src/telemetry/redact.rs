@@ -8,7 +8,8 @@
 //! * 手机号：11 位、1 开头、第二位 3–9 → `[phone]`
 //! * 身份证：18 位（17 位数字 + 数字/X）或 15 位 → `[id_card]`
 //! * 坐标：2–3 位整数 + 4 位以上小数（经纬度量级）→ `[geo]`
-//! * 密钥：`sk-` 开头的长串 / 32 位以上连续十六进制数字串 → `[secret]`
+//! * 密钥：`sk-` 开头的长串 / 32 位以上连续十六进制串（含纯数字）→ `[secret]`
+//!   纯数字的 11 / 15 / 18 位仍优先按手机号 / 身份证处理。
 
 use serde_json::Value;
 
@@ -32,6 +33,20 @@ pub fn redact_text(input: &str) -> String {
                 j += 1;
             }
             if j > i + 3 {
+                out.push_str("[secret]");
+                i = j;
+                continue;
+            }
+        }
+        // 密钥：32 位以上连续十六进制串（纯数字的短串留给下面按手机号 / 身份证判断）。
+        // 必须放在「数字连续段」之前：`0123abcd...` 这种字母数字混合的串，
+        // 单看数字段只有 10 位，会漏掉。
+        if c.is_ascii_hexdigit() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - i >= 32 {
                 out.push_str("[secret]");
                 i = j;
                 continue;
