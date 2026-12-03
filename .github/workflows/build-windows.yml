@@ -169,9 +169,11 @@ jobs:
           $out1 | Write-Host
           if ($code1 -ne 0) { throw "prefs_probe show 退出码 $code1" }
           if (-not $out1) { throw "prefs_probe show 没有输出" }
-          if ($out1 -notmatch "exists=false") { throw "首次运行不该已有配置文件" }
-          if ($out1 -notmatch "monster=dujiao") { throw "默认小妖不是 dujiao" }
-          $path = ($out1 | Select-String "^path=").Line.Substring(5)
+          # 多行输出是数组，必须先拼成一整段再匹配（数组 -notmatch 返回的是「不匹配的行」）。
+          $txt1 = $out1 -join "`n"
+          if ($txt1 -notmatch "exists=false") { throw "首次运行不该已有配置文件" }
+          if ($txt1 -notmatch "monster=dujiao") { throw "默认小妖不是 dujiao" }
+          $path = ($out1 | Where-Object { $_ -match "^path=" } | Select-Object -First 1) -replace "^path=",
           if (-not $path.StartsWith($cfg)) { throw "配置路径不在预期目录：$path" }
           if ((Split-Path $path -Parent) -eq $appdir) { throw "配置写到了 exe 同目录" }
 
@@ -187,11 +189,12 @@ jobs:
           $code2 = $LASTEXITCODE
           $out2 | Write-Host
           if ($code2 -ne 0) { throw "prefs_probe show 退出码 $code2" }
-          if ($out2 -notmatch "exists=true") { throw "第二次启动没读到配置文件" }
-          if ($out2 -notmatch "monster=baibu") { throw "monster 没有持久化" }
-          if ($out2 -notmatch "volume=0.350") { throw "volume 没有持久化" }
-          if ($out2 -notmatch "anim=false") { throw "anim 没有持久化" }
-          if ($out2 -notmatch "guide_done=true") { throw "guide_done 没有持久化" }
+          $txt2 = $out2 -join "`n"
+          if ($txt2 -notmatch "exists=true") { throw "第二次启动没读到配置文件" }
+          if ($txt2 -notmatch "monster=baibu") { throw "monster 没有持久化" }
+          if ($txt2 -notmatch "volume=0.350") { throw "volume 没有持久化" }
+          if ($txt2 -notmatch "anim=false") { throw "anim 没有持久化" }
+          if ($txt2 -notmatch "guide_done=true") { throw "guide_done 没有持久化" }
 
           Write-Host "==== 配置文件原始内容 ===="
           Get-Content $path | Write-Host
