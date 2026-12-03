@@ -95,7 +95,7 @@
 
 | # | 区块 | 位置 | 说明 |
 | --- | --- | --- | --- |
-| 1 | 左侧对话历史栏 `SidePanel::left("visitor-history")` | `:1705`，列表 `kit::history_panel` `:1731` | 宽窗口常驻，`‹` 折叠；窄窗口走 `:1923` 的浮层 |
+| 1 | 左侧对话历史栏 `SidePanel::left("visitor-history")` | `:1705`，列表 `kit::history_panel` `:1731` | 宽窗口常驻，`‹` 折叠；窄窗口走 `Area("history-drawer")` `:1902`（列表 `:1932`）的浮层 |
 | 2 | 顶栏 `TopBottomPanel::top("visitor-top")` | `:1744` | 页眉「三小妖上岗」+ `☰ 历史`、状态「暂时连不上 / 离线模式」、剩余次数 `:1786`、「游客端 · 导览」`:1791` |
 | 3 | 头像台 `kit::avatar_header` | `:1797` | 圆头像 + 名字 + 状态，已验收体验，未改 |
 | 4 | 底部输入区 `TopBottomPanel::bottom("visitor-compose")` | `:1807` → `kit::chat_compose` `:1827` | 输入框 / 发送 / 讲个故事 / 打卡线 |
