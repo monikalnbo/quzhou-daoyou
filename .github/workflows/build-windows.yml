@@ -153,21 +153,27 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $probe = Get-ChildItem "target/release/prefs_probe.exe" -Recurse | Select-Object -First 1
-          if (-not $probe) { throw "找不到 prefs_probe.exe" }
-          $probe = $probe.FullName
+          $found = Get-ChildItem "target/release/prefs_probe.exe" -Recurse | Select-Object -First 1
+          if (-not $found) { throw "找不到 prefs_probe.exe" }
+          # 动态链接：把 probe 放进 dist/visitor（那里已经备齐三层 dll 与 std dll）再跑。
+          Copy-Item $found.FullName "dist/visitor/prefs_probe.exe" -Force
+          $probe = (Resolve-Path "dist/visitor/prefs_probe.exe").Path
+          $appdir = (Resolve-Path "dist/visitor").Path
           $cfg = Join-Path $env:RUNNER_TEMP "prefs-ci"
           New-Item -ItemType Directory -Force $cfg | Out-Null
           $env:SANXIAOYAO_CONFIG_DIR = $cfg
 
           Write-Host "==== 第一次启动（应为默认值） ===="
-          $out1 = & $probe show
+          $out1 = & $probe show 2>&1
+          $code1 = $LASTEXITCODE
           $out1 | Write-Host
+          if ($code1 -ne 0) { throw "prefs_probe show 退出码 $code1" }
+          if (-not $out1) { throw "prefs_probe show 没有输出" }
           if ($out1 -notmatch "exists=false") { throw "首次运行不该已有配置文件" }
           if ($out1 -notmatch "monster=dujiao") { throw "默认小妖不是 dujiao" }
           $path = ($out1 | Select-String "^path=").Line.Substring(5)
           if (-not $path.StartsWith($cfg)) { throw "配置路径不在预期目录：$path" }
-          if ((Split-Path $path -Parent) -eq (Get-Location).Path) { throw "配置写到了当前工作目录" }
+          if ((Split-Path $path -Parent) -eq $appdir) { throw "配置写到了 exe 同目录" }
 
           Write-Host "==== 改值（monster=baibu volume=0.35 anim=false guide_done=true） ===="
           & $probe set monster baibu | Write-Host
@@ -177,8 +183,10 @@ jobs:
           if (-not (Test-Path $path)) { throw "改值后配置文件不存在" }
 
           Write-Host "==== 第二次启动（新进程，应读到新值） ===="
-          $out2 = & $probe show
+          $out2 = & $probe show 2>&1
+          $code2 = $LASTEXITCODE
           $out2 | Write-Host
+          if ($code2 -ne 0) { throw "prefs_probe show 退出码 $code2" }
           if ($out2 -notmatch "exists=true") { throw "第二次启动没读到配置文件" }
           if ($out2 -notmatch "monster=baibu") { throw "monster 没有持久化" }
           if ($out2 -notmatch "volume=0.350") { throw "volume 没有持久化" }
