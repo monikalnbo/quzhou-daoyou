@@ -151,8 +151,13 @@ impl EventSink {
     /// 阻塞等待队列里已有事件全部落盘（退出前调用；最多等 `timeout`）。
     pub fn flush(&self, timeout: Duration) -> bool {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        if self.tx.send(Msg::Flush(done_tx)).is_err() {
-            return false;
+        // 必须用 try_send：sync_channel 的 send 在队列满时会一直阻塞。
+        // `spawn_muted`（测试：故意没有消费者、容量 1）下 flush 若用 send 会永久挂住
+        // —— 真实跑过就是卡在埋点那一步（run 47111992456 / 47114176717）。
+        // 队列满说明还有积压没落盘，直接返回 false（调用方本来就要容忍超时）。
+        match self.tx.try_send(Msg::Flush(done_tx)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => return false,
         }
         done_rx.recv_timeout(timeout).is_ok()
     }
