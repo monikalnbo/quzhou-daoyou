@@ -1068,8 +1068,8 @@ pub fn chat_history(
 pub fn chat_compose(
     ui: &mut egui::Ui,
     state: &mut ChatState,
-    chips_qa: &[QaEntry],
-    show_tools: bool,
+    _chips_qa: &[QaEntry],
+    _show_tools: bool,
 ) -> Option<ChatAction> {
     let mut action: Option<ChatAction> = None;
     if let Some((topic, sid)) = &state.last_meta {
@@ -1078,7 +1078,7 @@ pub fn chat_compose(
         ui.add_space(4.0);
     }
     ui.add_space(8.0);
-    chip_rows(ui, state, chips_qa, show_tools, &mut action);
+    // 首页输入区只放输入框；快捷语与工具入口收进设置抽屉，避免首页出现「找小妖问问」区块。
     input_row(ui, state, &mut action);
     action
 }
@@ -1185,6 +1185,7 @@ pub fn chat_panel(
 }
 
 /// 推荐 chips + 快捷 chips 两行。
+#[allow(dead_code)]
 fn chip_rows(
     ui: &mut egui::Ui,
     state: &ChatState,
