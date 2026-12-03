@@ -403,12 +403,15 @@ fn funnel_steps_share_one_session_id_and_restore_in_order() {
         )
     });
     let names: Vec<&str> = ordered.iter().map(|r| r.0.as_str()).collect();
+    // 两次转人工（游客 /v1/support/request + 商家 /v1/handoffs）、两次接单
+    // （商家接受工单 + 客服抢单）都会补记；顺序上必须仍然「请求 → 接单 → 回复 → 结束」。
     assert_eq!(
         names,
         vec![
             "chat_send",
             "handoff_to_human_requested",
             "handoff_to_human_requested",
+            "handoff_accepted",
             "handoff_accepted",
             "support_reply_sent",
             "session_end",
@@ -423,24 +426,37 @@ fn funnel_steps_share_one_session_id_and_restore_in_order() {
     assert_eq!(first_req["shop_id"], SHOP, "{first_req}");
     let second_req = &ordered[2].3;
     assert_eq!(second_req["ts"].as_i64(), Some(ts_request_handoff), "{second_req}");
-    let accepted = &ordered[3].3;
-    assert_eq!(accepted["session_id"], SESSION, "{accepted}");
-    assert_eq!(accepted["ticket_id"], ticket_id.as_str(), "{accepted}");
-    let replied = &ordered[4].3;
+    // 商家接受的那张工单，就是 /v1/handoffs 返回的 ticket_id。
+    let accepted = ordered
+        .iter()
+        .find(|r| r.0 == "handoff_accepted" && r.3["ticket_id"] == ticket_id.as_str())
+        .unwrap_or_else(|| panic!("没找到 ticket_id={ticket_id} 的 handoff_accepted：{ordered:#?}"));
+    assert_eq!(accepted.3["session_id"], SESSION, "{accepted:#?}");
+    // 接单不能早于第二次转人工请求。
+    assert!(
+        accepted.1 >= ordered[2].1,
+        "接单时刻早于转人工请求：{accepted:#?}"
+    );
+    let replied = &ordered[5].3;
     assert_eq!(replied["session_id"], SESSION, "{replied}");
     assert!(replied["length"].as_u64().unwrap_or(0) > 0, "{replied}");
+    // 回复必须晚于所有接单。
+    assert!(
+        ordered[5].1 >= accepted.1,
+        "回复早于接单：{ordered:#?}"
+    );
 
-    // 首次响应时长（漏斗第二步 → 第三步）必须为正，可被 metrics 直接算出来。
-    let accepted_at = ordered[3].1;
-    let replied_at = ordered[4].1;
-    let first_response_ms = replied_at - accepted_at;
+    // 首次响应时长（接受工单 → 首次回复）必须非负，可被 metrics 直接算出来。
+    let first_response_ms = ordered[5].1 - accepted.1;
     assert!(
         first_response_ms >= 0,
-        "首次响应时长为负：accepted={accepted_at} replied={replied_at}"
+        "首次响应时长为负：accepted={} replied={}",
+        accepted.1,
+        ordered[5].1
     );
 
     // 会话结束事件的 props 也带同一个 session_id。
-    assert_eq!(ordered[5].3["session_id"], SESSION, "{:#?}", ordered[5]);
+    assert_eq!(ordered[6].3["session_id"], SESSION, "{:#?}", ordered[6]);
 
     std::env::remove_var(RECEIVED_EVENT_DIR_ENV);
 }
