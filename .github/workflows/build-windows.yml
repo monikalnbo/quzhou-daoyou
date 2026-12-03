@@ -237,6 +237,12 @@ jobs:
           $ok = $p.WaitForExit(20000)
           $code = $p.ExitCode
           if (-not $ok) { $p.Kill() }
+          # 这次是「白盒」自检：确认它真的写了日志，再把日志清掉 —— 运行日志是
+          # 用户机器上的文件，绝不能跟着分发包走（第 19 步会硬拦）。
+          $selfLogs = Join-Path (Get-Location) "logs"
+          if (-not (Test-Path $selfLogs)) { throw "埋点自检没有写运行日志（$selfLogs）" }
+          Write-Host "  自检运行日志：$((Get-ChildItem $selfLogs -Filter *.log).Name -join ', ')"
+          Remove-Item -Recurse -Force $selfLogs
           Pop-Location
           Remove-Item Env:SANXIAOYAO_EVENT_SELFTEST
           Write-Host "退出码：$code"
