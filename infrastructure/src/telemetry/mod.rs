@@ -523,6 +523,16 @@ impl Telemetry {
                 self.flush_logs(cfg, retries);
             }
         }
+        self.flush_event_buffer(retries);
+    }
+
+    /// 只发事件缓冲（不含运行日志 / 追踪队列）。
+    ///
+    /// 退出时单独用它：运行日志补传要抢 `logs_in_flight`，而上传线程可能正
+    /// 拿着这把锁在重试（后台没起时会退避好几秒），退出流程在原地等锁就会
+    /// 卡在「关不掉」上（CI 的 20 秒自检踩到过）。日志队列全在磁盘上，
+    /// 这一拍没发的下次启动继续补，一条不丢。
+    fn flush_event_buffer(&self, retries: bool) {
         let (cfg, batch) = {
             let Ok(mut g) = self.inner.lock() else { return };
             if !g.upload.enabled {
@@ -726,12 +736,16 @@ impl Telemetry {
         }
     }
 
-    /// 退出：落盘刷盘 + 最后尝试发一次（不重试，避免退出卡住）。
+    /// 退出：落盘刷盘 + 最后尝试发一次事件（不重试，避免退出卡住）。
+    ///
+    /// **不**在退出路径上补传运行日志 / 追踪：那两段要拿 `logs_in_flight`，
+    /// 上传线程若正在退避重试，退出就会一直等锁。日志都在磁盘队列里，
+    /// 下次启动接着补，静默丢不了。要立刻补传用手动催发（`log_probe`）。
     pub fn shutdown(&self) {
         if self.shutdown_flag.swap(1, Ordering::SeqCst) == 1 {
             return;
         }
-        self.upload_once(false);
+        self.flush_event_buffer(false);
         self.sink.flush(Duration::from_secs(2));
         self.sink.shutdown();
     }
