@@ -1052,6 +1052,13 @@ impl TraceStore {
                 }
                 let Some(r) = valid(&path, span) else { continue };
                 if Self::matches(&r, q) {
+                    // 同一个 trace_id 只留**最新**那一条（从新往旧扫，先到先得）：
+                    // 客户端重试 / 断网补传会追加更完整的合并行，但后台列表里
+                    // 一条 trace 只能出现一次，详情仍能拿到最新的完整链路。
+                    let tid = r.trace_id.trim();
+                    if !tid.is_empty() && out.iter().any(|x: &TraceRecord| x.trace_id == tid) {
+                        continue;
+                    }
                     out.push(r);
                 }
             }
@@ -1914,6 +1921,38 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(hits.len(), 1, "同一条 trace 只能入库一次");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merged_retry_still_shows_as_one_trace_in_query() {
+        // 现实中服务端重试同一请求时，本地兜底的回答可能略有差异（长度不同），
+        // 于是第二份会被判为「有新信息」并合并追加一行。后台查询必须按
+        // trace_id 去重，只显示最新那条 —— 一条 trace 在列表里出现一次。
+        let dir = tmpdir("merge-dup");
+        let s = TraceStore::with_dir(&dir);
+        s.append_if_new(rec("t-merge")).unwrap();
+        let mut fuller = rec("t-merge");
+        fuller.answer = "胡柚要放阴凉处保存，别晒".to_string();
+        fuller.timings.model_ms = 900;
+        assert_eq!(
+            s.append_if_new(fuller).unwrap(),
+            "merged",
+            "更完整的重试应合并写一行"
+        );
+        let hits = s.query(&TraceQuery {
+            trace_id: Some("t-merge".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(hits.len(), 1, "合并后的 trace 也只能出现一次");
+        assert_eq!(hits[0].timings.model_ms, 900, "查询应返回最新的合并记录");
+        // 不限 trace_id 的列表同样不能重复。
+        let all = s.query(&TraceQuery::default());
+        assert_eq!(
+            all.iter().filter(|r| r.trace_id == "t-merge").count(),
+            1,
+            "列表里同一条 trace 也不能重复"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
