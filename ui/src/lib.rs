@@ -2026,7 +2026,7 @@ pub fn empty_state(
         );
         ui.add_space(SP2);
         ui.label(
-            RichText::new("想聊什么，直接在下面说就行。")
+            RichText::new("想聊什么，点下面任意一句就行。")
                 .size(T_AUX)
                 .color(C_GREY),
         );
