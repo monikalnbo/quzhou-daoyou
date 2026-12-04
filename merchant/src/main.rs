@@ -1045,14 +1045,25 @@ impl MerchantApp {
             self.do_merchant_reply(&shop.id, t);
         }
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(format!(
-                "转人工已提交（会话 shop-{}）；在这里发送第一句即由你接手。",
-                shop.id
-            ))
-            .size(kit::T_AUX)
-            .color(kit::C_GREY),
-        );
+        ui.horizontal(|ui| {
+            // 需求④：按钮文字与可点性跟状态一致——转人工中显示不可点的「已转人工」。
+            ui.add_enabled(
+                false,
+                egui::Button::new(RichText::new("已转人工").color(egui::Color32::WHITE).size(kit::T_BODY))
+                    .fill(kit::C_GREY)
+                    .stroke(egui::Stroke::NONE)
+                    .rounding(egui::Rounding::same(kit::R_SM))
+                    .min_size(egui::vec2(120.0, kit::H_CTRL)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "转人工已提交（会话 shop-{}）；发送第一句即由你接手。",
+                    shop.id
+                ))
+                .size(kit::T_AUX)
+                .color(kit::C_GREY),
+            );
+        });
     }
 
     /// 人工回复中：输入框解锁，发送即 `human → human` 追加一条人工回复。
