@@ -656,9 +656,8 @@ impl Telemetry {
                 .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
                 .collect();
             if rows.is_empty() {
-                // 全是坏行：移走，别卡住后面的日志。
-                if let Ok(g) = self.inner.lock() {
-                    let _ = g.log_queue.drop_front(total);
+                if !self.drop_log_front(total) {
+                    return;
                 }
                 crate::applog::warn("日志上报", "运行日志队列里全是无法解析的行，已跳过");
                 continue;
@@ -670,6 +669,7 @@ impl Telemetry {
             };
             if let Err(e) = res {
                 // 发送失败：这批一直在磁盘上没动过，什么都不用做，下一拍原样重发。
+                // （这里写「补传失败」日志只碰 `inner`，不碰 `logs_in_flight`，不会自锁。）
                 crate::applog::warn(
                     "日志上报",
                     format!("运行日志补传失败，{total} 条已留队：{e}"),
@@ -677,11 +677,7 @@ impl Telemetry {
                 return;
             }
             // 发成功：只移走真正发出去的那些行（坏行也一并移走，避免永远卡队头）。
-            let removed = {
-                let Ok(g) = self.inner.lock() else { return };
-                g.log_queue.drop_front(total)
-            };
-            if !removed {
+            if !self.drop_log_front(total) {
                 // 服务端已收下，但本地队列没改掉（磁盘满 / 权限）：下一拍会重发
                 // 这一批。重复好过丢——后台按行内容去重是幂等的。
                 crate::applog::warn(
@@ -694,6 +690,27 @@ impl Telemetry {
                 g.log_sent_events += total as u64;
             }
         }
+    }
+
+    /// 从队头移走 `n` 条。**先释放 `inner`、再落盘**。
+    ///
+    /// 以前这里是 `inner.lock().map(|g| g.log_queue.drop_front(n))`：`drop_front`
+    /// 里要读整个文件、写临时文件再 rename，全程都攥着 `inner`。Linux CI 上
+    /// 日志队列一旦涨到几 MB，这几步慢 IO 就把 `inner` 占住不放；同一时刻
+    /// `record_log`（queue 满时还会 `push_capped` 整读一次文件）和
+    /// `pending_logs_len` 全部原地排队，`log_probe` 连 `queue_before` 都打不出来，
+    /// 整步被 run 级 10 分钟超时掐掉（run 47396801429）。
+    ///
+    /// `PendingQueue` 本身就是按路径操作、内部无状态，所以可以单独取出它，
+    /// 放掉锁之后再动磁盘。`logs_in_flight` 仍然保证同一时刻只有一个线程在
+    /// 「peek → 发送 → drop_front」，并发安全不变。
+    fn drop_log_front(&self, n: usize) -> bool {
+        // 只借出队列句柄（只是路径），锁在下一行就松开；磁盘操作全在锁外。
+        let q = {
+            let Ok(g) = self.inner.lock() else { return false };
+            g.log_queue.clone()
+        };
+        q.drop_front(n)
     }
 
     fn take_trace_line(&self) -> Option<String> {

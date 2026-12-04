@@ -62,6 +62,24 @@ fn main() {
         "模型调用失败：HTTP 401 api_key=sk-0123456789abcdef0123456789abcdef Authorization: Bearer deadbeefcafe 用户问题=胡柚怎么保存？模型返回=放阴凉处。",
     );
 
+    // 看门狗：主线程若卡在某个锁 / IO 上，整条 CI 步骤只能干等 run 级超时，
+    // 看不到卡在哪。起一个旁路线程，每 5 秒打一行「还在哪一步」；正常退出时
+    // 主线程拿到 0 直接 `_exit`，旁路线程不会拖住进程。
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let stage = std::sync::Arc::new(AtomicU64::new(0));
+    {
+        let stage = stage.clone();
+        let t0 = Instant::now();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let s = stage.load(Ordering::Relaxed);
+            println!("watchdog: stage={s} elapsed_ms={}", t0.elapsed().as_millis());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        });
+    }
+
+    stage.store(1, Ordering::Relaxed); // 1 = 写完三条日志，取队列长度
     let queue_before = tel.pending_logs_len();
     println!("queue_before={queue_before}");
     println!("app={app}");
@@ -85,7 +103,9 @@ fn main() {
         // 补传线程 30 秒一拍，这里主动催一次，让 CI 不用真等半分钟。
         // 单次发送、不在循环里指数退避重试：后台真没起来时 retries=true 会在
         // 这里睡满 1+2+4+8 秒，把 CI 的等待窗口整个吃掉，还没法每 300ms 看队列。
+        stage.store(2, Ordering::Relaxed); // 2 = 在 upload_once
         tel.upload_once(false);
+        stage.store(3, Ordering::Relaxed); // 3 = 回到循环顶部
         attempts += 1;
         let sent = tel.logs_sent_total();
         if sent == last_sent {
@@ -158,8 +178,23 @@ fn main() {
     println!("local_file_count={}", local_files.len());
     println!("local_file_exists={local_ok}");
 
-    telemetry::shutdown();
+    // 退出路径只能尽量收尾：`telemetry::shutdown` 要等写入线程把积压写完
+    // （`sink.flush(2s)` + `join`）。队列大时 join 偶尔会被 CI 的慢 IO 拖住，
+    // probe 已经把自己该验的东西都打印完了，没必要为一次收尾再赌整步超时。
+    // 用 `_exit`（直接 syscall，不跑析构）保证「打印过的一定能拿到」。
+    let shutdown = std::thread::spawn(|| telemetry::shutdown());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !shutdown.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !shutdown.is_finished() {
+        println!("shutdown=timeout（10 秒没收完，直接退出；磁盘队列不受影响）");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        std::process::exit(if queue_after == 0 { 0 } else { 2 });
+    }
     if queue_after == 0 {
+        println!("shutdown=ok");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         std::process::exit(0);
     }
     eprintln!("待传队列还有 {queue_after} 条没发出去（后台没收到）");
