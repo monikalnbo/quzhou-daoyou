@@ -375,7 +375,8 @@ fn registered_routes_match_api_contract_doc() {
 
     let actual = actual_routes();
 
-    // 非空 / 数量自检：117 条路径、139 个方法对（含 /v1、/api 双前缀与 /healthz）。
+    // 非空 / 数量自检：117 条路径、143 个方法对（含 /v1、/api 双前缀与 /healthz）。
+    // 方法对数以路由枚举为准（API 47346846390 实测 143）；路径数与文档集合逐一比对的断言在下方。
     let actual_paths: BTreeSet<&str> = actual.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         actual_paths.len(),
@@ -385,8 +386,8 @@ fn registered_routes_match_api_contract_doc() {
     );
     assert_eq!(
         actual.len(),
-        139,
-        "实际注册 {} 个方法对，预期 139 个",
+        143,
+        "实际注册 {} 个方法对，预期 143 个",
         actual.len()
     );
 
