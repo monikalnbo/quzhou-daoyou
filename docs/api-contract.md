@@ -159,6 +159,11 @@
 | GET | `/admin/stats` | **需管理员 token**：调用统计（成功 / 失败 / 回退 / 按来源） | `CallStats` |
 | GET | `/admin/control` | **需管理员 token**：Python 控制层状态 | `ControlLayerStatus` |
 | GET | `/admin/effective/{monster_id}` | **需管理员 token**：某只小妖实际生效模型（打码） | `{source, persona}` |
+| GET | `/admin/traces/config` | **需管理员 token**：追踪存储配置（开关 / 目录 / 单文件上限 / 保留天数 / 脱敏） | `{config, stats}` |
+| PUT | `/admin/traces/config` | **需管理员 token**：改追踪配置（即时生效并落盘） | `{config, stats}` |
+| GET | `/admin/traces?trace_id=&session_id=&merchant_id=&client=&monster=&model=&failed=&since_ms=&until_ms=&limit=` | **需管理员/客服 token**：全链路追踪列表（摘要，最新优先） | `{items, count, stats}` |
+| GET | `/admin/traces/export?…同筛选…` | **需管理员 token**：按筛选导出 JSONL 文本 | `{filename, count, jsonl}` |
+| GET | `/admin/traces/{trace_id}` | **需管理员/客服 token**：一条完整 trace（问题 / 思考 / 回答 / 耗时 / 报错） | `TraceRecord` |
 
 ### 转人工（handoff）
 

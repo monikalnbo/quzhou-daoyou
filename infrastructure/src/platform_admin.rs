@@ -287,6 +287,10 @@ pub struct AdminConfig {
     pub password_hash: String,
     pub audit: Vec<AuditEntry>,
     pub audit_seq: u64,
+    /// 全链路追踪配置（开关 / 目录 / 容量 / 保留天数 / 脱敏）。
+    /// `serde(default)`：老配置文件没有这一节时按默认值补上，不炸。
+    #[serde(default)]
+    pub traces: crate::trace::TraceConfig,
 }
 
 impl AdminConfig {
@@ -339,6 +343,7 @@ impl AdminConfig {
             password_hash: String::new(),
             audit: Vec::new(),
             audit_seq: 0,
+            traces: crate::trace::TraceConfig::default(),
         }
     }
 }
@@ -506,6 +511,36 @@ impl PlatformAdmin {
             .lock()
             .map(|g| g.cfg.endpoints.clone())
             .unwrap_or_else(|_| AdminConfig::seed().endpoints)
+    }
+
+    pub fn traces(&self) -> crate::trace::TraceConfig {
+        self.inner
+            .lock()
+            .map(|g| g.cfg.traces.clone())
+            .unwrap_or_default()
+    }
+
+    /// 保存追踪配置（后台界面）：先写盘再换内存，并同步到运行中的 TraceStore。
+    pub fn save_traces(
+        &self,
+        actor: &str,
+        cfg: crate::trace::TraceConfig,
+    ) -> Result<crate::trace::TraceConfig, ApiError> {
+        let detail = format!(
+            "enabled={} dir={} max_file={}MB retention={}天 redact={} limit={}",
+            cfg.enabled,
+            if cfg.dir.trim().is_empty() { "默认" } else { cfg.dir.as_str() },
+            cfg.max_file_bytes / (1024 * 1024),
+            cfg.retention_days,
+            cfg.redact,
+            cfg.memory_limit
+        );
+        let saved = cfg.clone();
+        self.with_write(actor, "traces.save", "traces", detail, move |next| {
+            next.traces = cfg;
+            Ok(())
+        })?;
+        Ok(saved)
     }
 
     pub fn stats(&self) -> CallStats {

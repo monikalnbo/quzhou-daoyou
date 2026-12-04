@@ -138,12 +138,19 @@ impl AdminRoutingGateway {
     }
 
     fn call_source(&self, src: &ModelSource, system: &str, user: &str) -> Result<String, String> {
-        let settings = sanguai_domain::AiSettings {
-            ai_enabled: true,
-            base_url: src.base_url.clone(),
-            api_key: src.api_key.clone(),
-            model: src.model.clone(),
-        };
+        self.call_source_detailed(src, system, user).0.map_err(|e| e.0)
+    }
+
+    /// 一次模型调用 + 详细采集（HTTP 状态 / usage / reasoning / 耗时）。
+    ///
+    /// 返回 `(结果, 采集数据)`。`Reasoning` 只在接口真的返回了字段时才填，
+    /// 否则明确标 `no_reasoning`，绝不编造。
+    fn call_source_detailed(
+        &self,
+        src: &ModelSource,
+        system: &str,
+        user: &str,
+    ) -> (Result<String, (String, u16)>, CallSample) {
         let url = format!("{}/chat/completions", src.base_url.trim_end_matches('/'));
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_millis(src.timeout_ms.max(1_000)))
@@ -158,27 +165,95 @@ impl AdminRoutingGateway {
         });
         let resp = agent
             .post(&url)
-            .set("Authorization", &format!("Bearer {}", settings.api_key))
+            .set("Authorization", &format!("Bearer {}", src.api_key))
             .set("Content-Type", "application/json")
             .send_json(body);
         match resp {
             Ok(r) => {
-                let v: serde_json::Value =
-                    r.into_json().map_err(|e| format!("响应解析失败：{e}"))?;
-                v["choices"][0]["message"]["content"]
+                let status = r.status();
+                let v: serde_json::Value = match r.into_json() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            Err((format!("响应解析失败：{e}"), status)),
+                            CallSample {
+                                http_status: status,
+                                ..Default::default()
+                            },
+                        )
+                    }
+                };
+                let mut sample = CallSample {
+                    http_status: status,
+                    usage: v.get("usage").filter(|u| !u.is_null()).cloned(),
+                    ..Default::default()
+                };
+                // reasoning / thinking：不同服务字段名不一样，按优先级找。
+                for field in ["reasoning_content", "reasoning", "thinking"] {
+                    if let Some(t) = v["choices"][0]["message"][field].as_str() {
+                        if !t.trim().is_empty() {
+                            sample.reasoning = crate::trace::Reasoning {
+                                returned: true,
+                                text: t.to_string(),
+                                field: field.to_string(),
+                            };
+                            break;
+                        }
+                    }
+                }
+                if !sample.reasoning.returned {
+                    sample.reasoning = crate::trace::Reasoning::none();
+                }
+                let answer = v["choices"][0]["message"]["content"]
                     .as_str()
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "响应里没有回答内容".to_string())
+                    .filter(|s| !s.is_empty());
+                match answer {
+                    Some(text) => {
+                        sample.raw_answer = text.clone();
+                        (Ok(text), sample)
+                    }
+                    None => (
+                        Err(("响应里没有回答内容".to_string(), status)),
+                        sample,
+                    ),
+                }
             }
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
                 let brief: String = text.chars().take(160).collect();
-                Err(format!("HTTP {code}：{brief}"))
+                (
+                    Err((format!("HTTP {code}：{brief}"), code)),
+                    CallSample {
+                        http_status: code,
+                        ..Default::default()
+                    },
+                )
             }
-            Err(e) => Err(format!("网络错误：{e}")),
+            Err(e) => (
+                Err((format!("网络错误：{e}"), 0)),
+                CallSample::default(),
+            ),
         }
     }
+}
+
+/// 一次模型调用的原始采集数据（拼 `ModelCall` 用）。
+#[derive(Default)]
+struct CallSample {
+    http_status: u16,
+    usage: Option<serde_json::Value>,
+    reasoning: crate::trace::Reasoning,
+    raw_answer: String,
+}
+
+/// system 提示词版本号：内容哈希前 12 位（判断「是不是人设/提示词改过」）。
+fn prompt_version(system: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(system.as_bytes());
+    let d = h.finalize();
+    d.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
 impl AdminRoutingGateway {
@@ -251,38 +326,74 @@ impl AiGateway for AdminRoutingGateway {
             .filter(|p| !p.trim().is_empty())
             .unwrap_or(system);
         let label = monster_id.clone().unwrap_or_else(|| "-".to_string());
+        // 只在有追踪上下文时采集（应用层完全无感知）。
+        let tracing = crate::trace::trace_active();
+        let system_version = prompt_version(effective_system);
 
+        // 追踪明细里要带的小妖名（按人格反查）。
+        let trace_base = |model: &str, source_id: &str, source_kind: &str, via: &str| {
+            crate::trace::ModelCall {
+                at_ms: now_ms(),
+                model: model.to_string(),
+                source_id: source_id.to_string(),
+                source_kind: source_kind.to_string(),
+                via: via.to_string(),
+                system_version: system_version.clone(),
+                system_prompt: effective_system.to_string(),
+                user_prompt: user.to_string(),
+                ..Default::default()
+            }
+        };
         // 0) 启用 Python 控制层时，优先把调用整体交给它；连不上再走下面的原生路径。
         if let Some(base) = self.control_base() {
             let started = Instant::now();
             match self.call_control_layer(&base, monster_id.as_deref(), effective_system, user) {
                 Ok(text) => {
                     self.admin.set_control_state("ok", &format!("由 {base} 处理模型调用"));
+                    let ms = started.elapsed().as_millis() as u64;
                     self.admin.note_call(CallRecord {
                         at_ms: now_ms(),
                         monster: label.clone(),
                         source_id: "control-layer".to_string(),
                         model: "-".to_string(),
                         ok: true,
-                        ms: started.elapsed().as_millis() as u64,
+                        ms,
                         note: String::new(),
                         via: "python".to_string(),
                     });
+                    if tracing {
+                        let mut c = trace_base("-", "control-layer", "control_layer", "python");
+                        c.first_attempt_ms = ms;
+                        c.total_ms = ms;
+                        c.http_status = 200;
+                        c.ok = true;
+                        c.answer = text.clone();
+                        crate::trace::trace_call(c);
+                    }
                     return Ok(text);
                 }
                 Err(e) => {
                     self.admin
                         .set_control_state("unreachable", &format!("{base} 调用失败：{e}"));
+                    let ms = started.elapsed().as_millis() as u64;
                     self.admin.note_call(CallRecord {
                         at_ms: now_ms(),
                         monster: label.clone(),
                         source_id: "control-layer".to_string(),
                         model: "-".to_string(),
                         ok: false,
-                        ms: started.elapsed().as_millis() as u64,
+                        ms,
                         note: format!("{e}；已回退到内置路由"),
                         via: "python".to_string(),
                     });
+                    if tracing {
+                        let mut c = trace_base("-", "control-layer", "control_layer", "python");
+                        c.first_attempt_ms = ms;
+                        c.total_ms = ms;
+                        c.ok = false;
+                        c.error = e.clone();
+                        crate::trace::trace_call(c);
+                    }
                     // 落回下面的原生路径
                 }
             }
@@ -304,7 +415,19 @@ impl AiGateway for AdminRoutingGateway {
                 note: "没有可用模型来源（全部停用或未配置）".to_string(),
                 via: "native".to_string(),
             });
+            if tracing {
+                let mut c = trace_base("-", "local-fallback", "local_fallback", "local");
+                c.ok = false;
+                c.error = "没有可用模型来源（全部停用或未配置）".to_string();
+                crate::trace::trace_call(c);
+            }
             return self.fallback.complete(system, user);
+        };
+        // 该小妖有没有被单独指定来源 —— 用于区分「专属模型」与「全局默认」。
+        let source_kind = if monster_id.is_some() && self.admin.routing().monsters.contains_key(monster_id.as_deref().unwrap_or("")) {
+            "dedicated"
+        } else {
+            "global_default"
         };
         if src.api_key.trim().is_empty() {
             self.admin.note_call(CallRecord {
@@ -317,6 +440,12 @@ impl AiGateway for AdminRoutingGateway {
                 note: "来源未配置 API Key，走本地兜底".to_string(),
                 via: "native".to_string(),
             });
+            if tracing {
+                let mut c = trace_base(&src.model, &src.id, source_kind, "native");
+                c.ok = false;
+                c.error = "来源未配置 API Key，走本地兜底".to_string();
+                crate::trace::trace_call(c);
+            }
             return self.fallback.complete(system, user);
         }
 
@@ -332,6 +461,12 @@ impl AiGateway for AdminRoutingGateway {
                 note: "并发已满或处于失败冷却，走本地兜底".to_string(),
                 via: "native".to_string(),
             });
+            if tracing {
+                let mut c = trace_base(&src.model, &src.id, source_kind, "native");
+                c.ok = false;
+                c.error = "并发已满或处于失败冷却，走本地兜底".to_string();
+                crate::trace::trace_call(c);
+            }
             return self.fallback.complete(system, user);
         }
 
@@ -339,14 +474,24 @@ impl AiGateway for AdminRoutingGateway {
         let mut last_err = String::new();
         let mut ok = false;
         let mut answer = None;
+        let mut first_attempt_ms = 0u64;
+        let mut sample = CallSample::default();
+        let mut attempts = 0u32;
         for attempt in 0..=src.retries {
-            match self.call_source(&src, effective_system, user) {
+            attempts = attempt + 1;
+            let t = Instant::now();
+            let (res, s) = self.call_source_detailed(&src, effective_system, user);
+            if attempt == 0 {
+                first_attempt_ms = t.elapsed().as_millis() as u64;
+            }
+            sample = s;
+            match res {
                 Ok(text) => {
                     ok = true;
                     answer = Some(text);
                     break;
                 }
-                Err(e) => {
+                Err((e, _)) => {
                     last_err = format!("第{}次：{}", attempt + 1, e);
                     if attempt < src.retries {
                         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -370,6 +515,21 @@ impl AiGateway for AdminRoutingGateway {
             },
             via: "native".to_string(),
         });
+        if tracing {
+            let mut c = trace_base(&src.model, &src.id, source_kind, "native");
+            c.first_attempt_ms = first_attempt_ms;
+            c.total_ms = ms;
+            c.http_status = sample.http_status;
+            c.ok = ok;
+            c.retries = attempts.saturating_sub(1);
+            c.usage = sample.usage;
+            c.reasoning = sample.reasoning;
+            c.answer = sample.raw_answer;
+            if !ok {
+                c.error = last_err;
+            }
+            crate::trace::trace_call(c);
+        }
         match answer {
             Some(text) if ok => Ok(text),
             _ => self.fallback.complete(system, user),

@@ -1690,11 +1690,89 @@ impl eframe::App for VisitorApp {
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
                     ui.add_space(kit::SP2);
-                    let offline = self.input_offline();
-                    let busy = if self.thinking { Some(monster_by_id(&self.cur).name) } else { None };
-                    if let Some(st) = self.chats.get_mut(&sess) {
-                        // 胶囊形输入：白底 + 全圆角 + 柔和阴影（kit::compose_block，见报告）。
-                        action = kit::compose_block(ui, st, offline, busy);
+                    // 景区公用机没有键盘：不画任何可输入的文本框（画了就会拉起系统软键盘），
+                    // 发问全部靠下面两行「点一句直接问」的按键。
+                    egui::Frame::none()
+                        .fill(kit::C_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                        .rounding(egui::Rounding::same(kit::R_PILL))
+                        .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP1))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("这台公用机没有键盘，点下面的问题直接问小妖。")
+                                    .size(kit::T_BODY)
+                                    .color(kit::C_GREY),
+                            );
+                            ui.add_space(2.0);
+                        });
+                    // ① 点着问：三句常用问题，单击直接发（不需要打字）。
+                    let mut quick: Vec<String> = self
+                        .seed_visitor
+                        .iter()
+                        .take(3)
+                        .map(|qa| qa.q.clone())
+                        .collect();
+                    if quick.is_empty() {
+                        // 资源包缺失时的兜底：也要保证公用机上永远有点得动的问题。
+                        quick = ["衢州有什么好玩的", "附近有什么好吃的", "怎么去江郎山"]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect();
+                    }
+                    let can_ask = !self.input_offline() && !self.thinking;
+                    if !quick.is_empty() {
+                        ui.add_space(kit::SP1);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("点一句直接问：")
+                                    .size(kit::T_AUX)
+                                    .color(kit::C_GREY),
+                            );
+                            for q in &quick {
+                                let r = ui.add_enabled(
+                                    can_ask,
+                                    egui::Button::new(
+                                        RichText::new(q).size(kit::T_AUX).color(kit::C_INK),
+                                    )
+                                    .fill(kit::C_CARD)
+                                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                                    .rounding(egui::Rounding::same(kit::R_PILL)),
+                                );
+                                if r.clicked() {
+                                    action = Some(kit::ChatAction::Send(q.clone()));
+                                }
+                            }
+                        });
+                    }
+                    // ② 上次的回答给了追问建议时，同样只靠点。
+                    let sugg: Vec<String> = self
+                        .chats
+                        .get(&sess)
+                        .map(|st| st.suggestions.clone())
+                        .unwrap_or_default();
+                    if !sugg.is_empty() {
+                        ui.add_space(kit::SP1);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("还可以问：").size(kit::T_AUX).color(kit::C_GREY),
+                            );
+                            for q in sugg.iter().take(3) {
+                                let r = ui.add_enabled(
+                                    can_ask,
+                                    egui::Button::new(
+                                        RichText::new(q).size(kit::T_AUX).color(kit::C_TEAL),
+                                    )
+                                    .fill(kit::C_CARD)
+                                    .stroke(egui::Stroke::new(1.0_f32, kit::C_TEAL))
+                                    .rounding(egui::Rounding::same(kit::R_PILL)),
+                                );
+                                if r.clicked() {
+                                    action = Some(kit::ChatAction::Send(q.clone()));
+                                }
+                            }
+                        });
                     }
                 });
             });
@@ -1993,14 +2071,12 @@ impl VisitorApp {
                         }
 
                         ui.add_space(kit::SP2);
-                        ui.horizontal(|ui| {
-                            let ok = self.exit_pwd.chars().count() >= 4;
-                            let can = !self.exit_busy && locked_left <= 0.0 && ok;
-                            let txt = if self.exit_busy { "核对中…" } else { "确定退出" };
-                            if kit::primary_button(ui, txt, kit::C_TEAL).clicked() && can {
-                                submit = true;
-                            }
-                        });
+                        let ok = self.exit_pwd.chars().count() >= 4;
+                        let can = !self.exit_busy && locked_left <= 0.0 && ok;
+                        let txt = if self.exit_busy { "核对中…" } else { "确定退出" };
+                        if kit::primary_button(ui, txt, kit::C_TEAL).clicked() && can {
+                            submit = true;
+                        }
                     });
             });
         if let Some(k) = press {

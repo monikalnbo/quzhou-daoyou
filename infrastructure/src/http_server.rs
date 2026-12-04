@@ -55,6 +55,8 @@ pub struct ServerState {
     ///
     /// 界面与 HTTP 共用同一个实例：后台改了，商家端下一次请求就能拉到。
     pub admin: Arc<crate::platform_admin::PlatformAdmin>,
+    /// 全链路追踪存储（服务端 /v1/events 收上报 + 后台查询/导出共用）。
+    pub traces: Arc<crate::trace::TraceStore>,
 }
 
 /// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
@@ -271,7 +273,7 @@ fn append_received_event(dir: &std::path::Path, line: &str) -> std::io::Result<(
 /// 其中 `event` 就是客户端上报上来的原始事件（服务端不再二次脱敏，客户端已做）。
 /// 响应把服务端 `request_id` 一并回给调用方，可由它去日志里逐条对上。
 async fn ingest_events(
-    State(_st): State<ServerState>,
+    State(st): State<ServerState>,
     req: Request<axum::body::Body>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // 鉴权已由中间件完成。
@@ -288,6 +290,33 @@ async fn ingest_events(
     let batch: EventBatch = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("上报体解析失败：{e}")))?;
     let n = batch.events.len();
+    // 客户端追踪（可选）：按 trace_id 幂等，重复上报直接忽略。
+    let mut trace_state = "none";
+    if let Some(tv) = &batch.trace {
+        match serde_json::from_value::<crate::trace::TraceRecord>(tv.clone()) {
+            Ok(mut rec) => {
+                if rec.received_ms == 0 {
+                    rec.received_ms = now_ms();
+                }
+                if rec.client.trim().is_empty() {
+                    rec.client = "client".to_string();
+                }
+                match st.traces.append_if_new(rec) {
+                    Ok(true) => trace_state = "stored",
+                    Ok(false) => trace_state = "duplicate",
+                    Err(e) => {
+                        // 追踪写失败不能影响事件上报结果（也不影响对话）。
+                        crate::applog::warn("追踪", format!("客户端追踪落盘失败：{e}"));
+                        trace_state = "failed";
+                    }
+                }
+            }
+            Err(e) => {
+                crate::applog::warn("追踪", format!("客户端追踪解析失败：{e}"));
+                trace_state = "invalid";
+            }
+        }
+    }
     let received_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -314,6 +343,7 @@ async fn ingest_events(
         "accepted": n,
         "request_id": rid,
         "stored_path": dir.join("received-events.jsonl").display().to_string(),
+        "trace": trace_state,
     })))
 }
 
@@ -397,8 +427,26 @@ async fn ping(
 
 async fn chat(
     State(st): State<ServerState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ChatRequest>,
-) -> Result<Json<ChatResponse>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
+    // 全链路追踪：客户端可用 X-Trace-Id 传入（没有就服务端生成），
+    // 客户端标识（游客/商家/客服）用 X-Client，缺省按 context 推断。
+    let trace_id = headers
+        .get("x-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(crate::api_contract::new_request_id);
+    let client = headers
+        .get("x-client")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match req.context.as_str() {
+            "shop" => "merchant".to_string(),
+            _ => "visitor".to_string(),
+        });
     let message = req.message.trim().to_string();
     if message.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "message 不能为空".to_string()));
@@ -413,6 +461,22 @@ async fn chat(
                 quota_total: q.as_ref().map(|v| v.quota_total).unwrap_or(0),
                 quota_used: q.as_ref().map(|v| v.quota_used).unwrap_or(0),
             }));
+            // 失败也要留痕：额度用尽是一次「有提问、没调模型」的失败链路。
+            let mut rec = crate::trace::TraceRecord::new(&trace_id);
+            rec.session_id = req.session_id.clone().unwrap_or_default();
+            rec.merchant_id = req.shop_id.clone().unwrap_or_default();
+            rec.client = client.clone();
+            rec.context = req.context.clone();
+            rec.monster = req.monster.clone();
+            rec.question = message.clone();
+            rec.question_ms = now_ms();
+            rec.received_ms = now_ms();
+            rec.answer_source = "quota_exhausted".to_string();
+            rec.failed = true;
+            rec.error = "今天的免费次数用完了".to_string();
+            if let Err(e) = traces.append_if_new(rec) {
+                crate::applog::warn("追踪", format!("额度失败链路落盘失败：{e}"));
+            }
             // 只回人话，不回显 `code=40201` —— 客户端靠状态码判断用尽，
             // 界面上不该出现错误码这类技术信息。
             return Err((
@@ -423,6 +487,7 @@ async fn chat(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
     }
     let services = st.services.clone();
+    let traces = st.traces.clone();
     // 服务端也记一条：上下文 / 角色 / 字数 / 原话（不记设备 id 等标识）。
     crate::applog::info(
         "对话",
@@ -434,68 +499,44 @@ async fn chat(
             message
         ),
     );
+    // 追踪要用的字段先拷出来（spawn_blocking 会移动 req）。
+    let trace_ctx = crate::trace::TraceCtx {
+        trace_id: trace_id.clone(),
+        session_id: req.session_id.clone().unwrap_or_default(),
+        merchant_id: req.shop_id.clone().unwrap_or_default(),
+        client: client.clone(),
+        context: req.context.clone(),
+        monster: req.monster.clone(),
+        monster_name: String::new(),
+        question: message.clone(),
+        question_ms: now_ms(),
+    };
     let t0 = std::time::Instant::now();
     let resp = tokio::task::spawn_blocking(move || -> Result<ChatResponse, (StatusCode, String)> {
-        // 阶段 2：带设备 / 会话标识的请求走会话用例（自动开始或恢复会话）；
-        // 不带时保持阶段 1 行为（只记咨询，不建会话），旧客户端零改动。
-        let session_aware = req
-            .device_id
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-            || req
-                .session_id
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-
-        if !session_aware {
-            return match req.context.as_str() {
-                "shop" => {
-                    let id = req
-                        .shop_id
-                        .clone()
-                        .ok_or_else(|| (StatusCode::BAD_REQUEST, "shop 上下文需要 shop_id".to_string()))?;
-                    services.ask_shop(&id, &message).map_err(err_status)
-                }
-                _ => Ok(services.ask_visitor(&req.monster, &message)),
+        // 在这个阻塞线程里开追踪上下文；应用层与网关都不改签名，
+        // 网关读线程局部上下文把每次模型调用明细挂在同一 trace 上。
+        crate::trace::trace_begin(trace_ctx.clone());
+        let out = run_chat(services, req, message);
+        let (ctx, calls) = crate::trace::trace_finish();
+        if let Some(ctx) = ctx {
+            let (answer, source, ok) = match &out {
+                Ok(r) => (r.answer.clone(), r.source.clone(), true),
+                Err((_, msg)) => (String::new(), "error".to_string(), false),
             };
-        }
-
-        // 只给了 session_id 时，用会话里记录的设备 / 店铺 / 小妖补全入参。
-        let mut start = SessionStart {
-            channel: req.context.clone(),
-            device_id: req.device_id.clone().unwrap_or_default(),
-            shop_id: req.shop_id.clone(),
-            monster: req.monster.clone(),
-            device_name: req.device_name.clone().unwrap_or_default(),
-        };
-        if let Some(sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some(existing) = services.get_session(sid) {
-                if start.device_id.trim().is_empty() {
-                    start.device_id = existing.device_id.clone();
-                }
-                if start.shop_id.is_none() {
-                    start.shop_id = existing.shop_id.clone();
-                }
-                if start.monster.trim().is_empty() {
-                    start.monster = existing.monster.clone();
-                }
-                if start.channel.trim().is_empty() {
-                    start.channel = existing.channel.clone();
+            let mut rec = crate::trace::build_record(&ctx, calls, &answer, &source);
+            rec.timings.server_ms = t0.elapsed().as_millis() as u64;
+            if !ok {
+                rec.failed = true;
+                if let Err((_, msg)) = &out {
+                    rec.error = msg.clone();
                 }
             }
+            // 追踪写失败不能拖垮对话 —— 只记日志。
+            if let Err(e) = traces.append(rec) {
+                crate::applog::warn("追踪", format!("服务端追踪落盘失败：{e}"));
+            }
         }
-
-        if start.channel == "shop" {
-            services
-                .ask_shop_session(&start, &message)
-                .map_err(store_status)
-        } else {
-            services
-                .ask_visitor_session(&start, &message)
-                .map_err(store_status)
-        }
+        out
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败：{e}")))
@@ -517,8 +558,84 @@ async fn chat(
             format!("回答失败 HTTP {}：{}（{}ms）", code.as_u16(), msg, t0.elapsed().as_millis()),
         );
     })
-    .map(Json);
+    .map(|j| {
+        // 把 trace_id 回给客户端：客户端可带在同一次提问的后续事件里，
+        // 后台就能按同一个 id 把「客户端 → 服务端 → 模型」串起来。
+        let mut r = Json(j).into_response();
+        if let Ok(v) = axum::http::HeaderValue::from_str(&trace_id) {
+            r.headers_mut().insert("x-trace-id", v);
+        }
+        r
+    });
     resp
+}
+
+/// chat 的业务主体（放在独立函数里，便于在 spawn_blocking 内部开/关追踪上下文）。
+fn run_chat(
+    services: Arc<SanGuaiServices>,
+    req: ChatRequest,
+    message: String,
+) -> Result<ChatResponse, (StatusCode, String)> {
+    // 阶段 2：带设备 / 会话标识的请求走会话用例（自动开始或恢复会话）；
+    // 不带时保持阶段 1 行为（只记咨询，不建会话），旧客户端零改动。
+    let session_aware = req
+        .device_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || req
+            .session_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+    if !session_aware {
+        return match req.context.as_str() {
+            "shop" => {
+                let id = req
+                    .shop_id
+                    .clone()
+                    .ok_or_else(|| (StatusCode::BAD_REQUEST, "shop 上下文需要 shop_id".to_string()))?;
+                services.ask_shop(&id, &message).map_err(err_status)
+            }
+            _ => Ok(services.ask_visitor(&req.monster, &message)),
+        };
+    }
+
+    // 只给了 session_id 时，用会话里记录的设备 / 店铺 / 小妖补全入参。
+    let mut start = SessionStart {
+        channel: req.context.clone(),
+        device_id: req.device_id.clone().unwrap_or_default(),
+        shop_id: req.shop_id.clone(),
+        monster: req.monster.clone(),
+        device_name: req.device_name.clone().unwrap_or_default(),
+    };
+    if let Some(sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(existing) = services.get_session(sid) {
+            if start.device_id.trim().is_empty() {
+                start.device_id = existing.device_id.clone();
+            }
+            if start.shop_id.is_none() {
+                start.shop_id = existing.shop_id.clone();
+            }
+            if start.monster.trim().is_empty() {
+                start.monster = existing.monster.clone();
+            }
+            if start.channel.trim().is_empty() {
+                start.channel = existing.channel.clone();
+            }
+        }
+    }
+
+    if start.channel == "shop" {
+        services
+            .ask_shop_session(&start, &message)
+            .map_err(store_status)
+    } else {
+        services
+            .ask_visitor_session(&start, &message)
+            .map_err(store_status)
+    }
 }
 
 async fn list_shops(State(st): State<ServerState>) -> Json<Vec<sanguai_domain::ShopSummary>> {
@@ -1545,6 +1662,7 @@ pub fn router(services: Arc<SanGuaiServices>) -> Router {
         billing: Arc::new(BillingStore::demo()),
         merchant: Arc::new(MerchantStore::demo()),
         admin: crate::platform_admin::PlatformAdmin::demo(),
+        traces: crate::trace::TraceStore::with_dir(crate::db_path("traces")),
     })
 }
 
@@ -1556,6 +1674,21 @@ pub fn router_with_stores_and_admin(
     merchant: Arc<MerchantStore>,
     admin: Arc<crate::platform_admin::PlatformAdmin>,
 ) -> Router {
+    // 用后台配置里的目录 / 容量 / 保留天数开追踪存储（不写死路径）。
+    let traces = crate::trace::TraceStore::open(admin.traces());
+    router_with_stores_admin_traces(services, support, billing, merchant, admin, traces)
+}
+
+/// 同 [`router_with_stores_and_admin`]，但追踪存储由调用方传入
+/// （后台界面也要读同一份追踪数据，所以必须共用同一个实例）。
+pub fn router_with_stores_admin_traces(
+    services: Arc<SanGuaiServices>,
+    support: Arc<SupportStore>,
+    billing: Arc<BillingStore>,
+    merchant: Arc<MerchantStore>,
+    admin: Arc<crate::platform_admin::PlatformAdmin>,
+    traces: Arc<crate::trace::TraceStore>,
+) -> Router {
     router_with_state(ServerState {
         services,
         handoffs: Arc::new(Mutex::new(Vec::new())),
@@ -1563,6 +1696,7 @@ pub fn router_with_stores_and_admin(
         billing,
         merchant,
         admin,
+        traces,
     })
 }
 
@@ -1579,6 +1713,7 @@ pub fn router_with_stores(
         billing,
         merchant: Arc::new(MerchantStore::demo()),
         admin: crate::platform_admin::PlatformAdmin::demo(),
+        traces: crate::trace::TraceStore::with_dir(crate::db_path("traces")),
     })
 }
 

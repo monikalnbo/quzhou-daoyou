@@ -446,6 +446,7 @@ pub struct ChatResponse {
     /// 阶段 2：本次提问的主题 id
     #[serde(default)]
     pub topic: Option<String>,
+
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

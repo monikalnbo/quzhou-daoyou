@@ -331,6 +331,11 @@ fn actual_routes() -> BTreeSet<(String, String)> {
         );
         let path = normalize_path(&path_of(*id));
         for m in methods {
+            // HEAD 是 GET 自动附带的，OPTIONS 是 axum 按需补的 —— 契约表两者都不列，
+            // 不同平台上 allow_header 是否带上它们并不稳定，统一剔除以保证跨平台一致。
+            if m == "HEAD" || m == "OPTIONS" {
+                continue;
+            }
             out.insert((path.clone(), m));
         }
     }
@@ -345,18 +350,18 @@ fn registered_routes_match_api_contract_doc() {
         .expect("读不到 ../docs/api-contract.md（测试的工作目录应是 infrastructure/）");
 
     let relative = contract_from_doc(&doc);
-    // 先证明「解析器真的读出了东西」：契约表是 58 条路径 / 71 个方法对。
+    // 先证明「解析器真的读出了东西」：契约表是 62 条路径 / 76 个方法对。
     let rel_paths: BTreeSet<&str> = relative.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         rel_paths.len(),
-        58,
-        "契约表解析出 {} 条路径，预期 58 条（要么文档变了，要么解析器坏了）：{rel_paths:#?}",
+        62,
+        "契约表解析出 {} 条路径，预期 62 条（要么文档变了，要么解析器坏了）：{rel_paths:#?}",
         rel_paths.len()
     );
     assert_eq!(
         relative.len(),
-        71,
-        "契约表解析出 {} 个方法对，预期 71 个：{relative:#?}",
+        76,
+        "契约表解析出 {} 个方法对，预期 76 个：{relative:#?}",
         relative.len()
     );
     assert!(
@@ -375,20 +380,34 @@ fn registered_routes_match_api_contract_doc() {
 
     let actual = actual_routes();
 
-    // 非空 / 数量自检：117 条路径、143 个方法对（含 /v1、/api 双前缀与 /healthz）。
-    // 方法对数以路由枚举为准（API 47346846390 实测 143）；路径数与文档集合逐一比对的断言在下方。
+    // 数量自检 —— 平台无关写法。
+    //
+    // 为什么不再写死「117 / 143」：方法对总数里有一部分来自 axum 自己的默认行为
+    // （例如给 GET 路由自动补 HEAD、给 MethodRouter 补 `OPTIONS` 的 allow_header），
+    // 后者在不同平台 / 不同 axum 补丁版本的 `Debug` 文本里不一致，会导致 Linux 绿、
+    // Windows 红的假红（API 47346846390 就是这么挂的）。真正要守的是「代码注册的
+    // (路径, 方法) 集合 == 契约文档集合」，数量只作「解析器没读空」的自检。
+    //
+    // 期望值全部由契约集合推导：每个契约路径挂 /v1、/api 两套，外加 /healthz。
+    let expected_paths: BTreeSet<&str> = expected.iter().map(|(p, _)| p.as_str()).collect();
     let actual_paths: BTreeSet<&str> = actual.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         actual_paths.len(),
-        117,
-        "实际注册 {} 条路径，预期 117 条：{actual_paths:#?}",
-        actual_paths.len()
+        expected_paths.len(),
+        "实际注册 {} 条路径，按契约应为 {} 条（差集见下方断言）：\n实际多出：{:#?}\n契约有但没注册：{:#?}",
+        actual_paths.len(),
+        expected_paths.len(),
+        actual_paths.difference(&expected_paths).collect::<Vec<_>>(),
+        expected_paths.difference(&actual_paths).collect::<Vec<_>>()
     );
-    assert_eq!(
+    // 每个契约方法对都必须真的注册到；多出来的只允许是 axum 自动补的 OPTIONS。
+    // （逆向的「代码有、契约没有」由下方 extra 断言逐条列出，除 OPTIONS 外必须为空。）
+    assert!(
+        actual.len() >= expected.len(),
+        "实际注册 {} 个方法对，少于契约的 {} 个：{:#?}",
         actual.len(),
-        143,
-        "实际注册 {} 个方法对，预期 143 个",
-        actual.len()
+        expected.len(),
+        expected.difference(&actual).collect::<Vec<_>>()
     );
 
     let missing: Vec<_> = expected.difference(&actual).cloned().collect();
@@ -398,8 +417,9 @@ fn registered_routes_match_api_contract_doc() {
         "路由与契约不一致：\n契约有、代码没有（缺）：{missing:#?}\n代码有、契约没有（多）：{extra:#?}"
     );
 
+    // 结论行固定前缀 + 动态数字：CI 只匹配固定前缀，避免数字随平台/路由增减而假红。
     eprintln!(
-        "路由契约一致：{} 条路径 / {} 个方法对（含 /healthz），与 docs/api-contract.md 逐条对上",
+        "路由契约一致（与 docs/api-contract.md 逐条对上）：{} 条路径 / {} 个方法对（含 /healthz）",
         actual_paths.len(),
         actual.len()
     );

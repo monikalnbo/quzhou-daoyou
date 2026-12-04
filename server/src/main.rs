@@ -92,6 +92,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
     let (services, store, admin) = build_services();
     let (support, billing, merchant) = build_stores();
+    // 全链路追踪：HTTP 接口与后台界面共用同一个实例（同一份目录 / 同一批文件）。
+    let traces = sanguai_infrastructure::trace::TraceStore::open(admin.traces());
 
     let headless = std::env::args().any(|a| a == "--headless")
         || std::env::var("SANGUAI_HEADLESS").map(|v| v == "1").unwrap_or(false);
@@ -101,8 +103,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         applog::info("启动", "无窗口模式（--headless / SANGUAI_HEADLESS=1）：只跑 API");
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook_router(
-            sanguai_infrastructure::http_server::router_with_stores_and_admin(
-                services, support, billing, merchant, admin,
+            sanguai_infrastructure::http_server::router_with_stores_admin_traces(
+                services, support, billing, merchant, admin, traces,
             ),
             &addr,
             shutdown_hook,
@@ -122,6 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let support = support.clone();
         let billing = billing.clone();
         let merchant = merchant.clone();
+        let traces = traces.clone();
         applog::info("启动", "API 服务在后台线程启动，管理窗口在主线程");
         let api_addr = addr.clone();
         let api_err_thread = api_err.clone();
@@ -129,8 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
             if let Err(e) = rt.block_on(
                 sanguai_infrastructure::http_server::serve_with_shutdown_hook_router(
-                    sanguai_infrastructure::http_server::router_with_stores_and_admin(
-                        services, support, billing, merchant, admin,
+                    sanguai_infrastructure::http_server::router_with_stores_admin_traces(
+                        services, support, billing, merchant, admin, traces,
                     ),
                     &api_addr,
                     shutdown_hook,
@@ -155,6 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_services = services.clone();
     let admin_for_ui = admin.clone();
     let billing_for_ui = billing.clone();
+    let traces_for_ui = traces.clone();
     let result = eframe::run_native(
         "三小妖上岗 · 后台",
         options,
@@ -168,6 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 admin_for_ui,
                 billing_for_ui,
                 api_err,
+                traces_for_ui,
             )))
         }),
     );
@@ -194,6 +199,7 @@ enum View {
     Quota,
     Endpoints,
     Audit,
+    Traces,
 }
 
 struct AdminApp {
@@ -238,6 +244,20 @@ struct AdminApp {
     old_pwd: String,
     new_pwd: String,
     admin_status: String,
+    // ---- 全链路追踪 ----
+    traces: Arc<sanguai_infrastructure::trace::TraceStore>,
+    trace_cfg: sanguai_infrastructure::trace::TraceConfig,
+    /// 列表筛选表单
+    tr_trace_id: String,
+    tr_session: String,
+    tr_merchant: String,
+    tr_model: String,
+    tr_failed_only: bool,
+    tr_limit: usize,
+    /// 当前筛出的列表与选中的详情
+    tr_rows: Vec<sanguai_infrastructure::trace::TraceRecord>,
+    tr_selected: Option<sanguai_infrastructure::trace::TraceRecord>,
+    tr_status: String,
 }
 
 impl AdminApp {
@@ -249,8 +269,10 @@ impl AdminApp {
         admin: Arc<PlatformAdmin>,
         billing: Arc<BillingStore>,
         api_err: Arc<std::sync::Mutex<Option<String>>>,
+        traces: Arc<sanguai_infrastructure::trace::TraceStore>,
     ) -> Self {
         let settings = store.ai_settings();
+        let trace_cfg = traces.config();
         // 界面一打开就把后台配置读出来当草稿（还没登录也能看，改才需要登录）。
         let sources = admin.sources_masked();
         let routing = admin.routing();
@@ -292,6 +314,17 @@ impl AdminApp {
             old_pwd: String::new(),
             new_pwd: String::new(),
             admin_status: String::new(),
+            traces,
+            trace_cfg,
+            tr_trace_id: String::new(),
+            tr_session: String::new(),
+            tr_merchant: String::new(),
+            tr_model: String::new(),
+            tr_failed_only: false,
+            tr_limit: 100,
+            tr_rows: Vec::new(),
+            tr_selected: None,
+            tr_status: String::new(),
         }
     }
 
@@ -569,6 +602,7 @@ impl eframe::App for AdminApp {
                     (View::Quota, "额度与套餐"),
                     (View::Endpoints, "集中端点"),
                     (View::Audit, "审计日志"),
+                    (View::Traces, "全链路追踪"),
                     (View::Ai, "AI 兜底配置"),
                     (View::Shops, "店铺列表"),
                     (View::Weekly, "小妖周报"),
@@ -610,6 +644,7 @@ impl eframe::App for AdminApp {
                     View::Quota => self.view_quota(ui),
                     View::Endpoints => self.view_endpoints(ui),
                     View::Audit => self.view_audit(ui),
+                    View::Traces => self.view_traces(ui),
                     View::Ai => self.view_ai(ui),
                     View::Shops => self.view_shops(ui),
                     View::Weekly => self.view_weekly(ui),
@@ -1211,6 +1246,344 @@ impl AdminApp {
         });
     }
 
+    // ================= 全链路追踪（阶段二） =================
+
+    fn tr_query(&self) -> sanguai_infrastructure::trace::TraceQuery {
+        use sanguai_infrastructure::trace::TraceQuery;
+        let opt = |v: &str| {
+            let t = v.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        TraceQuery {
+            trace_id: opt(&self.tr_trace_id),
+            session_id: opt(&self.tr_session),
+            merchant_id: opt(&self.tr_merchant),
+            client: None,
+            monster: None,
+            model: opt(&self.tr_model),
+            failed_only: if self.tr_failed_only { Some(true) } else { None },
+            since_ms: None,
+            until_ms: None,
+            limit: Some(self.tr_limit.clamp(1, 1000)),
+        }
+    }
+
+    fn do_trace_query(&mut self) {
+        self.tr_rows = self.traces.query(&self.tr_query());
+        self.tr_status = format!("筛出 {} 条（最新在前）。", self.tr_rows.len());
+    }
+
+    fn do_trace_export(&mut self) {
+        let text = self.traces.export_jsonl(&self.tr_query());
+        if text.trim().is_empty() {
+            self.tr_status = "当前筛选没有记录，未导出。".to_string();
+            return;
+        }
+        let dir = self.traces.dir();
+        let name = format!("traces-export-{}.jsonl", utc_stamp());
+        let path = dir.join(&name);
+        let _ = std::fs::create_dir_all(&dir);
+        match std::fs::write(&path, text.as_bytes()) {
+            Ok(()) => self.tr_status = format!("已导出 {} 条到 {}", text.lines().count(), path.display()),
+            Err(e) => self.tr_status = format!("导出失败：{e}"),
+        }
+    }
+
+    fn do_trace_save_cfg(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self.admin.save_traces(&actor, self.trace_cfg.clone()) {
+            Ok(cfg) => {
+                // 本进程内的监听实例同步生效（目录 / 保留天数 / 开关）。
+                self.traces.set_config(cfg.clone());
+                self.trace_cfg = cfg;
+                self.tr_status = "追踪配置已保存：下一次写日志即按新配置。".to_string();
+            }
+            Err(e) => self.tr_status = format!("保存失败：{}", e.message),
+        }
+    }
+
+    fn do_trace_prune(&mut self) {
+        let n = self.traces.prune();
+        self.tr_status = format!("按保留 {} 天清理，删除 {} 个过期文件。", self.trace_cfg.retention_days, n);
+    }
+
+    fn view_traces(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(200, 60, 50);
+
+        kit::header(
+            ui,
+            "全链路追踪",
+            "用户问题 / 模型思考 / 模型回答 / 链路耗时 / 报错；按 trace_id 串起一次提问的全过程",
+            "平台上下文",
+        );
+
+        // ---- 状态概览 ----
+        let stats = self.traces.stats();
+        let s_of = |k: &str| stats.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("落盘状态").size(17.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            let enabled = self.trace_cfg.enabled;
+            ui.label(
+                RichText::new(if enabled {
+                    "● 追踪已开启：每次提问都会落一条 trace（写失败不影响对话）"
+                } else {
+                    "○ 追踪已关闭：不再写新 trace，已有文件保留"
+                })
+                .color(if enabled { kit::C_TEAL } else { kit::C_GREY }),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "目录：{}\n文件 {} 个 · 占用 {} 字节 · 近期失败 {} 条 · 写失败计数 {}",
+                    s_of("dir"),
+                    s_of("files"),
+                    s_of("bytes"),
+                    s_of("recent_failed"),
+                    s_of("write_errors"),
+                ))
+                .size(12.5)
+                .color(kit::C_GREY),
+            );
+        });
+
+        // ---- 筛选 ----
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("筛选").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            let fw = ui.available_width().min(360.0);
+            kit::form_label(ui, "trace_id（完整或留空）");
+            kit::form_input(ui, &mut self.tr_trace_id, "例如 t-1730000000-ab12", fw);
+            kit::form_label(ui, "会话 id");
+            kit::form_input(ui, &mut self.tr_session, "session_id", fw);
+            kit::form_label(ui, "商家 id");
+            kit::form_input(ui, &mut self.tr_merchant, "商家 / 店铺 id", fw);
+            kit::form_label(ui, "模型名");
+            kit::form_input(ui, &mut self.tr_model, "例如 gpt-4o-mini", fw);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.tr_failed_only, "只看失败");
+                ui.add_space(12.0);
+                ui.label("最多条数");
+                let mut lim = self.tr_limit as i32;
+                if ui.add(egui::DragValue::new(&mut lim).range(1..=1000)).changed() {
+                    self.tr_limit = lim.max(1) as usize;
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if kit::primary_button(ui, "查询", kit::C_TEAL).clicked() {
+                    self.do_trace_query();
+                }
+                if kit::ghost_button(ui, "导出 JSONL").clicked() {
+                    self.do_trace_export();
+                }
+                if !self.tr_status.is_empty() {
+                    ui.label(RichText::new(&self.tr_status).size(12.5).color(kit::C_GREY));
+                }
+            });
+        });
+
+        // ---- 列表 ----
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("记录列表（最新在前）").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            if self.tr_rows.is_empty() {
+                ui.label(RichText::new("还没有加载记录：点上面的「查询」，或等客户端上报。").size(12.5).color(kit::C_GREY));
+            }
+            let rows = self.tr_rows.clone();
+            for r in rows {
+                let when = ms_to_local(&r.received_ms);
+                let head = format!(
+                    "{} · {} · {} · {} · {}ms{}",
+                    when,
+                    if r.client.is_empty() { "?" } else { r.client.as_str() },
+                    if r.monster_name.is_empty() { r.monster.as_str() } else { r.monster_name.as_str() },
+                    if r.answer_source.is_empty() { "-" } else { r.answer_source.as_str() },
+                    r.timings.server_ms,
+                    if r.failed { " · 失败" } else { "" },
+                );
+                let q: String = r.question.chars().take(60).collect();
+                let label = if q.is_empty() { head.clone() } else { format!("{head}\n问：{q}") };
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(if r.failed { red } else { kit::C_TEAL }),
+                )
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(egui::Stroke::NONE);
+                if ui.add(btn).clicked() {
+                    self.tr_selected = Some(r.clone());
+                }
+            }
+        });
+
+        // ---- 详情 ----
+        if let Some(r) = self.tr_selected.clone() {
+            self.trace_detail(ui, &r);
+        }
+
+        // ---- 配置 ----
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("追踪配置（后台可调，不写死）").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.trace_cfg.enabled, "记录全链路追踪");
+            ui.checkbox(&mut self.trace_cfg.redact, "敏感信息打码（手机号 / 身份证等）");
+            ui.add_space(6.0);
+            let fw = ui.available_width().min(420.0);
+            kit::form_label(ui, "落盘目录（留空 = 程序同目录 logs/traces）");
+            kit::form_input(ui, &mut self.trace_cfg.dir, "例如 D:\\sanguai\\logs\\traces", fw);
+            ui.horizontal(|ui| {
+                ui.label("单文件上限（MB）");
+                let mut mb = (self.trace_cfg.max_file_bytes / (1024 * 1024)).max(1);
+                if ui.add(egui::DragValue::new(&mut mb).range(1..=1024)).changed() {
+                    self.trace_cfg.max_file_bytes = mb * 1024 * 1024;
+                }
+                ui.add_space(12.0);
+                ui.label("保留天数（0 = 不清理）");
+                let mut rd = self.trace_cfg.retention_days;
+                if ui.add(egui::DragValue::new(&mut rd).range(0..=3650)).changed() {
+                    self.trace_cfg.retention_days = rd;
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if kit::primary_button(ui, "保存配置", kit::C_TEAL).clicked() {
+                    self.do_trace_save_cfg();
+                }
+                if kit::ghost_button(ui, "按保留天数清理一次").clicked() {
+                    self.do_trace_prune();
+                }
+            });
+        });
+    }
+
+    fn trace_detail(&self, ui: &mut egui::Ui, r: &sanguai_infrastructure::trace::TraceRecord) {
+        let red = egui::Color32::from_rgb(200, 60, 50);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("详情").size(17.0).strong().color(kit::C_TEAL));
+            ui.label(
+                RichText::new(format!(
+                    "trace_id：{} · 会话：{} · 商家：{} · 端：{} · 渠道：{}",
+                    r.trace_id, r.session_id, r.merchant_id, r.client, r.context
+                ))
+                .size(12.5)
+                .color(kit::C_GREY),
+            );
+
+            // 分块一：用户问题
+            block_title(ui, "① 用户问题");
+            ui.label(
+                RichText::new(format!(
+                    "时间 {} · 小妖 {}（{}）",
+                    ms_to_local(&r.question_ms),
+                    monster_name(&r.monster),
+                    r.monster
+                ))
+                .size(12.5)
+                .color(kit::C_GREY),
+            );
+            ui.label(RichText::new(&r.question).size(14.0));
+
+            // 分块二：模型思考
+            block_title(ui, "② 模型思考轨迹");
+            if r.model_calls.is_empty() {
+                ui.label(RichText::new("本次没有调用模型（本地知识库直接回答）。").size(12.5).color(kit::C_GREY));
+            }
+            for (i, c) in r.model_calls.iter().enumerate() {
+                ui.label(
+                    RichText::new(format!(
+                        "#{} {} · 来源 {}（{}）· 通道 {} · 提示词版本 {} · HTTP {} · 首次 {}ms / 总 {}ms · 重试 {}",
+                        i + 1,
+                        c.model,
+                        c.source_id,
+                        if c.source_kind == "dedicated" { "该小妖专属" } else { "全局默认" },
+                        c.via,
+                        c.system_version,
+                        c.http_status,
+                        c.first_attempt_ms,
+                        c.total_ms,
+                        c.retries,
+                    ))
+                    .size(12.0)
+                    .color(kit::C_GREY),
+                );
+                if let Some(u) = &c.usage {
+                    ui.label(RichText::new(format!("token：{u}")).size(11.5).color(kit::C_GREY));
+                }
+                if c.reasoning.returned {
+                    ui.label(RichText::new("reasoning：").size(12.5).strong().color(kit::C_TEAL));
+                    ui.label(RichText::new(&c.reasoning.text).size(12.5));
+                } else {
+                    ui.label(
+                        RichText::new(format!("reasoning：无（字段 {}）", c.reasoning.field))
+                            .size(12.0)
+                            .color(kit::C_GREY),
+                    );
+                }
+                if !c.ok {
+                    ui.label(RichText::new(format!("调用失败：{}", c.error)).size(12.0).color(red));
+                }
+            }
+
+            // 分块三：模型回答
+            block_title(ui, "③ 模型回答 / 最终回复");
+            ui.label(
+                RichText::new(format!(
+                    "来源：{}",
+                    if r.answer_source.is_empty() { "-" } else { r.answer_source.as_str() }
+                ))
+                    .size(12.5)
+                    .color(kit::C_GREY),
+            );
+            ui.label(RichText::new(&r.answer).size(14.0));
+
+            // 分块四：链路耗时
+            block_title(ui, "④ 链路耗时");
+            let model_ms = if r.timings.model_ms > 0 {
+                r.timings.model_ms as i64
+            } else {
+                r.model_calls.iter().map(|c| c.total_ms as i64).sum()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "客户端提问 {} → 服务端收到 {} → 总处理 {}ms（模型 {}ms）",
+                    ms_to_local(&r.question_ms),
+                    ms_to_local(&r.received_ms),
+                    r.timings.server_ms,
+                    model_ms,
+                ))
+                .size(12.5)
+                .color(kit::C_GREY),
+            );
+
+            // 分块五：报错
+            block_title(ui, "⑤ 报错");
+            if r.failed {
+                ui.label(RichText::new(format!("本次失败：{}", r.error)).size(13.0).color(red));
+            } else {
+                ui.label(RichText::new("无报错。").size(12.5).color(kit::C_GREY));
+            }
+            if !r.notes.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("附注：").size(12.5).strong().color(kit::C_TEAL));
+                for n in &r.notes {
+                    ui.label(RichText::new(format!("· {n}")).size(12.0).color(kit::C_GREY));
+                }
+            }
+        });
+    }
+
     fn view_logs(&mut self, ui: &mut egui::Ui) {
         kit::header(ui, "咨询记录", "今天每一次提问都在这里", "平台上下文");
         let logs = self.services.today_logs();
@@ -1243,4 +1616,27 @@ impl AdminApp {
             }
         });
     }
+}
+
+/// 后台展示用的分块小标题。
+fn block_title(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(text).size(14.5).strong().color(kit::C_TEAL));
+    ui.add_space(2.0);
+}
+
+/// UTC 毫秒 → `YYYY-MM-DD HH:MM:SS`（本地展示；空 = "-"）。
+fn ms_to_local(ms: &i64) -> String {
+    if *ms <= 0 {
+        return "-".to_string();
+    }
+    match chrono::DateTime::from_timestamp_millis(*ms) {
+        Some(dt) => dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+/// 导出文件名用的时间戳（UTC，无特殊字符）。
+fn utc_stamp() -> String {
+    chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string()
 }

@@ -231,6 +231,31 @@ jobs:
           if ($n -lt 9) { throw "telemetry 测试只跑了 $n 个，少于预期的 9 个" }
           Write-Host "telemetry 单测通过：$n 个"
 
+      # 全链路追踪（阶段二）：落盘 / 幂等重试 / 脱敏开关 / 保留天数清理 /
+      # 写失败不 panic / 配置即时生效。独立目录跑，不碰真实日志。
+      - name: "Unit tests (traces - store / idempotent / redact / retention)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --lib trace::tests -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "追踪单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 12) { throw "追踪测试只跑了 $n 个，少于预期的 12 个" }
+          foreach ($case in @(
+            "append_if_new_is_idempotent_for_retries",
+            "redaction_masks_phone_id_and_can_be_disabled",
+            "disabled_or_unwritable_store_never_panics",
+            "config_change_takes_effect_immediately",
+            "prune_removes_old_trace_files"
+          )) {
+            if ($txt -notmatch [regex]::Escape($case)) { throw "追踪用例没出现在输出里：$case" }
+          }
+          Write-Host "追踪单测通过：$n 个（幂等 / 脱敏 / 写失败 / 保留天数均覆盖）"
+
       # 待接待列表的精确排序（上一轮遗留）：不靠 sleep 造等待差，直接钉死排队
       # 时刻，断言「等待时长倒序 → 创建时刻正序 → session_id 字典序」这个全序，
       # 同一批会话连取 20 次顺序必须完全一致。这条用例在 support 模块里，
@@ -374,7 +399,7 @@ jobs:
 
       # 路由集合 == 契约（用户第 4 条）：运行时解析 docs/api-contract.md 第 3 节
       # 的端点表（单源），再枚举 router() 真正注册的 (路径, 方法)，缺一条或多一条
-      # 都失败。非空/数量自检：117 条路径 / 143 个方法对。
+      # 都失败。数量自检由契约集合推导、且剔除 HEAD/OPTIONS，避免平台差异假红。
       - name: Routes == contract doc (enumerated from Router)
         timeout-minutes: 20
         shell: pwsh
@@ -387,7 +412,7 @@ jobs:
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
           if ($n -lt 1) { throw "路由契约测试只跑了 $n 个" }
-          if ($txt -notmatch [regex]::Escape("路由契约一致：117 条路径 / 143 个方法对")) {
+          if ($txt -notmatch [regex]::Escape("路由契约一致（与 docs/api-contract.md 逐条对上）")) {
             throw "路由契约日志里没看到预期的一致结论"
           }
           Write-Host "路由契约测试通过：$n 个"
@@ -878,7 +903,9 @@ jobs:
               if [ "$dir" = visitor ]; then
                 printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置。\n'
                 printf '   界面上没有地址 / token 的填写入口，也没有开发者开关。\n'
-                printf '   这台电脑是景区公用机：默认**全屏无标题栏**打开，界面上没有任何输入框需要系统键盘。\n'
+                printf '   （只有「退出要管理员密码」那张卡里会弹屏幕键盘，那是程序自己画的，不依赖系统软键盘。）\n'
+                printf '   这台电脑是景区公用机：默认**全屏无标题栏**打开，**界面上没有任何文本框**。\n'
+                printf '   问小妖：点输入条下面的「点一句直接问」——点哪句就发哪句，不用打字。\n'
                 printf '   **按 Esc 直接退出程序**（免密码，给现场工作人员应急用），回到桌面。\n'
                 printf '   按 F11 切窗口 / 全屏（只是切换显示，不退出程序）。\n'
                 printf '   左上三条杠打开设置抽屉（换小妖 / 调字号 / 退出），点空白处或「收起」关闭。\n'

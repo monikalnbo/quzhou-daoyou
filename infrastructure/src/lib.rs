@@ -21,6 +21,7 @@ pub mod prefs;
 pub mod sled_store;
 pub mod support;
 pub mod telemetry;
+pub mod trace;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

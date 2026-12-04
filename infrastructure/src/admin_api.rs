@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Path, State},
-    http::Request,
+    http::{Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -97,6 +97,153 @@ pub fn admin_routes() -> Router<ServerState> {
         .route("/admin/stats", get(admin_stats))
         .route("/admin/control", get(admin_control))
         .route("/admin/effective/:monster_id", get(admin_effective))
+        // 全链路追踪：列表 / 详情 / 导出 / 配置（配置也走同一批语义，方便控制层接管）。
+        .route("/admin/traces", get(admin_traces_list))
+        .route("/admin/traces/config", get(admin_traces_config_get).put(admin_traces_config_put))
+        .route("/admin/traces/export", get(admin_traces_export))
+        .route("/admin/traces/:trace_id", get(admin_traces_get))
+}
+
+/// 从查询串里解析追踪筛选条件（可选参数，全部缺省即可）。
+fn trace_query_of(uri: &axum::http::Uri) -> crate::trace::TraceQuery {
+    let mut q = crate::trace::TraceQuery::default();
+    if let Some(pairs) = uri.query() {
+        for (k, v) in urlencoded_pairs(pairs) {
+            let v = if v.is_empty() { continue } else { v };
+            match k.as_str() {
+                "trace_id" => q.trace_id = Some(v),
+                "session_id" => q.session_id = Some(v),
+                "merchant_id" => q.merchant_id = Some(v),
+                "client" => q.client = Some(v),
+                "monster" => q.monster = Some(v),
+                "model" => q.model = Some(v),
+                "failed" | "failed_only" => {
+                    q.failed_only = Some(matches!(v.as_str(), "1" | "true" | "yes"))
+                }
+                "since_ms" => q.since_ms = v.parse().ok(),
+                "until_ms" => q.until_ms = v.parse().ok(),
+                "limit" => q.limit = v.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    q
+}
+
+/// 极简 `k=v&k=v` 解析（只用于本组只读筛选，不引入额外依赖）。
+fn urlencoded_pairs(s: &str) -> Vec<(String, String)> {
+    s.split('&')
+        .filter_map(|kv| {
+            let mut it = kv.splitn(2, '=');
+            let k = it.next()?.trim();
+            let v = it.next().unwrap_or("").trim();
+            if k.is_empty() {
+                return None;
+            }
+            Some((urldecode(k), urldecode(v)))
+        })
+        .collect()
+}
+
+fn urldecode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// `GET /admin/traces`：列表 + 筛选（分块摘要：问题 / 模型 / 耗时 / 是否失败）。
+async fn admin_traces_list(State(st): State<ServerState>, uri: axum::http::Uri) -> Response {
+    let q = trace_query_of(&uri);
+    let items: Vec<serde_json::Value> = st.traces.query(&q).iter().map(|r| r.summary()).collect();
+    Json(serde_json::json!({
+        "items": items,
+        "count": items.len(),
+        "stats": st.traces.stats(),
+    }))
+    .into_response()
+}
+
+/// `GET /admin/traces/:trace_id`：一条完整 trace（用户问题 / 模型思考 / 模型回答 / 耗时 / 报错）。
+async fn admin_traces_get(State(st): State<ServerState>, Path(trace_id): Path<String>) -> Response {
+    match st.traces.get(&trace_id) {
+        Some(rec) => Json(rec).into_response(),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code": 40401, "message": "trace 不存在"})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /admin/traces/export`：按当前筛选导出 JSONL。
+///
+/// 业务接口统一要过 `{code,message,data,request_id}` 外壳，所以这里把文件内容
+/// 放进 `data.jsonl`（和模型配置导出 `{json}` 同一口径），调用方自己落盘即可。
+async fn admin_traces_export(State(st): State<ServerState>, uri: axum::http::Uri) -> Response {
+    let q = trace_query_of(&uri);
+    let jsonl = st.traces.export_jsonl(&q);
+    let count = jsonl.lines().filter(|l| !l.trim().is_empty()).count();
+    let name = format!("traces-{}.jsonl", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    Json(serde_json::json!({
+        "filename": name,
+        "count": count,
+        "jsonl": jsonl,
+    }))
+    .into_response()
+}
+
+async fn admin_traces_config_get(State(st): State<ServerState>) -> Response {
+    Json(serde_json::json!({
+        "config": st.traces.config(),
+        "stats": st.traces.stats(),
+    }))
+    .into_response()
+}
+
+async fn admin_traces_config_put(
+    State(st): State<ServerState>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let c = caller(&req);
+    let cfg = match read_json::<crate::trace::TraceConfig>(req).await {
+        Ok(v) => v,
+        Err(e) => return api_err(e),
+    };
+    match st.admin.save_traces(&c.name, cfg) {
+        Ok(saved) => {
+            // 立刻同步到运行中的存储（目录/保留天数/开关即时生效）。
+            st.traces.set_config(saved.clone());
+            Json(serde_json::json!({"config": saved, "stats": st.traces.stats()}))
+                .into_response()
+        }
+        Err(e) => api_err(e),
+    }
 }
 
 /// 管理员登录（只校验 `X-App-Token`，挂在业务路由里）。

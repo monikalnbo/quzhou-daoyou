@@ -263,6 +263,10 @@ pub struct AcceptHandoff {
 pub struct EventBatch {
     #[serde(default)]
     pub events: Vec<serde_json::Value>,
+    /// 可选：随批次一起上报的一条全链路追踪（客户端侧的那一段）。
+    /// 服务端按 `trace_id` 幂等落盘，重试/重传不会产生重复记录。
+    #[serde(default)]
+    pub trace: Option<serde_json::Value>,
 }
 
 /// 从错误文本里尽量提取 HTTP 状态（埋点 api_error 用；拿不到记 0）。
