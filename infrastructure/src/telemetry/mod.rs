@@ -130,6 +130,13 @@ pub struct Telemetry {
     notify: SyncSender<()>,
     notify_rx: Mutex<Option<Receiver<()>>>,
     shutdown_flag: AtomicU64,
+    /// 同一时刻只允许一个线程在「peek → 发送 → drop_front」日志队列。
+    ///
+    /// 两个线程同时做这件事会互相踩：`peek` 看到的都是同一批，A 发成功后
+    /// `drop_front` 把队头移走，B 随后看到文件少了就「以为发成了」，
+    /// B 自己取的那批却一条没发出去——日志就这么静默丢了。
+    /// 手动催发（`log_probe` 的 `upload_once`）与后台补传线程正是这样并发的。
+    logs_in_flight: Mutex<()>,
 }
 
 static GLOBAL: OnceLock<Arc<Telemetry>> = OnceLock::new();
@@ -244,6 +251,7 @@ impl Telemetry {
             notify: tx,
             notify_rx: Mutex::new(Some(rx)),
             shutdown_flag: AtomicU64::new(0),
+            logs_in_flight: Mutex::new(()),
         });
         // 启动阶段的日志（`applog::init` 早于埋点初始化）在这里补进待传队列：
         // 攒着是为了「后台也能看到刚启动这几行」，不是为了丢。
@@ -616,6 +624,13 @@ impl Telemetry {
     ///   重复发一次（服务端能容忍重复），也不能在「发送成功、落盘失败」的
     ///   窗口里把日志从磁盘上抹掉。
     fn flush_logs(&self, cfg: &UploadConfig, retries: bool) {
+        // 手动催发与后台补传线程会同时进来：整段「peek → 发送 → drop_front」
+        // 必须串行，否则一个线程的 drop_front 会把另一个线程还没发出去的那批
+        // 从队头抹掉（见 `logs_in_flight` 字段注释）。锁中毒就放弃这一轮，
+        // 比带着坏状态动队列安全。
+        let Ok(_only_one) = self.logs_in_flight.lock() else {
+            return;
+        };
         loop {
             let batch = {
                 let Ok(g) = self.inner.lock() else { return };
