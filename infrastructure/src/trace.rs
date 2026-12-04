@@ -129,6 +129,10 @@ pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source:
         level: String::new(),
         // 记住构建时的开关：后台之后改了配置也不会把已按「不脱敏」构建的记录反过来打码。
         redact: ctx.redact,
+        // 分段 / 提示 / 端侧检查点由 `stamp_fault` 填（按事实判，不猜）。
+        fault_stage: String::new(),
+        fault_hint: String::new(),
+        client_hops: Vec::new(),
     };
     rec.stamp_level();
     rec.stamp_fault();

@@ -592,7 +592,7 @@ async fn chat(
         if let Some(ctx) = ctx {
             let (answer, source, ok) = match &out {
                 Ok(r) => (r.answer.clone(), r.source.clone(), true),
-                Err((_, msg)) => (String::new(), "error".to_string(), false),
+                Err(_) => (String::new(), "error".to_string(), false),
             };
             let mut rec = crate::trace::build_record(&ctx, calls, &answer, &source);
             rec.timings.server_ms = t0.elapsed().as_millis() as u64;
