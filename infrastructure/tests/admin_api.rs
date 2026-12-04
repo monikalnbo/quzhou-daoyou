@@ -370,5 +370,9 @@ fn audit_has_no_plaintext_secret() {
     };
     assert!(!audit_text.contains("sk-SECRET-should-not-leak"), "审计里出现了明文 Key：{audit_text}");
     assert!(!audit_text.contains("newpass-999"), "审计里出现了明文密码：{audit_text}");
-    assert!(audit_text.contains("password.change"), "审计里应有改密记录：{audit_text}");
+    // 改密审计的实际 action 是 `admin.password`（`PlatformAdmin::change_password` 写入）。
+    assert!(
+        audit_text.contains("admin.password") || audit_text.contains("password.change"),
+        "审计里应有改密记录：{audit_text}"
+    );
 }

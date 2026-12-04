@@ -124,6 +124,8 @@ async fn admin_session(State(st): State<ServerState>, req: Request<axum::body::B
         .filter(|s| s.enabled)
         .count();
     Json(serde_json::json!({
+        // 契约字段（docs/api-contract.md：`{username, sources, personas, control}`）。
+        "username": c.name.clone(),
         "actor": c.name,
         "is_admin": c.is_admin,
         "admin_username": crate::platform_admin::ADMIN_USER,
