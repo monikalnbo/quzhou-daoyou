@@ -761,6 +761,7 @@ fn merchant_endpoints_write_back_to_backend() {
     assert_eq!(v["data"]["replies"][0]["text"], "能寄，顺丰次日达");
 
     // 9) 商家端点不在游客白名单里（不是靠界面藏入口）。
+    use sanguai_infrastructure::http_client::VisitorClient;
     assert!(!VisitorClient::allows_path("/v1/merchant/quota"));
     assert!(!VisitorClient::allows_path(&format!(
         "/v1/merchant/shops/{shop_id}/session"
