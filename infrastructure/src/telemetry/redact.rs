@@ -236,14 +236,15 @@ fn key_value_span(input: &str, after_key: usize) -> Option<(usize, usize)> {
     }
     let end = token_value_end(input, k)?;
     // `Authorization: Bearer xxx`：键命中的「值」其实是 Bearer 这个词，
-    // 真正的令牌在它后面。这里把 Bearer 一并抹掉，别把后面那段明文漏出去。
+    // 真正的令牌在它后面。这里不再按「键=值」处理，交给下面的 Bearer 规则
+    // 连同令牌一起抹掉（输出保留 `Bearer [secret]`，能看出是哪类头）。
     if input[k..end].eq_ignore_ascii_case("bearer") {
         let mut k2 = end;
         while k2 < input.len() && (input.as_bytes()[k2] as char).is_ascii_whitespace() {
             k2 += 1;
         }
-        if let Some(end2) = token_value_end(input, k2) {
-            return Some((k, end2));
+        if token_value_end(input, k2).is_some() {
+            return None;
         }
     }
     Some((k, end))
@@ -388,6 +389,15 @@ mod tests {
         assert_eq!(
             redact_text("Authorization: Bearer abc.def.ghi"),
             "Authorization: Bearer [secret]"
+        );
+        // 短令牌（12 位十六进制，不足以命中 32 位规则）也必须被抹掉
+        assert_eq!(
+            redact_text("Authorization: Bearer deadbeefcafe 用户问题=胡柚"),
+            "Authorization: Bearer [secret] 用户问题=胡柚"
+        );
+        assert_eq!(
+            redact_text("authorization=Bearer xyz123"),
+            "authorization=Bearer [secret]"
         );
         assert_eq!(redact_text("api_key=abcd1234"), "api_key=[secret]");
         assert_eq!(redact_text("apikey: zzzzzzz"), "apikey: [secret]");
