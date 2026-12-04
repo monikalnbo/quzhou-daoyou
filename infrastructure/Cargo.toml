@@ -6,7 +6,7 @@ description = "三小妖上岗 — 基础设施层：sled 仓储 / OpenAI 网关
 
 [lib]
 name = "sanguai_infrastructure"
-crate-type = ["dylib"]
+crate-type = ["dylib", "rlib"]
 
 [features]
 default = []

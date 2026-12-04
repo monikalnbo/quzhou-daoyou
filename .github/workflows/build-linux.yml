@@ -53,6 +53,181 @@ jobs:
           done
           find dist-linux -maxdepth 2 -type f | sort
 
+      # 确定性的模型调用明细验证：本地桩模型源，不依赖外网 / 不依赖真 key。
+      # 断言 trace 记录里拿到用户原话、模型思考轨迹、模型名 / 地址打码 / 耗时 /
+      # token / 状态码，以及贯穿的 trace_id。
+      - name: Integration test (model call detail via local stub)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          out="$(cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1)"
+          printf '%s\n' "$out"
+          grep -q 'stub_model_source_produces_full_model_call_detail' <<<"$out"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+
+      # 故障分段（端侧发起 / 网络传输 / 后台接收 / 模型调用 / 回复渲染）单测。
+      - name: "Unit tests (fault segments / classify_fault)"
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          out="$(cargo test -p sanguai-infrastructure --lib trace::tests -- --test-threads=1 --nocapture 2>&1)"
+          printf '%s\n' "$out"
+          for case in classify_ok_when_nothing_failed classify_client_send_for_timeout_and_unreachable \
+            classify_control_route classify_model_key_variants classify_model_limit \
+            classify_model_timeout classify_model_error_for_other_status \
+            classify_render_reply_when_model_answered_but_response_failed \
+            classify_server_store_keeps_hint classify_unknown_when_no_evidence \
+            fault_segments_cover_all_five_stages; do
+            grep -q "$case" <<<"$out" || { echo "追踪用例没出现在输出里：$case" >&2; exit 1; }
+          done
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+
+      # 与 Windows 同一条「日志全量回传」端到端（用户硬要求：日志必须全部传到后端）。
+      # 真起 server 进程 + 真起 log_probe 进程（与三端同一套 set_upload 调用），
+      # 断言：后台没起时先落本地盘、队列不被吞；后台起来后补传清空、日志真的落到
+      # received-logs.jsonl、后台接口能查、密钥已打码、用户问题与模型返回原文完整。
+      - name: Runtime log upload e2e (real server + log_probe process)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          recv="$work/received"
+          cfgid="$work/config"
+          probedir="$work/probe"
+          mkdir -p "$recv" "$cfgid" "$probedir"
+          clean() {
+            if [ -n "${srv_pid:-}" ]; then kill "$srv_pid" 2>/dev/null || true; wait "$srv_pid" 2>/dev/null || true; fi
+          }
+          trap clean EXIT
+
+          # 系统挑空闲端口，避开固定端口被占。
+          port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+          echo "==== 端到端使用端口 $port ===="
+
+          probe="$PWD/target/release/log_probe"
+          if [ ! -x "$probe" ]; then echo "没有编出 log_probe：$probe" >&2; exit 1; fi
+          srv_bin="$PWD/dist-linux/server/sanguai-server"
+          if [ ! -x "$srv_bin" ]; then echo "找不到分发包里的 server：$srv_bin" >&2; exit 1; fi
+
+          export SANXIAOYAO_CONFIG_DIR="$cfgid"
+          export SANXIAOYAO_RECEIVED_EVENT_DIR="$recv"
+          export SANXIAOYAO_EVENT_DIR="$probedir/events"
+          export SANGUAI_HEADLESS=1
+          export SANGUAI_PORT="$port"
+
+          # ===== 第一段：后台还没起（断网 / 后台挂了），日志必须落盘不丢 =====
+          echo "==== 第一段：后台未起，probe 仍要落盘不丢（应退出码 2） ===="
+          set +e
+          out_down="$("$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "2000" 2>&1)"
+          code_down=$?
+          set -e
+          printf '%s\n' "$out_down"
+          if ! grep -q 'local_file_exists=true' <<<"$out_down"; then echo "后台没起时本地 .log 兜底文件没了" >&2; exit 1; fi
+          if ! grep -q 'pending_logs_exists=true' <<<"$out_down"; then echo "后台没起时 pending-logs.jsonl 没落盘" >&2; exit 1; fi
+          if ! grep -Eq 'queue_after=[1-9]' <<<"$out_down"; then echo "后台没起时待传队列是空的（日志被吞了？）" >&2; exit 1; fi
+          if [ "$code_down" -ne 2 ]; then echo "后台没起时 probe 退出码应为 2，实际 $code_down" >&2; exit 1; fi
+          pending="$probedir/events/pending-logs.jsonl"
+          if [ ! -f "$pending" ]; then echo "找不到断网兜底队列：$pending" >&2; exit 1; fi
+          down_lines="$(grep -c '[^[:space:]]' "$pending" || true)"
+          echo "==== 断网兜底队列 pending-logs.jsonl 共 $down_lines 行（后台起来后应被补传清空） ===="
+
+          # ===== 第二段：后台起来，同一个 probe 目录再跑一次，旧日志 + 新日志都要补传 =====
+          echo "==== 第二段：起后台 server（等 /healthz） ===="
+          ( cd dist-linux/server && "$srv_bin" --headless ) >"$work/server.out" 2>&1 &
+          srv_pid=$!
+          ready=0
+          for _ in $(seq 1 100); do
+            if curl -fsS --max-time 1 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then ready=1; break; fi
+            sleep 0.3
+          done
+          if [ "$ready" -ne 1 ]; then echo "server 30 秒内没起来（端口 $port）" >&2; cat "$work/server.out" >&2; exit 1; fi
+
+          out_up="$("$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "15000" 2>&1)"
+          printf '%s\n' "$out_up"
+          if ! grep -q 'queue_after=0' <<<"$out_up"; then echo "待传队列没清空" >&2; exit 1; fi
+          if ! grep -q 'local_file_exists=true' <<<"$out_up"; then echo "本地 .log 兜底文件不见了" >&2; exit 1; fi
+          if [ -f "$pending" ] && grep -q '[^[:space:]]' "$pending"; then
+            echo "后台起来后 pending-logs.jsonl 还剩 $(grep -c '[^[:space:]]' "$pending") 行没补传" >&2; exit 1
+          fi
+          echo "==== 断网兜底队列已全部补传清空 ===="
+
+          # 服务端真落盘。
+          recvfile="$recv/received-logs.jsonl"
+          if [ ! -f "$recvfile" ]; then echo "server 没落盘 received-logs.jsonl" >&2; exit 1; fi
+          rows="$(grep -c '[^[:space:]]' "$recvfile" || true)"
+          echo "==== received-logs.jsonl 共 $rows 行 ===="
+          if [ "$rows" -lt $((down_lines + 6)) ]; then
+            echo "断网那批没有全部补传：收到 $rows 行，至少应有 $((down_lines + 6)) 行" >&2; exit 1
+          fi
+          text="$(cat "$recv"/*.jsonl)"
+          # 打码：假密钥 / Bearer 明文都不能出现。
+          if grep -q 'sk-0123456789abcdef' <<<"$text"; then echo "日志里出现了明文 api_key（没打码）" >&2; exit 1; fi
+          if grep -q 'Bearer deadbeefcafe' <<<"$text"; then echo "日志里出现了明文 Bearer 令牌（没打码）" >&2; exit 1; fi
+          if ! grep -q '\[secret\]' <<<"$text"; then echo "日志里没有打码占位 [secret]" >&2; exit 1; fi
+          # 原文保留：用户问题与模型返回必须完整。
+          if ! grep -q '胡柚怎么保存' <<<"$text"; then echo "日志里丢了用户问题原文" >&2; exit 1; fi
+          if ! grep -q '放阴凉处' <<<"$text"; then echo "日志里丢了模型返回原文" >&2; exit 1; fi
+          if ! grep -q '模型调用失败：HTTP 401' <<<"$text"; then echo "日志里丢了故障原文（401）" >&2; exit 1; fi
+          echo "==== 日志落盘原件检查通过（打码 / 原文 / 故障原文） ===="
+
+          # 后台接口能查（管理员登录 → 按 app / level 筛）。
+          login="$(curl -fsS -X POST "http://127.0.0.1:$port/v1/admin/login" \
+            -H 'X-App-Token: sanguai-demo' -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"admin123"}')"
+          admin_token="$(python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["token"])' <<<"$login")"
+          if [ -z "$admin_token" ]; then echo "管理员登录失败：$login" >&2; exit 1; fi
+          curl -fsS "http://127.0.0.1:$port/v1/admin/logs?app=log_probe&level=warning&limit=50" \
+            -H 'X-App-Token: sanguai-demo' -H "X-Admin-Token: $admin_token" >"$work/logs.json"
+          python3 - "$work/logs.json" <<'PY'
+          import json,sys
+          v=json.load(open(sys.argv[1]))
+          assert v.get("code")==0, v
+          n=v["data"]["count"]
+          assert n>=2, f"按 app+level 只查到 {n} 条，应至少 2 条"
+          items=v["data"]["items"]
+          err=[i for i in items if i.get("level")=="error"]
+          assert err, "没查到 error 那条日志"
+          assert "模型调用失败" in err[0].get("message",""), err[0].get("message")
+          print(f"==== /v1/admin/logs 查到 {n} 条，error 正文含「模型调用失败」 ====")
+          PY
+
+          # 同一条链路：真提问一次，用同一个 trace_id 串起来，再查后台详情。
+          tid="e2e-log-chain-$(date +%s%3N)"
+          curl -fsS -D "$work/chat.hdr" -o "$work/chat.json" -X POST \
+            "http://127.0.0.1:$port/v1/chat" \
+            -H 'X-App-Token: sanguai-demo' -H "X-Trace-Id: $tid" -H 'X-Client: visitor' \
+            -H 'Content-Type: application/json' \
+            -d '{"context":"visitor","monster":"dujiao","message":"胡柚怎么保存更久？","session_id":"e2e-log-session"}'
+          echo_hdr="$(grep -i '^x-trace-id:' "$work/chat.hdr" | tr -d '\r' | awk '{print $2}' | head -n1)"
+          echo "==== 提问响应头 X-Trace-Id=$echo_hdr ===="
+          if [ "$echo_hdr" != "$tid" ]; then echo "响应头没回传客户端 trace_id：$echo_hdr" >&2; exit 1; fi
+
+          curl -fsS "http://127.0.0.1:$port/v1/admin/traces/$tid" \
+            -H 'X-App-Token: sanguai-demo' -H "X-Admin-Token: $admin_token" >"$work/trace.json"
+          cat "$work/trace.json"
+          python3 - "$work/trace.json" "$tid" <<'PY'
+          import json,sys
+          v=json.load(open(sys.argv[1]))
+          d=v.get("data") or {}
+          rec=d.get("trace", d)
+          assert v.get("code")==0, v
+          assert rec.get("trace_id")==sys.argv[2], rec.get("trace_id")
+          assert rec.get("question"), "详情里没有用户问题原文"
+          assert rec.get("client")=="visitor", rec.get("client")
+          assert rec.get("fault_stage"), "详情里没有故障分段"
+          # 这条流水线没有配置可用模型源（AI 开关关着 / 来源 key 为空），
+          # 因此必须走本地兜底：answer_source=local 且 model_calls 是空数组。
+          # 「有模型源时明细非空」那条路由同一条流水线的 model_detail_stub 集成测试
+          # 用本地桩模型源确定性验证（不依赖外网 / 不依赖真 key）。
+          src=rec.get("answer_source")
+          calls=rec.get("model_calls")
+          assert src=="local", f"没配模型源时 answer_source 应为 local，实际 {src}"
+          assert isinstance(calls,list) and len(calls)==0, f"没配模型源时 model_calls 应为空数组，实际 {calls}"
+          print("==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组 ====")
+          PY
+
+          echo "==== Linux 日志回传端到端通过（断网落盘 → 补传清空 → 后台可查 → trace 贯穿），环境已清理 ===="
+
       - name: Upload binaries + shared libs
         uses: actions/upload-artifact@v4
         with:

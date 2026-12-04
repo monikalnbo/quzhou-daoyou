@@ -134,16 +134,21 @@ curl -s "http://127.0.0.1:8642/v1/admin/traces?level=warning&archive=1" \
 提问从哪个端发到模型再回来，整条线长什么样」。两者都用同一个 trace_id / 同一个
 `received-logs.jsonl` 目录，可以互相对照。
 
-#### 典型故障在哪儿看
+#### 故障分段与五个环节一一对应
 
-| 现象 | 在「日志 / 轨迹」看到什么 | 分段 |
+排查时先看追踪详情顶部的 `分段`，它对应链路里的一个环节：
+
+| 环节 | 分段值 | 典型现象 |
 | --- | --- | --- |
-| 端没发出去 | 该端**一条日志都没有**，或只有「本机网络错误 / 连不上后台」 | `client_send` |
-| 控制层没路由 | 有「发起提问」，但没有「收到回答」 | `control_route` |
-| 模型超时 | `模型调用失败：超时` 或 `total_ms` 接近超时阈值 | `model_timeout` |
-| key 失效 | `HTTP 401` / `40100`，`fault_hint` 指向模型密钥 | `model_key` |
-| 模型限流 | `HTTP 429` | `model_limit` |
-| 服务端追踪没落盘 | 对话正常但追踪页查不到该 trace_id，日志里有「服务端追踪落盘失败」 | `server_store` |
+| 端侧发起 | `client_send` | 该端**一条日志都没有**（上传开关没开 / 端被关） |
+| 网络传输 | `client_send` | 有「请求发起」但没有「收到回答」，且服务端没收到；本机断网 / 地址配错 |
+| 后台接收 | `control_route` | 请求到了服务端，但控制层没路由成功 |
+| 模型调用 | `model_key` / `model_limit` / `model_timeout` / `model_error` | `HTTP 401` / `429` / 超时 / 其它 4xx、5xx |
+| 回复渲染 | `render_reply` | 模型已经答出来（`model_calls` 全成功、回答非空），但服务端返回失败、回答没交回给端 |
+
+正常为 `ok`；服务端追踪写不进盘是 `server_store`；证据不足为 `unknown`。
+`FAULT_SEGMENTS`（见 `infrastructure/src/trace.rs`）就是这份对照表，`classify_fault`
+的单元测试逐段覆盖，改分段名时两处要一起改。
 
 #### 用接口查（可复现）
 

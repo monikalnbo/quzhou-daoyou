@@ -406,6 +406,54 @@ pub struct TraceTimings {
     pub server_ms: u64,
 }
 
+// ================= 故障分段常量 =================
+//
+// 字符串值写死在这里，后台展示 / 客户端上报 / 测试都引用同一份，避免拼错。
+
+/// 整条链路正常。
+pub const STAGE_OK: &str = "ok";
+/// 端侧发起：端这边就没把请求发出去（连不上后台 / 网络超时 / 控制层没接）。
+pub const STAGE_CLIENT_SEND: &str = "client_send";
+/// 网络传输 / 后台接收：请求到了控制层，但控制层没路由成功。
+pub const STAGE_CONTROL_ROUTE: &str = "control_route";
+/// 模型调用：密钥缺失 / 被拒（401/403）。
+pub const STAGE_MODEL_KEY: &str = "model_key";
+/// 模型调用：限流 / 额度（429）。
+pub const STAGE_MODEL_LIMIT: &str = "model_limit";
+/// 模型调用：超时 / 连不上（HTTP 0）。
+pub const STAGE_MODEL_TIMEOUT: &str = "model_timeout";
+/// 模型调用：其它错误码 / 返回格式不对。
+pub const STAGE_MODEL_ERROR: &str = "model_error";
+/// 回复渲染：模型答出来了，但回答没交回给端。
+pub const STAGE_RENDER_REPLY: &str = "render_reply";
+/// 服务端追踪落盘失败（对话本身可能正常）。
+pub const STAGE_SERVER_STORE: &str = "server_store";
+/// 判不准。
+pub const STAGE_UNKNOWN: &str = "unknown";
+
+/// 一条链路的五段，以及每段对应哪些故障分段。
+///
+/// 用户验收要求「端侧发起 / 网络传输 / 后台接收 / 模型调用 / 回复渲染」五段
+/// 一一对应，这张表就是对照关系（后台帮助文案与测试都从这里读）。
+/// 网络传输与后台接收在服务端看来是同一次「请求到没到、控制层接没接住」，
+/// 因此共用 `client_send` / `control_route` 两个事实分段。
+pub const FAULT_SEGMENTS: &[(&str, &str, &[&str])] = &[
+    ("client_send", "端侧发起", &[STAGE_CLIENT_SEND]),
+    ("network", "网络传输", &[STAGE_CLIENT_SEND]),
+    ("server_receive", "后台接收", &[STAGE_CONTROL_ROUTE]),
+    (
+        "model_call",
+        "模型调用",
+        &[
+            STAGE_MODEL_KEY,
+            STAGE_MODEL_LIMIT,
+            STAGE_MODEL_TIMEOUT,
+            STAGE_MODEL_ERROR,
+        ],
+    ),
+    ("render", "回复渲染", &[STAGE_RENDER_REPLY]),
+];
+
 impl TraceRecord {
     pub fn new(trace_id: &str) -> Self {
         Self {
@@ -468,17 +516,38 @@ impl TraceRecord {
     /// * `model_limit`：限流 / 额度（429）；
     /// * `model_timeout`：模型超时（HTTP 0 且错误里带超时 / 连接字样）；
     /// * `model_error`：模型返回其它错误码 / 解析失败；
+    /// * `render_reply`：答出来了，但没交回给端（服务端没能把回答返回出去）；
     /// * `server_store`：服务端追踪落盘失败（数据没留下来，但对话本身可能正常）；
     /// * `ok`：没失败。
+    ///
+    /// 五条链段（端侧发起 → 网络传输 → 后台接收 → 模型调用 → 回复渲染）在这套
+    /// 分段里的对应关系见 [`FAULT_SEGMENTS`]。
     ///
     /// 规则写死在这里，后台与接口共用同一份判断，避免两边各猜一套。
     pub fn classify_fault(&self) -> (&'static str, String) {
         let err = self.error.to_ascii_lowercase();
-        if self.fault_stage == "server_store" {
-            return ("server_store", self.fault_hint.clone());
+        if self.fault_stage == STAGE_SERVER_STORE {
+            return (STAGE_SERVER_STORE, self.fault_hint.clone());
+        }
+        if self.fault_stage == STAGE_RENDER_REPLY {
+            return (STAGE_RENDER_REPLY, self.fault_hint.clone());
         }
         if !self.failed && !self.model_calls.iter().any(|c| !c.ok) {
-            return ("ok", String::new());
+            return (STAGE_OK, String::new());
+        }
+        // 后端真正的答案生成链路没断（提问已收到、模型调用都成功），但这次请求
+        // 还是失败了 —— 断点在「回答交回给端」这一段（服务端返回失败 / 空回答 /
+        // 回答没能送到客户端）。只有模型成功调用过才敢这么判，否则仍按下面
+        // 模型侧的错误码细分，别把模型故障误判成渲染。
+        let model_ok = !self.model_calls.is_empty() && self.model_calls.iter().all(|c| c.ok);
+        if self.failed && model_ok && !self.answer.trim().is_empty() {
+            return (
+                STAGE_RENDER_REPLY,
+                format!(
+                    "模型已经答出来了，但回答没交回给端（服务端返回失败）：{}",
+                    self.error
+                ),
+            );
         }
         // 客户端录到的「连不上 / 没回」优先：服务端根本没收到请求时，
         // 模型调用明细是空的，只有客户端这一段能说清楚。
@@ -486,12 +555,12 @@ impl TraceRecord {
         if client_echo && self.model_calls.is_empty() {
             if err.contains("超时") || err.contains("timeout") || err.contains("timed out") {
                 return (
-                    "client_send",
+                    STAGE_CLIENT_SEND,
                     format!("端这边请求超时，后台/网络这一段断了：{}", self.error),
                 );
             }
             return (
-                "client_send",
+                STAGE_CLIENT_SEND,
                 format!("端这边没拿到后台响应（连不上 / 被拒绝 / 没回）：{}", self.error),
             );
         }
@@ -499,28 +568,28 @@ impl TraceRecord {
             let e = c.error.to_ascii_lowercase();
             if c.source_kind == "control_layer" {
                 return (
-                    "control_route",
+                    STAGE_CONTROL_ROUTE,
                     format!("控制层没接住这次路由：{}", c.error),
                 );
             }
             if c.source_kind == "local_fallback" {
                 return (
-                    "model_key",
+                    STAGE_MODEL_KEY,
                     format!("没有任何可用模型来源（全部停用 / 未配置）：{}", c.error),
                 );
             }
             if e.contains("未配置 api key") || e.contains("apikey") || e.contains("api key") {
-                return ("model_key", format!("模型来源缺 API Key：{}", c.error));
+                return (STAGE_MODEL_KEY, format!("模型来源缺 API Key：{}", c.error));
             }
             if c.http_status == 401 || c.http_status == 403 {
                 return (
-                    "model_key",
+                    STAGE_MODEL_KEY,
                     format!("API Key 被模型方拒绝（HTTP {}）：{}", c.http_status, c.error),
                 );
             }
             if c.http_status == 429 || e.contains("rate limit") || e.contains("限流") {
                 return (
-                    "model_limit",
+                    STAGE_MODEL_LIMIT,
                     format!("模型方限流 / 额度用尽（HTTP {}）：{}", c.http_status, c.error),
                 );
             }
@@ -532,16 +601,16 @@ impl TraceRecord {
                     || e.contains("connect"))
             {
                 return (
-                    "model_timeout",
+                    STAGE_MODEL_TIMEOUT,
                     format!("模型请求超时 / 连不上（耗时 {}ms）：{}", c.total_ms, c.error),
                 );
             }
             return (
-                "model_error",
+                STAGE_MODEL_ERROR,
                 format!("模型调用报错（HTTP {}）：{}", c.http_status, c.error),
             );
         }
-        ("unknown", self.error.clone())
+        (STAGE_UNKNOWN, self.error.clone())
     }
 
     /// 写入时把故障分段定死（幂等）。
@@ -2276,5 +2345,202 @@ mod tests {
         let got = s.get("t-long").expect("长行必须能读回");
         assert_eq!(got.answer.chars().count(), 200_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- 故障分段：五段一一对应，每段至少一例 ----------
+
+    /// 造一条「失败」记录，answer_source 默认 `ai`（正常走了模型）。
+    fn fault_rec() -> TraceRecord {
+        let mut r = TraceRecord::new("t-fault");
+        r.question = "胡柚怎么保存更久？".to_string();
+        r.session_id = "s-fault".to_string();
+        r.client = "visitor".to_string();
+        r.answer_source = "ai".to_string();
+        r
+    }
+
+    fn push_call(r: &mut TraceRecord, kind: &str, status: u16, error: &str) {
+        r.model_calls.push(ModelCall {
+            model: "gpt-4o-mini".to_string(),
+            source_kind: kind.to_string(),
+            http_status: status,
+            ok: false,
+            error: error.to_string(),
+            reasoning: Reasoning::none(),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn classify_ok_when_nothing_failed() {
+        let r = rec("t-ok");
+        assert_eq!(r.classify_fault().0, STAGE_OK);
+    }
+
+    /// 端侧发起 / 网络传输：服务端没收到，只有客户端观感。
+    #[test]
+    fn classify_client_send_for_timeout_and_unreachable() {
+        let mut timeout = fault_rec();
+        timeout.answer_source = "client_echo".to_string();
+        timeout.failed = true;
+        timeout.error = "请求超时（等待 30000 ms）".to_string();
+        let (stage, hint) = timeout.classify_fault();
+        assert_eq!(stage, STAGE_CLIENT_SEND);
+        assert!(hint.contains("超时"), "提示要说明是超时：{hint}");
+
+        let mut refused = fault_rec();
+        refused.answer_source = "client_echo:local".to_string();
+        refused.failed = true;
+        refused.error = "连不上后台：拒绝连接".to_string();
+        let (stage, hint) = refused.classify_fault();
+        assert_eq!(stage, STAGE_CLIENT_SEND);
+        assert!(hint.contains("没拿到后台响应"), "提示要说清没收到后台响应：{hint}");
+
+        // 认定这是「网络传输」那一段的唯一事实来源。
+        let seg = FAULT_SEGMENTS
+            .iter()
+            .find(|(_, name, _)| *name == "网络传输")
+            .expect("网络传输段必须在对照表里");
+        assert!(seg.2.contains(&stage), "网络传输段应包含 client_send");
+    }
+
+    /// 后台接收：请求到了控制层，但控制层没接住。
+    #[test]
+    fn classify_control_route() {
+        let mut r = fault_rec();
+        r.failed = true;
+        r.error = "控制层没接住".to_string();
+        push_call(&mut r, "control_layer", 0, "控制层连不上：connection refused");
+        let (stage, hint) = r.classify_fault();
+        assert_eq!(stage, STAGE_CONTROL_ROUTE);
+        assert!(hint.contains("控制层"), "{hint}");
+    }
+
+    /// 模型调用：密钥缺失 / 没有来源 / 401 / 403。
+    #[test]
+    fn classify_model_key_variants() {
+        // 没有任何可用来源：local_fallback 标记。
+        let mut no_source = fault_rec();
+        no_source.failed = true;
+        push_call(&mut no_source, "local_fallback", 0, "没有可用模型来源（全部停用或未配置）");
+        assert_eq!(no_source.classify_fault().0, STAGE_MODEL_KEY);
+
+        // 来源没配 api key。
+        let mut no_key = fault_rec();
+        no_key.failed = true;
+        push_call(&mut no_key, "global_default", 0, "来源未配置 API Key，走本地兜底");
+        assert_eq!(no_key.classify_fault().0, STAGE_MODEL_KEY);
+
+        // key 被拒。
+        let mut denied = fault_rec();
+        denied.failed = true;
+        push_call(&mut denied, "global_default", 401, "模型调用失败：HTTP 401");
+        assert_eq!(denied.classify_fault().0, STAGE_MODEL_KEY);
+
+        let mut forbidden = fault_rec();
+        forbidden.failed = true;
+        push_call(&mut forbidden, "dedicated", 403, "模型调用失败：HTTP 403");
+        assert_eq!(forbidden.classify_fault().0, STAGE_MODEL_KEY);
+    }
+
+    #[test]
+    fn classify_model_limit() {
+        let mut r = fault_rec();
+        r.failed = true;
+        push_call(&mut r, "global_default", 429, "HTTP 429 限流");
+        let (stage, hint) = r.classify_fault();
+        assert_eq!(stage, STAGE_MODEL_LIMIT);
+        assert!(hint.contains("429"), "{hint}");
+    }
+
+    #[test]
+    fn classify_model_timeout() {
+        let mut r = fault_rec();
+        r.failed = true;
+        push_call(&mut r, "global_default", 0, "请求超时：timed out");
+        let (stage, hint) = r.classify_fault();
+        assert_eq!(stage, STAGE_MODEL_TIMEOUT);
+        assert!(hint.contains("超时"), "{hint}");
+    }
+
+    #[test]
+    fn classify_model_error_for_other_status() {
+        let mut r = fault_rec();
+        r.failed = true;
+        push_call(&mut r, "global_default", 500, "模型返回 500");
+        assert_eq!(r.classify_fault().0, STAGE_MODEL_ERROR);
+    }
+
+    /// 回复渲染：模型答出来了，但回答没交回给端。
+    #[test]
+    fn classify_render_reply_when_model_answered_but_response_failed() {
+        let mut r = fault_rec();
+        r.failed = true;
+        r.error = "任务失败：回答序列化出错".to_string();
+        r.answer = "胡柚放阴凉通风处能存更久。".to_string();
+        r.model_calls.push(ModelCall {
+            model: "gpt-4o-mini".to_string(),
+            source_kind: "global_default".to_string(),
+            http_status: 200,
+            ok: true,
+            answer: "胡柚放阴凉通风处能存更久。".to_string(),
+            reasoning: Reasoning::none(),
+            ..Default::default()
+        });
+        let (stage, hint) = r.classify_fault();
+        assert_eq!(stage, STAGE_RENDER_REPLY, "{hint}");
+        assert!(hint.contains("没交回给端"), "{hint}");
+
+        // 模型答了但回答是空的：这属于「没答出来」，不是渲染，不能误判。
+        let mut empty = fault_rec();
+        empty.failed = true;
+        empty.error = "任务失败".to_string();
+        empty.model_calls = r.model_calls.clone();
+        assert_ne!(empty.classify_fault().0, STAGE_RENDER_REPLY);
+    }
+
+    #[test]
+    fn classify_server_store_keeps_hint() {
+        let mut r = fault_rec();
+        r.fault_stage = STAGE_SERVER_STORE.to_string();
+        r.fault_hint = "追踪目录不可写".to_string();
+        let (stage, hint) = r.classify_fault();
+        assert_eq!(stage, STAGE_SERVER_STORE);
+        assert_eq!(hint, "追踪目录不可写");
+    }
+
+    #[test]
+    fn classify_unknown_when_no_evidence() {
+        let mut r = fault_rec();
+        r.failed = true;
+        r.error = "说不清".to_string();
+        assert_eq!(r.classify_fault().0, STAGE_UNKNOWN);
+    }
+
+    /// 用户要求的五段必须一张表列全，且表里引用的分段都真的会被 classify_fault 判出来。
+    #[test]
+    fn fault_segments_cover_all_five_stages() {
+        let names: Vec<&str> = FAULT_SEGMENTS.iter().map(|(_, n, _)| *n).collect();
+        assert_eq!(
+            names,
+            vec!["端侧发起", "网络传输", "后台接收", "模型调用", "回复渲染"]
+        );
+        for (key, _, stages) in FAULT_SEGMENTS {
+            assert!(!stages.is_empty(), "分段 {key} 没有任何事实来源");
+        }
+        // 模型调用一段要覆盖四种模型侧故障。
+        let model = FAULT_SEGMENTS
+            .iter()
+            .find(|(k, _, _)| *k == "model_call")
+            .unwrap()
+            .2;
+        for s in [
+            STAGE_MODEL_KEY,
+            STAGE_MODEL_LIMIT,
+            STAGE_MODEL_TIMEOUT,
+            STAGE_MODEL_ERROR,
+        ] {
+            assert!(model.contains(&s), "模型调用段缺 {s}");
+        }
     }
 }

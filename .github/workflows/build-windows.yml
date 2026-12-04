@@ -245,8 +245,8 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          # 现在文件里共 20 个用例（本轮新增 级别推导 / 归档降级 / 磁盘兜底 / 保留 0 天）。
-          if ($n -lt 20) { throw "追踪测试只跑了 $n 个，少于预期的 20 个" }
+          # 现在文件里共 32 个用例（本轮新增 11 个故障分段用例：五段各至少一例）。
+          if ($n -lt 32) { throw "追踪测试只跑了 $n 个，少于预期的 32 个" }
           foreach ($case in @(
             "append_if_new_is_idempotent_for_retries",
             "redaction_masks_phone_id_and_can_be_disabled",
@@ -260,7 +260,18 @@ jobs:
             "prune_archives_warning_and_drops_info",
             "prune_keeps_fresh_records_in_mixed_file",
             "archive_over_cap_drops_oldest_and_alerts",
-            "retention_zero_disables_prune"
+            "retention_zero_disables_prune",
+            "classify_ok_when_nothing_failed",
+            "classify_client_send_for_timeout_and_unreachable",
+            "classify_control_route",
+            "classify_model_key_variants",
+            "classify_model_limit",
+            "classify_model_timeout",
+            "classify_model_error_for_other_status",
+            "classify_render_reply_when_model_answered_but_response_failed",
+            "classify_server_store_keeps_hint",
+            "classify_unknown_when_no_evidence",
+            "fault_segments_cover_all_five_stages"
           )) {
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪用例没出现在输出里：$case" }
           }
@@ -312,7 +323,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --test admin_api --test traces --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --test admin_api --test traces --test model_detail_stub --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -491,6 +502,26 @@ jobs:
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪集成用例没出现在输出里：$case" }
           }
           Write-Host "追踪集成测试通过：$n 个（落盘 / 筛选 / 导出 / 配置 / 清理归档 / 写失败不拖垮对话）"
+
+      # 确定性的模型调用明细验证：本地桩模型源，不依赖外网 / 不依赖真 key。
+      # 断言 trace 记录里拿到用户原话、模型思考轨迹、模型名 / 地址打码 / 耗时 /
+      # token / 状态码，以及贯穿的 trace_id。
+      - name: Integration test (model call detail via local stub)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "模型调用明细桩测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 1) { throw "模型调用明细桩测试一个都没跑" }
+          if ($txt -notmatch [regex]::Escape("stub_model_source_produces_full_model_call_detail")) {
+            throw "桩模型明细用例没出现在输出里"
+          }
+          Write-Host "模型调用明细桩测试通过：$n 个（用户原话 / 思考轨迹 / 模型名 / 地址 / 耗时 / token / 状态码 / trace_id）"
 
       # 端口三条断言（用户第 6 条）：默认 8642 生效、SANGUAI_PORT 覆盖生效
       # （含非法值回退）、端口被占用给中文可读错误且不 panic（先占住端口确定性构造）。
@@ -952,13 +983,49 @@ jobs:
           if (-not $rec.question) { throw "详情里没有用户问题原文" }
           if ($rec.client -ne "visitor") { throw "详情里的端标识不对：$($rec.client)" }
           if (-not $rec.fault_stage) { throw "详情里没有故障分段（fault_stage）" }
-          if (-not $rec.model_calls -or $rec.model_calls.Count -lt 1) { throw "详情里没有模型调用明细" }
-          $mc = $rec.model_calls[0]
-          foreach ($k in @("at_ms", "total_ms", "ok", "system_prompt", "user_prompt")) {
-            if ($null -eq $mc.$k) { throw "模型调用明细缺字段 $k" }
+          # 模型调用明细按「有没有配可用模型源」分两条路断言，两条都必须真的被验到，
+          # 不能因为 CI 没配模型源就把整段断言删掉：
+          #   * 配了模型源 → 明细非空，且带模型名 / 地址（不含 key）/ 耗时 / 状态码 / token；
+          #   * 没配模型源 → 走本地兜底，answer_source=local 且 model_calls 是空数组。
+          $models = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/admin/models" `
+            -Headers @{ "X-App-Token" = "sanguai-demo"; "X-Admin-Token" = $adminToken }
+          $hasModelSource = $false
+          foreach ($s in @($models.sources)) {
+            # 打码后的 key 为空 / 只含 * 都算没配（管理员没填真 key 时网关不会真发请求）。
+            if ($s.enabled -and $s.api_key -and $s.api_key -notmatch '^\*+$') { $hasModelSource = $true }
           }
-          if ($mc.user_prompt -notmatch "胡柚怎么保存") { throw "模型调用明细里丢了用户问题原文" }
-          Write-Host "==== 追踪详情通过：分段=$($rec.fault_stage) 模型调用 $($rec.model_calls.Count) 次 系统提示词 $($mc.system_prompt.Length) 字 ===="
+          $srcKind = [string]$rec.answer_source
+          Write-Host "==== 模型来源：hasModelSource=$hasModelSource answer_source=$srcKind 模型调用 $($rec.model_calls.Count) 次 ===="
+          if ($hasModelSource) {
+            if (-not $rec.model_calls -or $rec.model_calls.Count -lt 1) {
+              throw "配了模型源，但详情里没有模型调用明细（answer_source=$srcKind）"
+            }
+            $mc = $rec.model_calls[0]
+            foreach ($k in @("at_ms", "source_id", "source_kind", "via", "model", "base_url", "total_ms", "http_status", "system_prompt", "user_prompt", "reasoning", "ok")) {
+              if ($null -eq $mc.$k) { throw "模型调用明细缺字段 $k" }
+            }
+            if (-not $mc.base_url) { throw "模型调用明细里没有请求地址（base_url）" }
+            if ($mc.base_url -match "sk-|Bearer |api[_-]?key") { throw "模型调用明细里的地址混进了密钥：$($mc.base_url)" }
+            if (-not $mc.model) { throw "模型调用明细里没有模型名" }
+            if ($mc.user_prompt -notmatch "胡柚怎么保存") { throw "模型调用明细里丢了用户问题原文" }
+            if ($null -eq $mc.reasoning.returned) { throw "模型调用明细没有标注思考轨迹是否返回（reasoning.returned）" }
+            if ($mc.ok) {
+              if ($mc.http_status -lt 200 -or $mc.http_status -ge 300) { throw "成功调用却给了状态码 $($mc.http_status)" }
+              if ($null -eq $mc.usage) { throw "成功的模型调用没有 token 用量（usage）" }
+              foreach ($k in @("prompt_tokens", "completion_tokens")) {
+                if ($null -eq $mc.usage.$k) { throw "token 用量缺字段 $k" }
+              }
+              if ($mc.reasoning.returned -and -not $mc.reasoning.text) { throw "标注返回了思考轨迹却拿不到原文" }
+            }
+            Write-Host "==== 追踪详情通过（有模型源）：模型=$($mc.model) 地址=$($mc.base_url) 状态码=$($mc.http_status) 耗时=$($mc.total_ms)ms token=$($mc.usage | ConvertTo-Json -Compress) ===="
+          } else {
+            if ($srcKind -ne "local") { throw "没配模型源时 answer_source 应为 local，实际是 $srcKind" }
+            if ($null -eq $rec.model_calls -or $rec.model_calls.Count -ne 0) {
+              throw "没配模型源时 model_calls 应为空数组，实际有 $($rec.model_calls.Count) 条"
+            }
+            Write-Host "==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组 ===="
+          }
+          Write-Host "==== 追踪详情通过：分段=$($rec.fault_stage) 用户问题原文保留=$($rec.question) ===="
 
           try { $srv.Kill() } catch {}
           Remove-Item Env:SANXIAOYAO_CONFIG_DIR, Env:SANXIAOYAO_RECEIVED_EVENT_DIR, Env:SANXIAOYAO_EVENT_DIR, Env:SANGUAI_HEADLESS, Env:SANGUAI_PORT -ErrorAction SilentlyContinue
