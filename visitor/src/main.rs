@@ -281,6 +281,8 @@ struct VisitorApp {
     exit_gate: Gate,
     /// 虚拟键盘的大小写开关（公用机没有 Shift，靠屏幕上的「大写」键）。
     vk_shift: bool,
+    /// 虚拟键盘的符号层开关（true = 显示符号行，false = 显示字母数字行）。
+    vk_sym: bool,
     exit_tx: Sender<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     exit_rx: Receiver<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     /// 上一次真正应用过的正文字号：滑条变化时才重排界面、落盘。
@@ -503,6 +505,7 @@ impl VisitorApp {
             exit_busy: false,
             exit_gate: Gate::new(),
             vk_shift: false,
+            vk_sym: false,
             exit_tx,
             exit_rx,
             last_font: pf.font_body,
@@ -1648,6 +1651,7 @@ impl VisitorApp {
                     self.exit_pwd.clear();
                     self.exit_msg.clear();
                     self.vk_shift = false;
+                    self.vk_sym = false;
                 }
                 ui.add_space(kit::SP5);
             });
@@ -2026,15 +2030,23 @@ impl VisitorApp {
                                 );
                             });
 
-                        // ── 虚拟键盘：0-9 / 字母 / 退格 / 清空 / 取消 ───────
+                        // ── 虚拟键盘：数字 / 字母 / 符号 / 退格 / 清空 / 取消 ─
+                        // 后台改密码不限制字符集，所以除了字母数字，还要有一层
+                        // 符号（含空格），保证后台配成任意密码都能在这儿点出来。
                         ui.add_space(kit::SP2);
                         let disabled = self.exit_busy || locked_left > 0.0;
                         let key_w = (ui.available_width() - kit::SP1 * 9.0) / 10.0;
-                        for row in kiosk::char_rows() {
+                        let rows = if self.vk_sym {
+                            kiosk::symbol_rows()
+                        } else {
+                            kiosk::char_rows()
+                        };
+                        for row in rows {
                             ui.horizontal(|ui| {
                                 for k in row {
                                     if let VKey::Char(c0) = k {
-                                        let label = if self.vk_shift {
+                                        // 符号层不受「大写」影响。
+                                        let label = if !self.vk_sym && self.vk_shift {
                                             c0.to_ascii_uppercase()
                                         } else {
                                             c0
@@ -2048,9 +2060,17 @@ impl VisitorApp {
                             ui.add_space(kit::SP1);
                         }
                         ui.horizontal(|ui| {
-                            let wfun = (ui.available_width() - kit::SP1 * 3.0) / 4.0;
-                            if vkey(ui, if self.vk_shift { "小写" } else { "大写" }, disabled, wfun) {
+                            let wfun = (ui.available_width() - kit::SP1 * 5.0) / 6.0;
+                            if !self.vk_sym
+                                && vkey(ui, if self.vk_shift { "小写" } else { "大写" }, disabled, wfun)
+                            {
                                 press = Some(VKey::Shift);
+                            }
+                            if vkey(ui, if self.vk_sym { "字母" } else { "符号" }, disabled, wfun) {
+                                press = Some(VKey::Sym);
+                            }
+                            if vkey(ui, "空格", disabled, wfun) {
+                                press = Some(VKey::Char(' '));
                             }
                             if vkey(ui, "退格", disabled, wfun) {
                                 press = Some(VKey::Back);

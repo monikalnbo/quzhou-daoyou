@@ -71,6 +71,8 @@ pub enum Key {
     Back,
     /// 清空：整行删掉。
     Clear,
+    /// 符号 / 字母层切换（两套字符行共用这一排按钮）。
+    Sym,
 }
 
 /// 键盘布局（4 行字符 + 1 行功能键；功能键由界面单独画）。
@@ -82,6 +84,23 @@ pub fn char_rows() -> Vec<Vec<Key>> {
         "qwertyuiop",
         "asdfghjkl",
         "zxcvbnm-_.",
+    ];
+    ROWS.iter()
+        .map(|row| row.chars().map(Key::Char).collect())
+        .collect()
+}
+
+/// 符号层：和 [`char_rows`] 用同一个「符号 / 字母」开关切换。
+///
+/// 为什么要这一层：后台改密码只校验「至少 6 位」，不限制字符集，
+/// 密码完全可能配成含 `!@#$…` 的样子；现场没有键盘，符号也必须能点出来。
+/// 四行共 32 个键，覆盖全部可打印 ASCII 符号（空格在功能行单独给一个键）。
+pub fn symbol_rows() -> Vec<Vec<Key>> {
+    const ROWS: [&str; 4] = [
+        "!@#$%^&*()",
+        "-_=+[]{}|\\",
+        ";:'\",.<>/?",
+        "`~",
     ];
     ROWS.iter()
         .map(|row| row.chars().map(Key::Char).collect())
@@ -106,6 +125,8 @@ pub fn apply(pwd: &mut String, key: Key, shift: &mut bool) -> bool {
             *shift = !*shift;
             false
         }
+        // 层切换不改密码内容，只让界面换一套字符行。
+        Key::Sym => false,
         Key::Back => {
             pwd.pop();
             true
@@ -191,6 +212,44 @@ mod tests {
         assert_eq!(pwd, "aB");
         apply(&mut pwd, Key::Clear, &mut shift);
         assert!(pwd.is_empty());
+    }
+
+    #[test]
+    fn symbol_rows_cover_every_printable_ascii_symbol() {
+        // 后台改密码只要求「至少 6 位」，不限制字符集，所以符号层必须能打出
+        // 全部可打印 ASCII 符号（字母数字走 char_rows，空格单独一个键）。
+        let mut got: Vec<char> = symbol_rows().iter().flatten().filter_map(|k| match k {
+            Key::Char(c) => Some(*c),
+            _ => None,
+        }).collect();
+        let mut want: Vec<char> = ('!'..='~')
+            .filter(|c| !c.is_ascii_alphanumeric())
+            .collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "符号层缺字符");
+        // 字母数字层 + 符号层 + 空格：可打印 ASCII 全覆盖，无重复漏项。
+        let mut all: Vec<char> = char_rows().iter().flatten().filter_map(|k| match k {
+            Key::Char(c) => Some(*c),
+            _ => None,
+        }).collect();
+        all.extend(got);
+        all.push(' ');
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 95, "可打印 ASCII 应为 95 个");
+    }
+
+    #[test]
+    fn symbol_layer_types_and_shift_does_not_mangle_symbols() {
+        let mut pwd = String::new();
+        let mut shift = true; // 大写开着的时候切到符号层也不该把符号变大写
+        assert!(!apply(&mut pwd, Key::Sym, &mut shift));
+        for k in symbol_rows().into_iter().flatten().take(4) {
+            apply(&mut pwd, k, &mut shift);
+        }
+        assert_eq!(pwd, "!@#$");
+        assert!(shift, "层切换不翻转大小写开关");
     }
 
     #[test]
