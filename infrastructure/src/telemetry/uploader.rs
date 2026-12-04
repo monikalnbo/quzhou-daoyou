@@ -66,17 +66,53 @@ pub fn backoff_delay(attempt: u32) -> Duration {
 
 /// 用 ureq 发一批（已脱敏）。`Ok(())` 表示服务端确认 `code == 0`。
 pub fn send_batch(cfg: &UploadConfig, batch: &[TelemetryEvent]) -> Result<(), String> {
+    send_batch_with_trace(cfg, batch, None)
+}
+
+/// 发一批事件，并可顺带带一条客户端侧全链路追踪。
+///
+/// 服务端按 `trace.trace_id` 幂等落盘：重试 / 断网补传同一条不会产生重复记录。
+pub fn send_batch_with_trace(
+    cfg: &UploadConfig,
+    batch: &[TelemetryEvent],
+    trace: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let mut body = serde_json::json!({ "events": Vec::<serde_json::Value>::new() });
+    if let Some(t) = trace {
+        // 追踪里的用户问题 / 模型原文同样先脱敏再出门（与事件口径一致）。
+        body["trace"] = redact_value(t);
+    }
+    post_envelope(cfg, batch, body)
+}
+
+/// 向**白名单内的** `/v1/events` 发一个带统一外壳的请求体。
+///
+/// 游客端传 `{trace}`（端上追踪上报）；商家 / 客服端事件上报走 [`send_batch`]。
+/// 白名单判定在调用点完成（`VisitorClient::allows_path("/v1/events")`）。
+pub fn post_envelope(
+    cfg: &UploadConfig,
+    batch: &[TelemetryEvent],
+    mut body: serde_json::Value,
+) -> Result<(), String> {
     if !cfg.enabled {
         return Err("上报开关未打开".to_string());
     }
-    if batch.is_empty() {
-        return Ok(());
+    if batch.is_empty() && body.get("trace").is_none() {
+        // 空事件 + 空追踪：没有可发的（保留原语义：不空转网络）。
+        if body
+            .get("events")
+            .and_then(|e| e.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
+            return Ok(());
+        }
     }
     let events: Vec<serde_json::Value> = batch
         .iter()
         .map(|e| redact_value(&serde_json::to_value(e).unwrap_or_default()))
         .collect();
-    let body = serde_json::json!({ "events": events });
+    body["events"] = serde_json::Value::Array(events);
     let url = format!("{}/v1/events", cfg.base_url);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
@@ -90,13 +126,17 @@ pub fn send_batch(cfg: &UploadConfig, batch: &[TelemetryEvent]) -> Result<(), St
             ureq::Error::Status(code, _) => format!("上报返回 HTTP {code}"),
             ureq::Error::Transport(t) => format!("上报连不上后台：{t}"),
         })?;
+    let rid = resp
+        .header("x-request-id")
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| "-".to_string());
     let v: serde_json::Value = resp
         .into_json()
         .map_err(|e| format!("上报响应解析失败：{e}"))?;
     match v.get("code").and_then(|c| c.as_i64()) {
         Some(0) => Ok(()),
         Some(c) => Err(format!(
-            "上报被拒绝：code={c} {}",
+            "上报被拒绝：code={c} {} request_id={rid}",
             v.get("message").and_then(|m| m.as_str()).unwrap_or("")
         )),
         None => Ok(()), // 兼容旧后台：没有外壳就当成功
@@ -136,6 +176,15 @@ pub fn send_with_retry(
     retry_loop(|| send_batch(cfg, batch), sleep).0
 }
 
+/// 只补传一条客户端追踪（带指数退避）。服务端幂等，重试用同一个 trace_id 是安全的。
+pub fn send_trace_with_retry(
+    cfg: &UploadConfig,
+    trace: &serde_json::Value,
+    sleep: impl FnMut(Duration),
+) -> Result<(), String> {
+    retry_loop(|| send_batch_with_trace(cfg, &[], Some(trace)), sleep).0
+}
+
 /// 待补发队列（JSONL，一行一条；写失败只返回错误，不 panic）。
 #[derive(Clone, Debug)]
 pub struct PendingQueue {
@@ -144,8 +193,13 @@ pub struct PendingQueue {
 
 impl PendingQueue {
     pub fn new(dir: &Path) -> Self {
+        Self::new_named(dir, PENDING_FILE)
+    }
+
+    /// 同目录下另一个补传队列（例如客户端追踪 [`super::PENDING_TRACES_FILE`]）。
+    pub fn new_named(dir: &Path, file: &str) -> Self {
         Self {
-            path: dir.join(PENDING_FILE),
+            path: dir.join(file),
         }
     }
 
@@ -170,6 +224,28 @@ impl PendingQueue {
             f.write_all(b"\n")?;
         }
         f.flush()
+    }
+
+    /// 追加并保证文件里最多 `cap` 条：超出时丢**最旧**的，保留最新。
+    ///
+    /// 客户端追踪用它：断网很久时队列不能无限涨（上限见
+    /// [`super::MAX_TRACES`]），但丢的是最旧的，最近的故障一定还在。
+    pub fn push_capped(&self, lines: &[String], cap: usize) -> std::io::Result<()> {
+        self.push(lines)?;
+        if cap == 0 {
+            return Ok(());
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Ok(());
+        };
+        let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if all.len() <= cap {
+            return Ok(());
+        }
+        let keep = &all[all.len() - cap..];
+        let tmp = self.path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, keep.join("\n") + "\n")?;
+        std::fs::rename(&tmp, &self.path)
     }
 
     /// 取最多 `max` 条并清空文件（先读后清，失败保持原样）。
@@ -286,6 +362,32 @@ mod tests {
         let rest = q.take(10);
         assert_eq!(rest.len(), 3);
         assert!(q.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有上限的队列：超出上限丢最旧的，最新的（往往是刚出故障的那次）一定留着。
+    #[test]
+    fn capped_queue_keeps_newest_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "sanguai_capped_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let q = PendingQueue::new_named(&dir, "pending-traces.jsonl");
+        for n in 0..6 {
+            q.push_capped(&[format!("trace-{n}")], 3).unwrap();
+        }
+        assert_eq!(q.len(), 3, "上限 3 条");
+        let kept = q.take(10);
+        assert_eq!(
+            kept,
+            vec!["trace-3", "trace-4", "trace-5"],
+            "保留最新的 3 条"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

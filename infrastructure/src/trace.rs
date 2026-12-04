@@ -123,6 +123,8 @@ pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source:
         error: redact_text(&error, ctx.redact),
         model_calls: calls,
         notes: Vec::new(),
+        // 记住构建时的开关：后台之后改了配置也不会把已按「不脱敏」构建的记录反过来打码。
+        redact: ctx.redact,
     }
 }
 
@@ -186,6 +188,7 @@ impl Default for TraceConfig {
 
 /// 模型返回里的一次「思考 / 推理」内容。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct Reasoning {
     /// `false` = 本次返回里没有 reasoning/thinking 字段（明确标注，不伪造）。
     pub returned: bool,
@@ -207,6 +210,7 @@ impl Reasoning {
 
 /// 一次模型调用的完整记录（重试信息汇总在这条里）。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct ModelCall {
     /// 调用发生时间（UTC 毫秒）。
     pub at_ms: i64,
@@ -247,6 +251,7 @@ pub struct ModelCall {
 
 /// 一条完整 trace（一次提问）。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
 pub struct TraceRecord {
     /// 全链路唯一 id（客户端生成或服务端生成，客户端回传沿用）。
     pub trace_id: String,
@@ -287,6 +292,7 @@ pub struct TraceRecord {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct TraceTimings {
     /// 模型调用总耗时（含重试）。
     pub model_ms: u64,
@@ -470,7 +476,7 @@ impl TraceStore {
     }
 
     pub fn write_errors(&self) -> u64 {
-        self.write_errors.lock().copied().unwrap_or(0)
+        self.write_errors.lock().map(|g| *g).unwrap_or(0)
     }
 
     /// 写入一条 trace。返回错误而不是 panic；调用方可以忽略返回值。
@@ -748,25 +754,8 @@ impl TraceStore {
         None
     }
 
-/// 按配置对一条 trace 里的自由文本做脱敏（复用埋点那套规则，口径一致）。
-fn redact_record(mut rec: TraceRecord) -> TraceRecord {
-    let rt = crate::telemetry::redact::redact_text;
-    rec.question = rt(&rec.question);
-    rec.answer = rt(&rec.answer);
-    rec.error = rt(&rec.error);
-    rec.notes = rec.notes.iter().map(|n| rt(n)).collect();
-    for c in rec.model_calls.iter_mut() {
-        c.system_prompt = rt(&c.system_prompt);
-        c.user_prompt = rt(&c.user_prompt);
-        c.answer = rt(&c.answer);
-        c.error = rt(&c.error);
-        c.reasoning.text = rt(&c.reasoning.text);
-    }
-    rec
-}
-
 /// 最新的一条（后台「最近一条」/ 自检用）。
-pub fn newest(&self) -> Option<TraceRecord> {
+    pub fn newest(&self) -> Option<TraceRecord> {
     let dir = self.dir();
     for (path, span) in self.spans_newest_first(&dir, 1) {
         if let Some(r) = self.read_at(&path, span) {
@@ -777,7 +766,7 @@ pub fn newest(&self) -> Option<TraceRecord> {
 }
 
 /// 导出当前筛选结果为 JSONL 文本（后台「导出」按钮）。
-pub fn export_jsonl(&self, q: &TraceQuery) -> String {
+    pub fn export_jsonl(&self, q: &TraceQuery) -> String {
         let mut out = String::new();
         for r in self.query(q) {
             if let Ok(s) = serde_json::to_string(&r) {
@@ -852,6 +841,23 @@ pub fn export_jsonl(&self, q: &TraceQuery) -> String {
         }
         removed
     }
+}
+
+/// 按配置对一条 trace 里的自由文本做脱敏（复用埋点那套规则，口径一致）。
+fn redact_record(mut rec: TraceRecord) -> TraceRecord {
+    let rt = crate::telemetry::redact::redact_text;
+    rec.question = rt(&rec.question);
+    rec.answer = rt(&rec.answer);
+    rec.error = rt(&rec.error);
+    rec.notes = rec.notes.iter().map(|n| rt(n)).collect();
+    for c in rec.model_calls.iter_mut() {
+        c.system_prompt = rt(&c.system_prompt);
+        c.user_prompt = rt(&c.user_prompt);
+        c.answer = rt(&c.answer);
+        c.error = rt(&c.error);
+        c.reasoning.text = rt(&c.reasoning.text);
+    }
+    rec
 }
 
 /// 摘一条 trace 里最先出现的、可用于筛选的字段名（后台筛选项列表用）。
@@ -1112,6 +1118,28 @@ mod tests {
         assert!(s.get("t-b").is_none(), "关掉开关后应立即停止写入");
         assert!(s.get("t-a").is_some(), "已有记录不受影响");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_client_trace_tolerates_missing_fields() {
+        // 客户端只上报自己看得到的字段（没有 model_calls / timings / notes），
+        // 旧版本客户端还可能少更多字段：缺的按默认值填，整条不能判 invalid。
+        let v = serde_json::json!({
+            "trace_id": "t-sparse",
+            "client": "visitor",
+            "question": "营业时间？",
+            "answer_source": "client_echo:local",
+            "failed": false,
+            "model_calls": [],
+        });
+        let rec: TraceRecord = serde_json::from_value(v).expect("精简客户端追踪必须能解析");
+        assert_eq!(rec.trace_id, "t-sparse");
+        assert!(rec.timings.server_ms == 0);
+        assert!(!rec.redact);
+        // 只给 trace_id 也能收（其余全默认）。
+        let rec2: TraceRecord =
+            serde_json::from_value(serde_json::json!({"trace_id": "t-only"})).unwrap();
+        assert_eq!(rec2.trace_id, "t-only");
     }
 
     #[test]

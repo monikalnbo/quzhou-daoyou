@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Path, State},
-    http::{Request, StatusCode},
+    http::Request,
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},

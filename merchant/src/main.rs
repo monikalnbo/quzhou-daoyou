@@ -14,6 +14,7 @@ use sanguai_domain::*;
 use sanguai_infrastructure::api_contract::{
     MerchantMonsterView, MerchantQuotaView, MerchantSessionView,
 };
+use sanguai_infrastructure::client_trace;
 use sanguai_infrastructure::http_client::HttpBackendClient;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry;
@@ -505,17 +506,23 @@ impl MerchantApp {
         );
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
+            // 全链路追踪（旁路）：与服务端同一个 trace_id，商家端只补客户端观感。
+            let trace = client_trace::start("merchant", "shop", &id, &monster, &text, "");
             let resp = client
-                .chat(&ChatRequest {
-                    context: "shop".to_string(),
-                    shop_id: Some(id),
-                    monster,
-                    message: text,
-                    device_id: None,
-                    device_name: None,
-                    session_id: None,
-                })
+                .chat_with_trace(
+                    &ChatRequest {
+                        context: "shop".to_string(),
+                        shop_id: Some(id),
+                        monster,
+                        message: text,
+                        device_id: None,
+                        device_name: None,
+                        session_id: None,
+                    },
+                    &trace.trace_id,
+                )
                 .map(|r| {
+                    trace.ok(&r.answer, &r.source, t0.elapsed().as_millis() as u64);
                     applog::info(
                         "对话",
                         format!(
@@ -535,6 +542,7 @@ impl MerchantApp {
                     r
                 })
                 .unwrap_or_else(|e| {
+                    trace.failed(&e, t0.elapsed().as_millis() as u64);
                     applog::warn("对话", format!("后台请求失败：{e}"));
                     telemetry::track(EventProps::ApiError(ApiErrorProps {
                         endpoint: "chat".to_string(),

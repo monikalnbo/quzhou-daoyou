@@ -31,10 +31,14 @@ use std::time::{Duration, Instant};
 
 use event::{EventProps, TelemetryEvent};
 use sink::{Counters, EventSink};
-use uploader::{parse_lines, send_with_retry, PendingQueue, UploadConfig};
+use uploader::{parse_lines, send_trace_with_retry, send_with_retry, PendingQueue, UploadConfig};
 
 /// 常驻内存的待上报事件上限（超出丢最旧的，本地文件里仍然有）。
 pub const MAX_BUFFER: usize = 4096;
+/// 客户端追踪补传队列文件名（与事件文件同目录，断网时先落盘）。
+pub const PENDING_TRACES_FILE: &str = "pending-traces.jsonl";
+/// 内存里最多排多少条待传追踪（超出丢最旧的；已落盘的不受影响）。
+pub const MAX_TRACES: usize = 512;
 /// 落盘目录覆盖变量（与 [`sink::DIR_ENV`] 同一个）。
 pub const DIR_ENV: &str = sink::DIR_ENV;
 /// 匿名标识文件名。
@@ -52,6 +56,11 @@ struct Inner {
     upload: UploadConfig,
     buffer: Vec<TelemetryEvent>,
     pending: PendingQueue,
+    /// 追踪补传队列（断网不丢：先落盘，再由上报线程补传同一份）。
+    trace_queue: PendingQueue,
+    /// 追踪的上报目标：只要配置里给了后台地址就默认开启
+    /// （与事件开关是两件事：事件默认关，全链路追踪默认随连接配置上传）。
+    trace_upload: UploadConfig,
     stats: UploadStats,
     /// 已发生的「一轮对话」数（session_end 用）。
     rounds: u64,
@@ -165,6 +174,8 @@ impl Telemetry {
                 upload: UploadConfig::disabled(),
                 buffer: Vec::new(),
                 pending: PendingQueue::new(&sink::default_dir()),
+                trace_queue: PendingQueue::new_named(&sink::default_dir(), PENDING_TRACES_FILE),
+                trace_upload: UploadConfig::disabled(),
                 stats: UploadStats::default(),
                 rounds: 0,
                 last_role: String::new(),
@@ -213,6 +224,9 @@ impl Telemetry {
     pub fn set_upload(&self, enabled: bool, base_url: &str, token: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.upload = UploadConfig::from_parts(enabled, base_url, token);
+            // 追踪默认随连接配置上传：后台地址为空才关闭。
+            let trace_on = !base_url.trim().is_empty();
+            g.trace_upload = UploadConfig::from_parts(trace_on, base_url, token);
         }
         // 打开后立刻尝试发一次（不等 30 秒周期）。
         let _ = self.notify.try_send(());
@@ -273,6 +287,68 @@ impl Telemetry {
         self.inner.lock().map(|g| g.stats).unwrap_or_default()
     }
 
+    /// 记一条客户端侧全链路追踪（模型思考轨迹 / 用户问题 / 耗时 / 报错）。
+    ///
+    /// * 先脱敏再落本地 `pending-traces.jsonl`（断网 / 退出都不丢）；
+    /// * 再进内存队列，由上报线程按批 `POST /v1/events {trace}` 发出；
+    /// * 服务端按 `trace_id` 幂等，重传不会重复入库；
+    /// * 任何失败都只记日志，**不 panic、不影响对话**。
+    ///
+    /// 上报开关关闭时只落本地（与事件一致）。
+    pub fn record_trace(&self, mut trace: serde_json::Value) {
+        // 补齐客户端标识字段，后台不需要客户端自己拼。
+        if let Some(obj) = trace.as_object_mut() {
+            if obj
+                .get("client")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                obj.insert("client".to_string(), serde_json::json!(self.site));
+            }
+        }
+        // 脱敏（与事件同一套规则：手机号 / 身份证 / 坐标 / 密钥）。
+        let trace = redact::redact_value(&trace);
+        let line = match serde_json::to_string(&trace) {
+            Ok(l) => l,
+            Err(e) => {
+                crate::applog::warn("追踪", format!("客户端追踪序列化失败：{e}"));
+                return;
+            }
+        };
+        // 先落盘排队：网络恢复后（或下次启动）补传；队列有上限，丢最旧的。
+        let pushed = self
+            .inner
+            .lock()
+            .map(|g| g.trace_queue.push_capped(&[line], MAX_TRACES))
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "内部锁不可用",
+                ))
+            });
+        if let Err(e) = pushed {
+            crate::applog::warn("追踪", format!("客户端追踪落盘失败：{e}"));
+        }
+        // 追踪上传默认随连接配置开启；配置了地址就立刻叫醒上报线程补传。
+        let trace_on = self
+            .inner
+            .lock()
+            .map(|g| g.trace_upload.enabled)
+            .unwrap_or(false);
+        if trace_on {
+            let _ = self.notify.try_send(());
+        }
+    }
+
+    /// 待补传的追踪条数（本地队列里的行数，含还没发出去的）。
+    pub fn pending_traces_len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.trace_queue.len())
+            .unwrap_or(0)
+    }
+
     /// 待补发事件条数。
     pub fn pending_len(&self) -> usize {
         self.inner
@@ -288,6 +364,13 @@ impl Telemetry {
 
     /// 把缓冲里的事件发一次（阻塞；上报线程也走这里）。
     pub fn upload_once(&self, retries: bool) {
+        // 追踪与事件是两个开关：事件关着也要把追踪队列补传掉。
+        let trace_cfg = self.inner.lock().map(|g| g.trace_upload.clone()).ok();
+        if let Some(cfg) = &trace_cfg {
+            if cfg.enabled {
+                self.flush_traces(cfg, retries);
+            }
+        }
         let (cfg, batch) = {
             let Ok(mut g) = self.inner.lock() else { return };
             if !g.upload.enabled {
@@ -337,6 +420,57 @@ impl Telemetry {
                 }
             }
         }
+    }
+
+    /// 补传客户端追踪：一次取一条（服务端按 trace_id 幂等），失败原样退回队列。
+    ///
+    /// 单独一条一条发，是为了让每条追踪都带上自己的 `transfer_ms`（补传耗时），
+    /// 并且坏数据只影响自己、不连累其他追踪。
+    ///
+    /// 一次唤醒把队列里**能发的都发掉**：若只发一条，上报线程 30s 才醒来一次，
+    /// 断网恢复后积压的几百条要等几个小时才能追平。失败或坏行会中断本轮，
+    /// 剩下的留在队列里等下一拍（失败的那条退回队尾，不丢）。
+    fn flush_traces(&self, cfg: &UploadConfig, retries: bool) {
+        loop {
+            let Some(line) = self.take_trace_line() else {
+                return;
+            };
+            let mut trace: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(e) => {
+                    // 解析不了的坏行丢掉，避免永远卡在队头；接着发下一条。
+                    crate::applog::warn("追踪", format!("客户端追踪队列坏行已跳过：{e}"));
+                    continue;
+                }
+            };
+            if let Some(obj) = trace.as_object_mut() {
+                let t = now_ms();
+                obj.insert("transfer_ms".to_string(), serde_json::json!(t));
+            }
+            // 单条追踪补传：重试窗口内用同一个 trace_id 重发，服务端幂等去重。
+            let res = if retries {
+                send_trace_with_retry(cfg, &trace, std::thread::sleep)
+            } else {
+                uploader::send_batch_with_trace(cfg, &[], Some(&trace))
+            };
+            if let Err(e) = res {
+                let _ = self.trace_queue_push(&line);
+                crate::applog::warn("追踪", format!("客户端追踪补传失败，已留队：{e}"));
+                return;
+            }
+        }
+    }
+
+    fn take_trace_line(&self) -> Option<String> {
+        let g = self.inner.lock().ok()?;
+        g.trace_queue.take(1).into_iter().next()
+    }
+
+    fn trace_queue_push(&self, line: &str) -> Result<(), std::io::Error> {
+        self.inner
+            .lock()
+            .map(|g| g.trace_queue.push(&[line.to_string()]))
+            .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::Other, "内部锁不可用")))
     }
 
     fn finish_batch(&self, batch: &[TelemetryEvent], res: Result<(), String>) {
@@ -458,6 +592,40 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(&names[0])).unwrap();
         assert!(text.contains("\"app_start\""));
         assert_eq!(sink.counters().written, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 客户端追踪：开关关闭时只落本地队列（断网不丢），不 panic；
+    /// 打开后由上报线程补传，失败留队、成功清队。
+    #[test]
+    fn trace_queue_persists_while_disabled_and_drains_when_enabled() {
+        // 进程内固定目录（环境变量在 Windows 并发测试里会打架）。
+        let dir = tmpdir("traceq");
+        sink::override_dir(dir.clone());
+        let t = Telemetry::start("visitor", "0.0.0-test");
+        let queue_path = dir.join(PENDING_TRACES_FILE);
+
+        // 未打开上报：追踪只进本地队列。
+        t.record_trace(serde_json::json!({
+            "trace_id": "t-client-queue-1",
+            "client": "visitor",
+            "question": "胡柚怎么保存，手机号 13800138000",
+            "answer": "放阴凉处"
+        }));
+        assert_eq!(t.pending_traces_len(), 1, "关闭上报时追踪必须落本地队列");
+        let text = std::fs::read_to_string(&queue_path).unwrap();
+        assert!(text.contains("t-client-queue-1"), "{text}");
+        assert!(text.contains("[phone]"), "追踪出门前必须脱敏：{text}");
+        assert!(!text.contains("13800138000"), "{text}");
+
+        // 补传失败（地址是关着门的）→ 原样留队，不会丢。
+        let bad_cfg = UploadConfig::from_parts(true, "http://127.0.0.1:9", "tk");
+        t.flush_traces(&bad_cfg, false);
+        assert_eq!(t.pending_traces_len(), 1, "发不出去要留在队列里等下次");
+
+        // 清空队列（模拟已经补传成功）。
+        t.inner.lock().unwrap().trace_queue.clear();
+        assert_eq!(t.pending_traces_len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

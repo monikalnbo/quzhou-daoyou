@@ -289,6 +289,21 @@ impl HttpBackendClient {
     ) -> Result<serde_json::Value, String> {
         let body = crate::api_contract::EventBatch {
             events: events.to_vec(),
+            trace: None,
+        };
+        self.post("/v1/events", &body)
+    }
+
+    /// 上报一批事件，顺带带一条客户端侧全链路追踪。
+    /// 服务端按 `trace_id` 幂等落盘 —— 网络抖动重传同一条不会重复入库。
+    pub fn post_events_with_trace(
+        &self,
+        events: &[serde_json::Value],
+        trace: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let body = crate::api_contract::EventBatch {
+            events: events.to_vec(),
+            trace: trace.cloned(),
         };
         self.post("/v1/events", &body)
     }
@@ -500,6 +515,29 @@ impl VisitorClient {
     /// 问小妖（唯一的内容接口，服务端在其中完成额度扣减）。
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, String> {
         self.post("/v1/chat", req)
+    }
+
+    /// 问小妖，并带上客户端生成的 `x-trace-id`（客户端全链路追踪用）。
+    ///
+    /// 仍是白名单里的 `/v1/chat`，只多一个请求头；后台会用同一个值回传，
+    /// 因此客户端记的追踪和服务端记的追踪是同一个 id。
+    pub fn chat_with_trace(
+        &self,
+        req: &ChatRequest,
+        trace_id: &str,
+    ) -> Result<ChatResponse, String> {
+        Self::assert_whitelisted("/v1/chat");
+        let url = format!("{}/v1/chat", self.base);
+        let v: serde_json::Value = self
+            .agent()
+            .post(&url)
+            .set("X-App-Token", &self.token)
+            .set("X-Trace-Id", trace_id)
+            .send_json(serde_json::to_value(req).map_err(|e| e.to_string())?)
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        HttpBackendClient::decode(v)
     }
 
     /// 游客请求转人工：`bot → waiting_human`。

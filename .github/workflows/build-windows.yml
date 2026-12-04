@@ -244,17 +244,39 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 12) { throw "追踪测试只跑了 $n 个，少于预期的 12 个" }
+          if ($n -lt 13) { throw "追踪测试只跑了 $n 个，少于预期的 13 个" }
           foreach ($case in @(
             "append_if_new_is_idempotent_for_retries",
             "redaction_masks_phone_id_and_can_be_disabled",
             "disabled_or_unwritable_store_never_panics",
             "config_change_takes_effect_immediately",
+            "sparse_client_trace_tolerates_missing_fields",
             "prune_removes_old_trace_files"
           )) {
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪用例没出现在输出里：$case" }
           }
           Write-Host "追踪单测通过：$n 个（幂等 / 脱敏 / 写失败 / 保留天数均覆盖）"
+
+      - name: "Unit tests (client trace - 客户端观感 / 不伪造模型轨迹)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --lib client_trace::tests -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "客户端追踪单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 3) { throw "客户端追踪测试只跑了 $n 个，少于预期的 3 个" }
+          foreach ($case in @(
+            "client_trace_deserializes_as_server_trace_record",
+            "failed_client_trace_marks_failed_and_keeps_error",
+            "start_fills_id_and_timestamps"
+          )) {
+            if ($txt -notmatch [regex]::Escape($case)) { throw "客户端追踪用例没出现在输出里：$case" }
+          }
+          Write-Host "客户端追踪单测通过：$n 个（字段对齐服务端 / 失败必记 / 不伪造模型调用）"
 
       # 待接待列表的精确排序（上一轮遗留）：不靠 sleep 造等待差，直接钉死排队
       # 时刻，断言「等待时长倒序 → 创建时刻正序 → session_id 字典序」这个全序，
@@ -447,12 +469,13 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 4) { throw "追踪集成测试只跑了 $n 个，少于预期的 4 个" }
+          if ($n -lt 5) { throw "追踪集成测试只跑了 $n 个，少于预期的 5 个" }
           foreach ($case in @(
             "chat_writes_trace_and_backend_can_query_it",
             "retries_do_not_duplicate_and_failed_filter_works",
             "trace_config_roundtrip_and_disable_takes_effect",
-            "unwritable_trace_dir_does_not_break_chat"
+            "unwritable_trace_dir_does_not_break_chat",
+            "client_can_upload_trace_via_events_and_retry_is_idempotent"
           )) {
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪集成用例没出现在输出里：$case" }
           }

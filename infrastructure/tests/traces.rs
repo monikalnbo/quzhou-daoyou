@@ -351,3 +351,85 @@ fn unwritable_trace_dir_does_not_break_chat() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 客户端上传链路：`POST /v1/events` 带 `trace`，服务端按 trace_id 幂等入库；
+/// 重传同一条（断网恢复后补传）不产生重复；坏数据只返回 invalid 不影响事件本身。
+#[test]
+fn client_can_upload_trace_via_events_and_retry_is_idempotent() {
+    let dir = tmp_dir("up");
+    let ctx = start("up", dir.clone());
+    wait_ready(&ctx.base);
+    let token = login(&ctx.base);
+
+    // 客户端自己生成的 trace（含模型思考轨迹 / 用户问题原文）。
+    let trace = serde_json::json!({
+        "trace_id": "t-client-1",
+        "session_id": "sess-client-1",
+        "merchant_id": "shop-9",
+        "client": "visitor",
+        "context": "visitor",
+        "monster": "dujiao",
+        "monster_name": "独角兽",
+        "question": "胡柚怎么保存更久？",
+        "question_ms": 1700000000000i64,
+        "answer_source": "ai",
+        "answer": "放阴凉处，别洗。",
+        "model_calls": [{
+            "model": "gpt-4o-mini",
+            "source_kind": "dedicated",
+            "reasoning": {"returned": false, "text": "", "field": "no_reasoning"},
+            "user_prompt": "用户问：胡柚怎么保存更久？",
+            "system_prompt": "你是景区讲解员。",
+            "first_attempt_ms": 350,
+            "total_ms": 350,
+            "http_status": 200,
+            "ok": true,
+            "usage": {"prompt_tokens": 20, "completion_tokens": 18}
+        }],
+        "notes": ["客户端已落盘，恢复网络后补传"]
+    });
+    let body = serde_json::json!({
+        "events": [{"name": "chat_send", "ts": 1700000000000i64}],
+        "trace": trace
+    });
+    let (code, v) = req("POST", &format!("{}/v1/events", ctx.base), None, Some(body.clone()));
+    assert_eq!(code, 200, "客户端上传失败：{v}");
+    assert_eq!(data(&v)["accepted"].as_u64().unwrap_or(0), 1);
+    assert_eq!(data(&v)["trace"], "stored", "第一条应入库：{v}");
+
+    // 重传同一条：幂等跳过，不产生重复记录。
+    let (code, v) = req("POST", &format!("{}/v1/events", ctx.base), None, Some(body));
+    assert_eq!(code, 200);
+    assert_eq!(data(&v)["trace"], "duplicate", "重传要判重：{v}");
+
+    let hits = ctx.traces.query(&sanguai_infrastructure::trace::TraceQuery {
+        trace_id: Some("t-client-1".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(hits.len(), 1, "同一条客户端 trace 只入库一次");
+    let rec = &hits[0];
+    assert_eq!(rec.client, "visitor");
+    assert_eq!(rec.question, "胡柚怎么保存更久？");
+    assert_eq!(rec.model_calls.len(), 1, "模型调用明细要原样保留");
+    assert_eq!(rec.model_calls[0].model, "gpt-4o-mini");
+    assert_eq!(rec.model_calls[0].reasoning.field, "no_reasoning");
+    assert!(!rec.model_calls[0].reasoning.returned, "没返回思考就明确标 no_reasoning");
+
+    // 后台能按会话 / 商家筛出这条客户端上报的链路。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/admin/traces?merchant_id=shop-9", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(data(&v)["count"].as_u64().unwrap_or(0), 1, "{v}");
+
+    // 坏 trace 只报 invalid，事件照收，不影响客户端。
+    let bad = serde_json::json!({"events": [], "trace": {"trace_id": 123}});
+    let (code, v) = req("POST", &format!("{}/v1/events", ctx.base), None, Some(bad));
+    assert_eq!(code, 200, "坏 trace 不该让事件上报失败：{v}");
+    assert_eq!(data(&v)["trace"], "invalid");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

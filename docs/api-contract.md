@@ -201,8 +201,53 @@
 { "events": [ { "event": "app_start", "ts": 1764672000000, "...": "..." } ] }
 ```
 
-服务端只做解析、计数并写一行日志，返回 `{ "accepted": n }`。
+服务端解析、逐条落盘 `received-events.jsonl`，返回：
+
+```json
+{ "accepted": n, "request_id": "…", "stored_path": "…\received-events.jsonl", "trace": "none" }
+```
+
+`trace` 取值：`none`（本批没带追踪）/ `stored`（已入库）/ `duplicate`（同一 `trace_id`
+已存在，幂等忽略）/ `failed`（落盘失败，**不影响事件结果**）/ `invalid`（追踪结构不合法）。
 请求体不是合法 JSON → `400` / `code=40001`。
+
+#### 客户端全链路追踪（可选字段 `trace`）
+
+客户端可以在这同一个请求里带一条 `trace`（一次提问一条），服务端按 `trace_id`
+**幂等入库**——断网补传 / 重试用同一个 id 安全：
+
+```json
+{
+  "events": [],
+  "trace": {
+    "trace_id": "t-1764672000000-ab12",
+    "session_id": "sess-…",
+    "merchant_id": "shop-…",
+    "client": "visitor",
+    "context": "visitor",
+    "monster": "baibu",
+    "question": "营业时间？",
+    "question_ms": 1764672000000,
+    "received_ms": 1764672000512,
+    "timings": { "model_ms": 0, "server_ms": 512 },
+    "answer_source": "client_echo:local",
+    "answer": "早上十点到晚上十点。",
+    "failed": false,
+    "error": "",
+    "model_calls": [],
+    "notes": ["client_echo：…"]
+  }
+}
+```
+
+客户端只上报**自己看得到的东西**（问题、回答、端、网络耗时）；模型调用明细 /
+reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客户端**不伪造**
+（`model_calls` 为空即表示「客户端没有模型轨迹」）。客户端追踪在发之前和入库时
+都按后台配置的同一套规则脱敏。
+
+两端的 `trace_id` 是同一个值：客户端把自己的 id 放进 `X-Trace-Id` 请求头调
+`/v1/chat`，后台在响应头 `X-Trace-Id` 原样回传。
+
 事件字段与隐私规则见 [docs/telemetry.md](telemetry.md)。
 
 
@@ -479,7 +524,7 @@
 | 方法 | 路径 | 鉴权 | 用途 |
 | --- | --- | --- | --- |
 | `quick_ping` | `GET /v1/ping` | `X-App-Token` | 在线指示灯 |
-| `chat` | `POST /v1/chat` | `X-App-Token` | 问答 |
+| `chat` / `chat_with_trace` | `POST /v1/chat` | `X-App-Token`（`chat_with_trace` 另带 `X-Trace-Id`） | 问答；后者只是同一个端点 + 一个请求头 |
 | `support_request` | `POST /v1/support/request` | `X-App-Token` | 转人工 |
 | `visitor_messages` | `GET /v1/visitor/messages` | `X-App-Token` | 增量拉人工回复 |
 | `quota` | `GET /v1/quota` | `X-App-Token` | 只剩 `{remaining}` |
@@ -487,6 +532,11 @@
 不在白名单里的东西：客服工作台（`/v1/support/pending|claim|reply|close|mine`）、
 计费管理（`/v1/plans`、`/v1/quota/consume`、`/v1/billing/*`）、商家管理
 （`/v1/shops*`、`/v1/report*`、`/v1/stats*`、`/v1/logs*`）、健康检查 `/healthz`。
+**`/v1/events` 也刻意不在白名单里**：客户端追踪的上传通道在
+`infrastructure/src/telemetry/uploader.rs`（`send_batch_with_trace` / `post_envelope`），
+不经过 `VisitorClient`；要放开必须同时改白名单常量和
+`visitor_surface_equals_whitelist` 测试，是一次有意的策略变更，不能顺手加。
+
 这些**服务端同样会拒**：管理端点缺客服 token 返回 `401 / 40103`，`/healthz` 非本机
 一律 404。测试用例 `visitor_token_cannot_reach_admin_endpoints`
 （`infrastructure/tests/support_billing.rs`）逐条打了一遍。

@@ -6,6 +6,7 @@
 
 pub mod api_contract;
 pub mod applog;
+pub mod client_trace;
 pub mod data_keys;
 pub mod embedded;
 pub mod exit_gate;

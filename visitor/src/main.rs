@@ -27,10 +27,11 @@ use eframe::egui;
 use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, SanGuaiServices, UnavailableAiGateway};
 use sanguai_domain::*;
+use sanguai_infrastructure::api_contract::VisitorMessagesResponse;
+use sanguai_infrastructure::client_trace;
 use sanguai_infrastructure::embedded::OfflineStore;
 use sanguai_infrastructure::exit_gate::{self, ExitVerdict};
 use sanguai_infrastructure::http_client::VisitorClient;
-use sanguai_infrastructure::api_contract::VisitorMessagesResponse;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry::event::*;
 use sanguai_infrastructure::telemetry;
@@ -829,8 +830,23 @@ impl VisitorApp {
                 ),
             );
             let t0 = std::time::Instant::now();
-            let pending = match client.chat(&req) {
+            // 全链路追踪（旁路）：本地 id 随 X-Trace-Id 发给后台，后台原样回传，
+            // 所以这里和服务端写的是同一个 trace_id。
+            let trace = client_trace::start(
+                "visitor",
+                "visitor",
+                req.shop_id.as_deref().unwrap_or(""),
+                &mid,
+                &text,
+                req.session_id.as_deref().unwrap_or(""),
+            );
+            let pending = match client.chat_with_trace(&req, &trace.trace_id) {
                 Ok(resp) => {
+                    trace.ok(
+                        &resp.answer,
+                        &resp.source,
+                        t0.elapsed().as_millis() as u64,
+                    );
                     applog::info(
                         "对话",
                         format!(
@@ -849,6 +865,8 @@ impl VisitorApp {
                     }
                 }
                 Err(e) => {
+                    // 失败也记一条（否则「点了但后台没收到」在后台完全看不到）。
+                    trace.failed(&e, t0.elapsed().as_millis() as u64);
                     // 第 22 项：额度用尽（402 / 40201）不是「连不上后台」，
                     // 不能悄悄改用离线知识库绕过计费，只给一句可读提示。
                     let exhausted = e.contains("40201") || e.contains("额度已用尽");
