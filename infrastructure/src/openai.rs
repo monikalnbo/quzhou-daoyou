@@ -561,7 +561,8 @@ impl AiGateway for AdminRoutingGateway {
             c.http_status = sample.http_status;
             c.ok = ok;
             c.retries = attempts.saturating_sub(1);
-            c.usage = sample.usage;
+            // 后面的运行日志还要读 token 用量，这里克隆一份，别把 sample 搬走。
+            c.usage = sample.usage.clone();
             c.reasoning = sample.reasoning;
             c.answer = sample.raw_answer;
             c.raw_request = cap_raw(sample.raw_request);
