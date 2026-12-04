@@ -1023,7 +1023,10 @@ jobs:
             if ($null -eq $rec.model_calls -or $rec.model_calls.Count -ne 0) {
               throw "没配模型源时 model_calls 应为空数组，实际有 $($rec.model_calls.Count) 条"
             }
-            Write-Host "==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组 ===="
+            # 无模型源这条路还要钉住「整条链路没出故障」：本地兜底不是故障，
+            # 分段必须是 ok；否则空 model_calls 也可能是因为前面断了。
+            if ($rec.fault_stage -ne "ok") { throw "没配模型源、走本地兜底时分段应为 ok，实际是 $($rec.fault_stage)" }
+            Write-Host "==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组，分段=ok ===="
           }
           Write-Host "==== 追踪详情通过：分段=$($rec.fault_stage) 用户问题原文保留=$($rec.question) ===="
 
