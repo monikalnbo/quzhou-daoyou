@@ -311,6 +311,8 @@ struct AdminApp {
     rl_q: String,
     /// 只看某一次提问的日志（与「全链路追踪」里的 trace_id 同一个）。
     rl_trace_id: String,
+    /// 时间范围：全部 / 近 10 分钟 / 近 1 小时 / 今天（换算成 since_ms 传给接口）。
+    rl_range: String,
     rl_limit: usize,
     rl_rows: Vec<serde_json::Value>,
     rl_status: String,
@@ -392,6 +394,7 @@ impl AdminApp {
             rl_min_level: "全部".to_string(),
             rl_q: String::new(),
             rl_trace_id: String::new(),
+            rl_range: "全部".to_string(),
             rl_limit: 500,
             rl_rows: Vec::new(),
             rl_status: String::new(),
@@ -1922,6 +1925,15 @@ impl AdminApp {
             kit::form_label(ui, "关键字（频道 / 正文）");
             kit::form_input(ui, &mut self.rl_q, "例如 超时 / 401 / 模型调用", fw);
             ui.horizontal(|ui| {
+                ui.label("时间");
+                egui::ComboBox::from_id_salt("rl_range")
+                    .selected_text(self.rl_range.clone())
+                    .show_ui(ui, |ui| {
+                        for r in ["全部", "近 10 分钟", "近 1 小时", "今天"] {
+                            ui.selectable_value(&mut self.rl_range, r.to_string(), r);
+                        }
+                    });
+                ui.add_space(12.0);
                 ui.label("最低级别");
                 egui::ComboBox::from_id_salt("rl_min_level")
                     .selected_text(self.rl_min_level.clone())
@@ -2049,7 +2061,7 @@ impl AdminApp {
             min_level,
             q: self.rl_q.clone(),
             trace_id: self.rl_trace_id.clone(),
-            since_ms: None,
+            since_ms: logs_range_since_ms(&self.rl_range),
             until_ms: None,
             limit: self.rl_limit,
         };
@@ -2135,6 +2147,22 @@ fn ms_to_local(ms: &i64) -> String {
     match chrono::DateTime::from_timestamp_millis(*ms) {
         Some(dt) => dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string(),
         None => "-".to_string(),
+    }
+}
+
+/// 日志页「时间」筛选项 → `since_ms`（None = 不限）。截止时间不设，
+/// 看的是「从现在往前推」。
+fn logs_range_since_ms(range: &str) -> Option<i64> {
+    use chrono::{Local, TimeZone};
+    let now = Local::now();
+    match range {
+        "近 10 分钟" => Some(now.timestamp_millis() - 10 * 60 * 1000),
+        "近 1 小时" => Some(now.timestamp_millis() - 60 * 60 * 1000),
+        "今天" => {
+            let midnight = now.date_naive().and_hms_opt(0, 0, 0)?;
+            Some(Local.from_local_datetime(&midnight).single()?.timestamp_millis())
+        }
+        _ => None,
     }
 }
 
