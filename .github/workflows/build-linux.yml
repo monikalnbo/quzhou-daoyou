@@ -124,6 +124,11 @@ jobs:
           export SANXIAOYAO_EVENT_DIR="$probedir/events"
           export SANGUAI_HEADLESS=1
           export SANGUAI_PORT="$port"
+          # 工作区开了 prefer-dynamic，二进制默认按 $ORIGIN 找共享库：
+          # target/release/log_probe 的 $ORIGIN 是 target/release，而 libstd 之类
+          # 实际在 deps/ 下；分发包里的 server 依赖它自己目录里的 .so。
+          # 两处都挂上，两个进程才都能起来（否则报 libstd-*.so 找不到）。
+          export LD_LIBRARY_PATH="$PWD/target/release/deps:$PWD/dist-linux/server${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
           # ===== 第一段：后台还没起（断网 / 后台挂了），日志必须落盘不丢 =====
           echo "==== 第一段：后台未起，probe 仍要落盘不丢（应退出码 2） ===="
