@@ -534,8 +534,11 @@ async fn chat(
                 }
             }
             // 追踪写失败不能拖垮对话 —— 只记日志。
-            if let Err(e) = traces.append(rec) {
-                crate::applog::warn("追踪", format!("服务端追踪落盘失败：{e}"));
+            // 用「幂等写入」：客户端断网重试会带同一个 X-Trace-Id 再打一次，
+            // 同一条 trace 只入库一次（与补传接口同一套判重）。
+            match traces.append_if_new(rec) {
+                Ok(_) => {}
+                Err(e) => crate::applog::warn("追踪", format!("服务端追踪落盘失败：{e}")),
             }
         }
         out
