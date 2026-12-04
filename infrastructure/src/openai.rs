@@ -567,9 +567,42 @@ impl AiGateway for AdminRoutingGateway {
             c.raw_request = cap_raw(sample.raw_request);
             c.raw_response = sample.raw_response;
             if !ok {
-                c.error = last_err;
+                c.error = last_err.clone();
             }
             crate::trace::trace_call(c);
+        }
+        // 运行日志也记一条模型调用结果：后台「日志 / 轨迹」不切到追踪详情，
+        // 也能直接看到模型名、地址、状态码、耗时、token 和失败原因，
+        // 而不是只有一句「失败」。地址里不含 key（key 只在 Authorization 头）
+        // 且落盘前还会过一遍打码。
+        let url = format!("{}/chat/completions", src.base_url.trim_end_matches('/'));
+        let tokens = sample
+            .usage
+            .as_ref()
+            .map(|u| {
+                format!(
+                    "输入{} 输出{}",
+                    u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                )
+            })
+            .unwrap_or_else(|| "未返回".to_string());
+        if ok {
+            crate::applog::info(
+                "模型调用",
+                format!(
+                    "模型调用成功 模型={} 地址={} 状态码={} 耗时={}ms token={}",
+                    src.model, url, sample.http_status, ms, tokens
+                ),
+            );
+        } else {
+            crate::applog::warn(
+                "模型调用",
+                format!(
+                    "模型调用失败 模型={} 地址={} 状态码={} 耗时={}ms 重试={} 原因={}；已走本地兜底",
+                    src.model, url, sample.http_status, ms, attempts.saturating_sub(1), last_err
+                ),
+            );
         }
         match answer {
             Some(text) if ok => Ok(text),
