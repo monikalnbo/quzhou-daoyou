@@ -16,7 +16,8 @@ use sanguai_application::SanGuaiServices;
 use sanguai_domain::*;
 use sanguai_infrastructure::openai::{call_chat_completion, OpenAiGateway};
 use sanguai_infrastructure::platform_admin::{
-    AdminAuditEntry, EndpointConfig, ModelSource, PersonaConfig, PlatformAdmin, RoutingConfig,
+    AuditEntry as AdminAuditEntry, EndpointConfig, ModelSource, PersonaConfig, PlatformAdmin,
+    RoutingConfig,
 };
 use sanguai_infrastructure::sled_store::SledPlatformStore;
 use sanguai_infrastructure::support::{BillingStore, MerchantStore, SupportStore};

@@ -1642,6 +1642,29 @@ pub async fn serve(
 }
 
 /// 端口被占用等绑定失败时，返回一句人能看懂的中文错误（而不是 panic / 裸 io 错误）。
+/// 调用方自带 router 的版本：界面 / 测试要在同一进程里共享计费、后台配置和
+/// 商家存储实例，不能再让函数内部 `router(services)` 重新造一份。
+pub async fn serve_with_shutdown_hook_router(
+    app: axum::Router,
+    addr: &str,
+    hook: Arc<dyn ShutdownHook>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { bind_error_text(addr, &e).into() })?;
+    println!("sanguai-server 监听 {addr}");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+    println!("sanguai-server 已停止接收请求，正在落盘数据…");
+    hook.on_shutdown();
+    println!("sanguai-server 数据已落盘，退出。");
+    Ok(())
+}
+
 pub fn bind_error_text(addr: &str, err: &std::io::Error) -> String {
     use std::io::ErrorKind;
     match err.kind() {
