@@ -610,6 +610,171 @@ pub struct PlanChangeRequest {
     pub plan_id: String,
 }
 
+// ================= 商家上下文（旁路挂接：单商家自营） =================
+//
+// 商家端是「一个老板守一家店」的单人视图：不排队、不抢单、不切号。
+// 这里的接口全部只按 `shop_id` 取本店数据，不引入客服账号体系；
+// 复用既有的统一外壳、错误码与会话状态机，不改动客服 / 计费存储。
+
+/// 商家额度视图：商家端顶部要显示「套餐名 · 今日剩余 N 次（已用 M / 共 T 次）」。
+///
+/// 比游客受控视图多出套餐标识与内部计数，但**不带客服管理面的订单字段**，
+/// 也不会出现在游客白名单里（游客只看 `VisitorQuotaView`）。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct MerchantQuotaView {
+    pub plan_id: String,
+    /// 套餐展示名（「免费版」「专业版」）
+    pub plan_name: String,
+    pub quota_total: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+}
+
+impl MerchantQuotaView {
+    /// 由计费存储的当前套餐 + 额度算出（唯一来源在服务端，客户端只展示）。
+    pub fn from_parts(plan: &crate::support::Plan, used: u64) -> Self {
+        Self {
+            plan_id: plan.plan_id.clone(),
+            plan_name: plan.name.clone(),
+            quota_total: plan.quota_total,
+            quota_used: used,
+            quota_remaining: plan.quota_total.saturating_sub(used),
+        }
+    }
+}
+
+/// 商家端小妖选择：把「这家店值班的是哪只小妖」写回后台。
+///
+/// `monster` 取 `monsters()` 里的 id（巡街独角怪 / 县学塘白布怪 / 蛟池塘鸭怪）。
+/// 选中哪只，游客来问时的自动回复人设就是哪只（人设由 domain 的 PersonaService 决定）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MonsterSelectRequest {
+    pub monster: String,
+}
+
+/// 商家端小妖配置视图（读回来用）。
+///
+/// `monster` 是当前值班小妖；`options` 是全量可选小妖（id + 名字 + 逗号分隔的别名），
+/// 让商家端不必把三只小妖的名字硬编码在界面里——后台改了一个名字，前端下次拉取即变。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MerchantMonsterView {
+    pub shop_id: String,
+    pub monster: String,
+    pub monster_name: String,
+    pub options: Vec<MonsterOption>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MonsterOption {
+    pub id: String,
+    pub name: String,
+}
+
+/// 商家端发起的转人工：`bot → waiting_human`。
+///
+/// 与游客的 `/support/request` 复用同一张 `SupportSessionView` 和同一套状态机，
+/// 只是商家端没有「游客会话键」，会话键由本店 `shop_id` 派生（见服务端处理函数）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MerchantHandoffRequest {
+    pub shop_id: String,
+    /// 点「转人工」那一刻看到的本店自动回复摘要（截断展示，不归档原文）
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub client_ts: Option<i64>,
+}
+
+/// 商家端回复：`human → human`（同一会话内追加一条人工回复）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MerchantReplyRequest {
+    pub text: String,
+}
+
+/// 商家端「当前会话」视图：状态机三态 + 会话键 + 已发出的人工回复。
+///
+/// `state` 仍是 `bot | waiting_human | human | closed`（与客服侧同一真源），
+/// 商家界面据此进入 `自动回复中 → 转人工中 → 人工回复中` 三态。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MerchantSessionView {
+    pub session_id: String,
+    pub shop_id: String,
+    pub state: String,
+    pub updated_ms: i64,
+    /// 本会话里已发出的人工回复，按 seq 递增
+    pub replies: Vec<SupportReplyResponse>,
+    /// 下次轮询会话该传的 after（目前整段返回，字段留着给增量对接）
+    pub next_after: u64,
+    /// 当前会话的最近一条消息摘要（本店最近一条问题的截断摘要）
+    pub last_message_summary: String,
+}
+
+
+// ================= 后台总控制端（旁路挂接：可调项集中在这里） =================
+//
+// 鉴权分两档：
+// * `/admin/login` 挂在业务路由上（只校验 `X-App-Token`），用于拿管理员 token；
+// * 其余 `/admin/*` 同时接受**管理员 token** 与**客服 token**（两把钥匙都行，
+//   方便客服在后台顺手改额度），由 `admin_or_support_auth` 中间件把关。
+
+/// 管理员登录请求。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AdminLoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// 管理员登录结果：不透明 token（内存，重启失效）+ 过期时刻（UTC 毫秒）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AdminLoginResponse {
+    pub token: String,
+    pub username: String,
+    pub expires_ms: i64,
+}
+
+/// 改管理员密码：必须带原密码。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AdminPasswordRequest {
+    pub old_password: String,
+    pub new_password: String,
+}
+
+/// 改额度 / 套餐的请求。字段省略 = 不改。
+///
+/// `quota_used` 是商家侧「已用次数」，`quota_total` 改的是套餐总量（套餐表里对应项）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct AdminQuotaRequest {
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub quota_used: Option<u32>,
+    #[serde(default)]
+    pub quota_total: Option<u32>,
+}
+
+/// 审计日志条目（对外视图，与存储结构一致；不含密钥 / 密码）。
+pub use crate::platform_admin::AuditEntry as AdminAuditEntry;
+
+/// 路由配置（全局默认 + 每只小妖）。
+pub use crate::platform_admin::RoutingConfig as AdminRoutingView;
+
+/// 模型来源（对外快照：`api_key` 已打码）。
+pub use crate::platform_admin::ModelSource as AdminModelSource;
+
+/// 小妖人格配置。
+pub use crate::platform_admin::PersonaConfig as AdminPersona;
+
+/// 集中端点配置。
+pub use crate::platform_admin::EndpointConfig as AdminEndpoints;
+
+/// 一次调用的观测记录。
+pub use crate::platform_admin::CallRecord as AdminCallRecord;
+
+/// 调用统计。
+pub use crate::platform_admin::CallStats as AdminCallStats;
+
+/// 控制层状态。
+pub use crate::platform_admin::ControlLayerStatus as AdminControlStatus;
+
 #[cfg(test)]
 mod tests {
     use super::*;

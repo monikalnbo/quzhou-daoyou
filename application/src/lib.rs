@@ -241,6 +241,30 @@ impl SanGuaiServices {
         Ok(shop)
     }
 
+    /// 用例：商家换本店值班小妖（哪只上岗，哪只的人设就负责自动回复）。
+    ///
+    /// 走既有 `ShopRepository::save_shop` 聚合保存，并同步店铺标识，
+    /// 让游客端的自动发现列表与后台店铺列表同时看到新小妖。
+    pub fn switch_monster(&self, shop_id: &str, monster: &str) -> Result<Shop, String> {
+        if !monsters().iter().any(|m| m.id == monster) {
+            return Err(format!("不认识的小妖：{monster}"));
+        }
+        let mut shop = self.must_shop(shop_id)?;
+        if shop.monster == monster {
+            return Ok(shop);
+        }
+        shop.monster = monster.to_string();
+        self.shops.save_shop(shop.clone());
+        let _ = self.identities.upsert(ShopIdentity {
+            shop_id: shop.id.clone(),
+            name: shop.name.clone(),
+            monster: shop.monster.clone(),
+            typ: shop.typ.clone(),
+            updated_at_ms: now_ms(),
+        });
+        Ok(shop)
+    }
+
     fn must_shop(&self, shop_id: &str) -> Result<Shop, String> {
         self.shops
             .get_shop(shop_id)

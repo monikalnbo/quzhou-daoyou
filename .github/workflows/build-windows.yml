@@ -180,8 +180,8 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          # 现在文件里共 11 个用例（含本轮新增的「游客端调不到管理接口」「游客白名单」）。
-          if ($n -lt 11) { throw "客服/计费测试只跑了 $n 个，少于预期的 11 个" }
+          # 现在文件里共 12 个用例（本轮新增「商家端点真的写回后台」闭环）。
+          if ($n -lt 12) { throw "客服/计费测试只跑了 $n 个，少于预期的 12 个" }
           Write-Host "客服/计费集成测试通过：$n 个"
 
       # 商业化漏斗串联（用户第 1 条）：真起服务 + 真 HTTP 请求 + 真落盘，
@@ -264,7 +264,7 @@ jobs:
 
       # 路由集合 == 契约（用户第 4 条）：运行时解析 docs/api-contract.md 第 3 节
       # 的端点表（单源），再枚举 router() 真正注册的 (路径, 方法)，缺一条或多一条
-      # 都失败。非空/数量自检：75 条路径 / 87 个方法对。
+      # 都失败。非空/数量自检：85 条路径 / 101 个方法对。
       - name: Routes == contract doc (enumerated from Router)
         timeout-minutes: 20
         shell: pwsh
@@ -277,7 +277,7 @@ jobs:
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
           if ($n -lt 1) { throw "路由契约测试只跑了 $n 个" }
-          if ($txt -notmatch [regex]::Escape("路由契约一致：75 条路径 / 87 个方法对")) {
+          if ($txt -notmatch [regex]::Escape("路由契约一致：85 条路径 / 101 个方法对")) {
             throw "路由契约日志里没看到预期的一致结论"
           }
           Write-Host "路由契约测试通过：$n 个"

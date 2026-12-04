@@ -1111,6 +1111,87 @@ impl BillingStore {
     }
 }
 
+// ================= 商家上下文（旁路挂接：单商家自营） =================
+//
+// 商家端「一个老板守一家店」：既不是客服（没有客服 token / 账号体系），
+// 又要能转人工、回复、选小妖。这里用旁路结构承接，不改动上面的
+// `SupportStore` / `BillingStore` 语义：
+//
+// * `MerchantStore` 只按 `shop_id` 记两件事：本店选中的小妖、本店标记了 / 转人工了的会话键。
+// * 会话本身仍落在 `SupportStore`（复用同一套状态机与回复序号），
+//   商家用自己的「本店会话键」直接驱动 `bot → waiting_human → human → closed`。
+
+/// 商家上下文的内存存储（演示口径；不落库，不改既有仓储）。
+pub struct MerchantStore {
+    inner: Mutex<MerchantInner>,
+}
+
+struct MerchantInner {
+    /// shop_id → 选中的小妖 id
+    monsters: HashMap<String, String>,
+    /// shop_id → 本店的转人工会话键（最近一次）
+    active_session: HashMap<String, String>,
+}
+
+impl MerchantStore {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(MerchantInner {
+                monsters: HashMap::new(),
+                active_session: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn demo() -> Self {
+        Self::new()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, MerchantInner>, ApiError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApiError::internal("商家存储锁失败"))
+    }
+
+    /// 本店当前选中的小妖；没选过返回 `None`（调用方回落到 `Shop.monster`）。
+    pub fn monster_of(&self, shop_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.monsters.get(shop_id).cloned())
+    }
+
+    /// 写回本店选中的小妖（已由调用方校验过 id 合法）。
+    pub fn set_monster(&self, shop_id: &str, monster: &str) -> Result<(), ApiError> {
+        let mut g = self.lock()?;
+        g.monsters
+            .insert(shop_id.to_string(), monster.to_string());
+        Ok(())
+    }
+
+    /// 本店当前转人工的会话键（没有返回 `None`）。
+    pub fn active_session_of(&self, shop_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.active_session.get(shop_id).cloned())
+    }
+
+    /// 记住本店这次操作的是哪条会话。
+    pub fn set_active_session(&self, shop_id: &str, session_id: &str) -> Result<(), ApiError> {
+        let mut g = self.lock()?;
+        g.active_session
+            .insert(shop_id.to_string(), session_id.to_string());
+        Ok(())
+    }
+}
+
+impl Default for MerchantStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

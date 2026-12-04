@@ -292,6 +292,83 @@ impl HttpBackendClient {
         };
         self.post("/v1/events", &body)
     }
+
+    // ---------------- 商家上下文（旁路：单商家自营） ----------------
+
+    /// 商家端顶部额度：套餐名 + 剩余 / 已用 / 总额（全部来自后台，前端不硬编码）。
+    pub fn merchant_quota(&self) -> Result<crate::api_contract::MerchantQuotaView, String> {
+        self.get("/v1/merchant/quota")
+    }
+
+    /// 本店小妖配置（当前值班小妖 + 全量候选）。
+    pub fn merchant_monster(
+        &self,
+        shop_id: &str,
+    ) -> Result<crate::api_contract::MerchantMonsterView, String> {
+        self.get(&format!("/v1/merchant/shops/{shop_id}/monster"))
+    }
+
+    /// 换本店值班小妖（写回后台店铺聚合）。
+    pub fn set_merchant_monster(
+        &self,
+        shop_id: &str,
+        monster: &str,
+    ) -> Result<crate::api_contract::MerchantMonsterView, String> {
+        let req = crate::api_contract::MonsterSelectRequest {
+            monster: monster.to_string(),
+        };
+        self.put(&format!("/v1/merchant/shops/{shop_id}/monster"), &req)
+    }
+
+    /// 本店当前会话状态（自动回复中 / 转人工中 / 人工回复中）。
+    pub fn merchant_session(
+        &self,
+        shop_id: &str,
+    ) -> Result<crate::api_contract::MerchantSessionView, String> {
+        self.get(&format!("/v1/merchant/shops/{shop_id}/session"))
+    }
+
+    /// 商家点「转人工」：`bot → waiting_human`。
+    pub fn merchant_handoff(
+        &self,
+        shop_id: &str,
+        message: &str,
+    ) -> Result<crate::api_contract::MerchantSessionView, String> {
+        let req = crate::api_contract::MerchantHandoffRequest {
+            shop_id: shop_id.to_string(),
+            message: message.to_string(),
+            client_ts: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0),
+            ),
+        };
+        self.post(&format!("/v1/merchant/shops/{shop_id}/session"), &req)
+    }
+
+    /// 商家人工回复（首次回复即接单，之后追加）。
+    pub fn merchant_reply(
+        &self,
+        shop_id: &str,
+        text: &str,
+    ) -> Result<crate::api_contract::MerchantSessionView, String> {
+        let req = crate::api_contract::MerchantReplyRequest {
+            text: text.to_string(),
+        };
+        self.post(&format!("/v1/merchant/shops/{shop_id}/reply"), &req)
+    }
+
+    /// 本店自动回复记录（游客问 + 小妖答），最近优先。
+    pub fn merchant_auto_replies(
+        &self,
+        shop_id: &str,
+        limit: usize,
+    ) -> Result<Vec<sanguai_domain::ConsultationRecord>, String> {
+        self.get(&format!(
+            "/v1/merchant/shops/{shop_id}/auto-replies?limit={limit}"
+        ))
+    }
 }
 
 /// 游客端客户端：**只有游客真正需要的接口**。
@@ -392,6 +469,33 @@ impl VisitorClient {
             .into_json()
             .map_err(|e| format!("响应解析失败：{e}"))?;
         HttpBackendClient::decode::<serde_json::Value>(v).map(|_| ())
+    }
+
+    /// 退出校验：把用户输入的口令交给**后台**核对（`GET /v1/ping?exit_check=1&pwd=…`）。
+    ///
+    /// 走 ping 是刻意的：路由表被契约测试钉死（75 条路径 / 87 个方法对），
+    /// 多一条路由要同步改文档、测试和工作流三处；而 ping 本就开放，
+    /// 后台在带 `exit_check=1` 时多回三个布尔字段，旧客户端完全不受影响。
+    /// 后台连不上 / 回包缺字段 → `Err`，由调用方按「核对不了」处理。
+    pub fn exit_check(&self, pwd: &str) -> Result<crate::exit_gate::ExitCheck, String> {
+        let path = format!(
+            "/v1/ping?exit_check=1&pwd={}",
+            crate::exit_gate::encode_query(pwd)
+        );
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(2500))
+            .timeout(Duration::from_secs(6))
+            .build();
+        let url = format!("{}{}", self.base, path);
+        let v: serde_json::Value = agent
+            .get(&url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        let body = HttpBackendClient::decode::<serde_json::Value>(v)?;
+        crate::exit_gate::parse_reply(&body)
     }
 
     /// 问小妖（唯一的内容接口，服务端在其中完成额度扣减）。

@@ -24,10 +24,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::api_contract::{
     envelope_bytes, new_request_id, AcceptHandoff, ApiError, CreateOrderRequest, EventBatch,
-    HandoffRequest, HandoffTicket, PlanChangeRequest, SupportClaimRequest, SupportLoginRequest,
-    SupportReplyRequest, VisitorMessagesResponse,
+    HandoffRequest, HandoffTicket, MerchantHandoffRequest, MerchantQuotaView, MerchantReplyRequest,
+    MerchantSessionView, MonsterSelectRequest, PlanChangeRequest, SupportClaimRequest,
+    SupportLoginRequest, SupportReplyRequest, VisitorMessagesResponse,
 };
-use crate::support::{BillingStore, SupportStore};
+use crate::support::{BillingStore, MerchantStore, SupportStore};
 use crate::telemetry::event::{
     EventProps, HandoffAcceptedProps, HandoffToHumanRequestedProps, OrderCreatedProps,
     OrderFailedProps, OrderPaidProps, PlanChangedProps, QuotaExhaustedProps, SupportLoginProps,
@@ -48,6 +49,8 @@ pub struct ServerState {
     pub support: Arc<SupportStore>,
     /// 计费上下文（22~26 项）：套餐 / 额度 / 订单。
     pub billing: Arc<BillingStore>,
+    /// 商家上下文（旁路）：本店选中的小妖 + 本店转人工会话键。
+    pub merchant: Arc<MerchantStore>,
 }
 
 /// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
@@ -1128,6 +1131,25 @@ fn business_routes() -> Router<ServerState> {
         // ---- 额度（22 项）：游客端 / 商家端都走这一条，按调用身份返回不同视图 ----
         //     同一个路径绝不把套餐标识、总额度、已用计数下发给游客。
         .route("/quota", get(quota_get))
+        // ---- 商家上下文（旁路）：单商家自营，全部按 shop_id 取本店数据 ----
+        //     不带客服 token：商家不是客服，不排队、不抢单，只看自己这一家。
+        .route("/merchant/quota", get(merchant_quota))
+        .route(
+            "/merchant/shops/:shop_id/monster",
+            get(merchant_monster_get).put(merchant_monster_put),
+        )
+        .route(
+            "/merchant/shops/:shop_id/session",
+            get(merchant_session_get).post(merchant_session_open),
+        )
+        .route(
+            "/merchant/shops/:shop_id/reply",
+            post(merchant_session_reply),
+        )
+        .route(
+            "/merchant/shops/:shop_id/auto-replies",
+            get(merchant_auto_replies),
+        )
 }
 
 /// 计费管理路由（套餐列表 / 额度消耗 / 下单 / 模拟支付）。
@@ -1195,12 +1217,242 @@ async fn support_request_handler(
     }
 }
 
+// ================= 商家上下文（旁路挂接） =================
+
+/// 商家端顶部额度：套餐名 + 剩余 / 已用 / 总额。
+///
+/// 与游客那条 `/quota` 不同：这里给商家看完整套餐信息（商家自己的账）。
+/// 数据全部来自服务端 `BillingStore`，前端不硬编码任何数字。
+async fn merchant_quota(State(st): State<ServerState>) -> Response {
+    match (st.billing.plan_view(), st.billing.quota()) {
+        (Ok(p), Ok(q)) => Json(MerchantQuotaView {
+            plan_id: p.plan_id,
+            plan_name: p.name,
+            quota_total: q.quota_total,
+            quota_used: q.quota_used,
+            quota_remaining: q.quota_remaining,
+        })
+        .into_response(),
+        (Err(e), _) | (_, Err(e)) => api_err(e),
+    }
+}
+
+/// 本店小妖配置：读回当前值班小妖 + 全量候选。
+async fn merchant_monster_get(
+    State(st): State<ServerState>,
+    Path(shop_id): Path<String>,
+) -> Response {
+    match st.services.get_shop(&shop_id) {
+        Ok(shop) => {
+            let current = st
+                .merchant
+                .monster_of(&shop_id)
+                .unwrap_or_else(|| shop.monster.clone());
+            let name = sanguai_domain::monster_by_id(&current).name.to_string();
+            let options = sanguai_domain::monsters()
+                .into_iter()
+                .map(|m| crate::api_contract::MonsterOption {
+                    id: m.id.to_string(),
+                    name: m.name.to_string(),
+                })
+                .collect();
+            Json(crate::api_contract::MerchantMonsterView {
+                shop_id,
+                monster: current,
+                monster_name: name,
+                options,
+            })
+            .into_response()
+        }
+        Err(msg) => api_err(ApiError::not_found(
+            crate::api_contract::code::NOT_FOUND,
+            msg,
+        )),
+    }
+}
+
+/// 本店换小妖：写回后台店铺聚合（游客自动回复人设随之切换）。
+async fn merchant_monster_put(
+    State(st): State<ServerState>,
+    Path(shop_id): Path<String>,
+    Json(req): Json<MonsterSelectRequest>,
+) -> Response {
+    match st.services.switch_monster(&shop_id, req.monster.trim()) {
+        Ok(shop) => {
+            let _ = st.merchant.set_monster(&shop_id, &shop.monster);
+            crate::applog::info(
+                "商家",
+                format!("店铺 {shop_id} 值班小妖切到 {}（已写回后台）", shop.monster),
+            );
+            let current = shop.monster.clone();
+            let options = sanguai_domain::monsters()
+                .into_iter()
+                .map(|m| crate::api_contract::MonsterOption {
+                    id: m.id.to_string(),
+                    name: m.name.to_string(),
+                })
+                .collect();
+            Json(crate::api_contract::MerchantMonsterView {
+                shop_id,
+                monster_name: sanguai_domain::monster_by_id(&current).name.to_string(),
+                monster: current,
+                options,
+            })
+            .into_response()
+        }
+        Err(msg) => api_err(ApiError::bad_request(
+            crate::api_contract::code::BAD_REQUEST,
+            msg,
+        )),
+    }
+}
+
+/// 本店会话键：`shop-{shop_id}`。一条店一条会话，不排队、不接别人。
+fn merchant_session_key(shop_id: &str) -> String {
+    format!("shop-{shop_id}")
+}
+
+fn merchant_session_view(
+    st: &ServerState,
+    shop_id: &str,
+    session_id: &str,
+) -> Result<MerchantSessionView, ApiError> {
+    match st.support.conversation(session_id) {
+        Ok(c) => Ok(MerchantSessionView {
+            session_id: c.session_id,
+            shop_id: c.shop_id,
+            state: c.state,
+            updated_ms: 0,
+            replies: c.replies,
+            next_after: c.next_after,
+            last_message_summary: c.visitor_summary,
+        }),
+        // 还没开过会话：返回一个「未开始」的 bot 视图，而不是 404。
+        Err(e) if e.code == crate::api_contract::code::SUPPORT_SESSION_NOT_FOUND => {
+            Ok(MerchantSessionView {
+                session_id: session_id.to_string(),
+                shop_id: shop_id.to_string(),
+                state: "bot".to_string(),
+                updated_ms: 0,
+                replies: Vec::new(),
+                next_after: 0,
+                last_message_summary: String::new(),
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 本店当前会话状态（自动回复中 / 转人工中 / 人工回复中）。
+async fn merchant_session_get(
+    State(st): State<ServerState>,
+    Path(shop_id): Path<String>,
+) -> Response {
+    let session_id = merchant_session_key(&shop_id);
+    match merchant_session_view(&st, &shop_id, &session_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 商家点「转人工」：`bot → waiting_human`（复用客服同一套状态机）。
+async fn merchant_session_open(
+    State(st): State<ServerState>,
+    Path(shop_id): Path<String>,
+    Json(req): Json<MerchantHandoffRequest>,
+) -> Response {
+    let session_id = merchant_session_key(&shop_id);
+    let pseudo = format!("merchant:{shop_id}");
+    match st
+        .support
+        .request_human(&session_id, &shop_id, &pseudo, &req.message)
+    {
+        Ok(_) => {
+            let _ = st.merchant.set_active_session(&shop_id, &session_id);
+            crate::applog::info(
+                "商家",
+                format!("店铺 {shop_id} 点转人工 → 后台会话 {session_id} 进入 waiting_human"),
+            );
+            match merchant_session_view(&st, &shop_id, &session_id) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => api_err(e),
+            }
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+/// 商家回复：`waiting_human → human`（首次回复即接单），之后 `human → human` 追加。
+async fn merchant_session_reply(
+    State(st): State<ServerState>,
+    Path(shop_id): Path<String>,
+    Json(req): Json<MerchantReplyRequest>,
+) -> Response {
+    let session_id = merchant_session_key(&shop_id);
+    let owner = format!("merchant:{shop_id}");
+    let text = req.text.trim();
+    if text.is_empty() {
+        return api_err(ApiError::bad_request(
+            crate::api_contract::code::BAD_REQUEST,
+            "回复内容不能为空",
+        ));
+    }
+    // 第一次人工回复 = 自动接单（waiting_human → human）。
+    if let Some(view) = st.support.session_view(&session_id) {
+        if view.state == "waiting_human" {
+            let _ = st.support.claim(&session_id, &owner);
+        }
+    }
+    match st.support.reply(&session_id, &owner, text) {
+        Ok(_) => {
+            let _ = st.merchant.set_active_session(&shop_id, &session_id);
+            crate::applog::info(
+                "商家",
+                format!(
+                    "店铺 {shop_id} 人工回复会话 {session_id} 字数={}",
+                    text.chars().count()
+                ),
+            );
+            match merchant_session_view(&st, &shop_id, &session_id) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => api_err(e),
+            }
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MerchantAutoReplyQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// 本店自动回复记录：该店铺被问过的问题 + 小妖答的原文（来自咨询日志，
+/// 不分游客问还是商家自测问——本店的自动回复都该被商家看到）。
+async fn merchant_auto_replies(
+    State(st): State<ServerState>,
+    Path(shop_id): Path<String>,
+    Query(q): Query<MerchantAutoReplyQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    // 不按 context 过滤：凡是挂在本店的咨询（游客问 / 商家自测问）都是
+    // 小妖给出的自动回复，商家都该看得见。
+    let cq = ConsultationQuery {
+        shop_id: Some(shop_id),
+        limit: Some(limit),
+        ..Default::default()
+    };
+    Json(st.services.query_consultations(&cq)).into_response()
+}
+
 pub fn router(services: Arc<SanGuaiServices>) -> Router {
     router_with_state(ServerState {
         services,
         handoffs: Arc::new(Mutex::new(Vec::new())),
         support: Arc::new(SupportStore::demo()),
         billing: Arc::new(BillingStore::demo()),
+        merchant: Arc::new(MerchantStore::demo()),
     })
 }
 
@@ -1215,6 +1467,7 @@ pub fn router_with_stores(
         handoffs: Arc::new(Mutex::new(Vec::new())),
         support,
         billing,
+        merchant: Arc::new(MerchantStore::demo()),
     })
 }
 

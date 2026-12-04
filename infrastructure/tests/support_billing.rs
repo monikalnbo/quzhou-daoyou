@@ -603,3 +603,166 @@ fn pending_list_shape_is_stable() {
         assert_eq!(it["state"], "waiting_human");
     }
 }
+
+// ---------------- 商家上下文（单商家自营，旁路挂接） ----------------
+//
+// 这条用例是「商家端点真的写回后台」的闭环证据：注册一家店 → 读额度（数字来自
+// 计费存储）→ 换小妖并读回 → 问一句生成自动回复 → 商家端看得到自动回复 →
+// 转人工（bot → waiting_human）→ 人工回复（waiting_human → human，首次回复自动接单）
+// → 商家端与客服端看到**同一份**会话状态。
+
+fn put(addr: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    do_read(
+        ureq::put(&format!("http://{addr}{path}"))
+            .set("X-App-Token", DEFAULT_TOKEN)
+            .send_json(body),
+    )
+}
+
+#[test]
+fn merchant_endpoints_write_back_to_backend() {
+    let srv = start_server("merchant");
+    // 1) 注册一家店（商家自营）。
+    let (s, v) = post(
+        &srv.addr,
+        "/v1/shops",
+        serde_json::json!({
+            "name": "商家对接测试铺",
+            "typ": "特产零售",
+            "monster": "baibu",
+            "phone": "0570-1234567",
+            "questions": ["几点开门", "能寄快递吗"]
+        }),
+    );
+    assert_eq!(s, 200, "{v}");
+    let shop_id = v["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["data"]["monster"], "baibu");
+
+    // 2) 商家额度：套餐名 / 总额 / 已用 / 剩余都来自后台计费存储。
+    let (s, v) = get(&srv.addr, "/v1/merchant/quota");
+    assert_eq!(s, 200, "{v}");
+    let total = v["data"]["quota_total"].as_u64().unwrap();
+    let used = v["data"]["quota_used"].as_u64().unwrap();
+    let remain = v["data"]["quota_remaining"].as_u64().unwrap();
+    assert!(!v["data"]["plan_name"].as_str().unwrap().is_empty());
+    assert_eq!(total, used + remain, "剩余 + 已用必须等于总额：{v}");
+
+    // 3) 换小妖：写回店铺聚合，再读回来是新的那只。
+    let (s, v) = put(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/monster"),
+        serde_json::json!({ "monster": "yaguai" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["monster"], "yaguai");
+    let (_, v) = get(&srv.addr, &format!("/v1/shops/{shop_id}"));
+    assert_eq!(v["data"]["monster"], "yaguai", "店铺聚合里的小妖应已改：{v}");
+    let (_, v) = get(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/monster"),
+    );
+    assert_eq!(v["data"]["monster"], "yaguai");
+    assert!(v["data"]["options"].as_array().unwrap().len() >= 3);
+    // 不认识的小妖要给确定错误码，不能静默接受。
+    let (s, v) = put(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/monster"),
+        serde_json::json!({ "monster": "不存在的妖" }),
+    );
+    assert_eq!(s, 400, "{v}");
+    assert_eq!(v["code"].as_u64().unwrap(), code::BAD_REQUEST as u64);
+
+    // 4) 本店问一句 → 落咨询记录 → 商家端「自动回复记录」看得到。
+    let (s, v) = post(
+        &srv.addr,
+        "/v1/chat",
+        serde_json::json!({
+            "context": "shop",
+            "shop_id": shop_id,
+            "monster": "yaguai",
+            "message": "能寄快递吗"
+        }),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert!(!v["data"]["answer"].as_str().unwrap().is_empty());
+    let (s, v) = get(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/auto-replies?limit=20"),
+    );
+    assert_eq!(s, 200, "{v}");
+    let recs = v["data"].as_array().unwrap();
+    let hit = recs
+        .iter()
+        .find(|r| r["user"] == "能寄快递吗")
+        .expect("商家端应看得到本店自动回复记录");
+    assert_eq!(hit["shop_id"], shop_id);
+    assert!(!hit["answer"].as_str().unwrap().is_empty());
+
+    // 5) 未开会话时 GET 会话是 bot（合成视图），不是 404。
+    let (s, v) = get(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/session"),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "bot");
+
+    // 6) 点转人工：bot → waiting_human。后台状态必须真的变了。
+    let (s, v) = post(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/session"),
+        serde_json::json!({ "shop_id": shop_id, "message": "能寄快递吗" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "waiting_human");
+    assert_eq!(v["data"]["last_message_summary"], "能寄快递吗");
+    let (_, v) = get(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/session"),
+    );
+    assert_eq!(v["data"]["state"], "waiting_human");
+    // 客服端待接待列表里也应出现这条（同一份 SupportStore）。
+    let (_, va) = login(&srv.addr, "kefu-a", "pass-a");
+    let tok = token_of(&va);
+    let (_, v) = get_support(&srv.addr, "/v1/support/pending", &tok);
+    assert!(
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["session_id"] == format!("shop-{shop_id}")),
+        "客服端应看得到商家转的人工会话：{v}"
+    );
+
+    // 7) 商家发第一句：waiting_human → human（自动接单），后台回写并读得回来。
+    let (s, v) = post(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/reply"),
+        serde_json::json!({ "text": "能寄，顺丰次日达" }),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "human");
+    let replies = v["data"]["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["text"], "能寄，顺丰次日达");
+    let (_, v) = get(
+        &srv.addr,
+        &format!("/v1/merchant/shops/{shop_id}/session"),
+    );
+    assert_eq!(v["data"]["state"], "human");
+
+    // 8) 消费者（客服端会话详情）看到的是同一条会话、同一句回复。
+    let (s, v) = get_support(
+        &srv.addr,
+        &format!("/v1/support/shop-{shop_id}"),
+        &tok,
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["state"], "human");
+    assert_eq!(v["data"]["replies"][0]["text"], "能寄，顺丰次日达");
+
+    // 9) 商家端点不在游客白名单里（不是靠界面藏入口）。
+    assert!(!VisitorClient::allows_path("/v1/merchant/quota"));
+    assert!(!VisitorClient::allows_path(&format!(
+        "/v1/merchant/shops/{shop_id}/session"
+    )));
+}

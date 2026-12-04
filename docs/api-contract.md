@@ -129,6 +129,11 @@
 | POST | `/support/{session_id}/close` | **需客服 token**：结束会话 `→ closed` | `SupportSessionView` |
 | GET | `/visitor/messages?session_key=&after=` | 游客端增量拉取人工回复 | `VisitorMessagesResponse` |
 | GET | `/quota` | 按调用身份返回：游客/商家 → `VisitorQuotaView`（只有 `remaining`）；带客服 token → `QuotaView` | `VisitorQuotaView` / `QuotaView` |
+| GET | `/merchant/quota` | 商家端顶部额度（套餐名 + 剩余 / 已用 / 总额） | `MerchantQuotaView` |
+| GET / PUT | `/merchant/shops/{shop_id}/monster` | 本店值班小妖配置：读回 / 换一只（写回店铺聚合） | `MerchantMonsterView` |
+| GET / POST | `/merchant/shops/{shop_id}/session` | 本店会话状态 / 点「转人工」（`bot → waiting_human`） | `MerchantSessionView` |
+| POST | `/merchant/shops/{shop_id}/reply` | 本店人工回复（首次即接单，`waiting_human → human`） | `MerchantSessionView` |
+| GET | `/merchant/shops/{shop_id}/auto-replies?limit=` | 本店自动回复记录（游客问 + 小妖答，最近优先） | `[ConsultationRecord]` |
 | GET | `/plans` | **需客服 token**：套餐列表（free / pro，含价格整数分与额度） | `[PlanView]` |
 | POST | `/quota/consume` | **需客服 token**：扣一次额度（用尽 → 402/`40201`） | `QuotaView` |
 | POST | `/billing/plan` | **需客服 token**：切换套餐 | `PlanView` |
@@ -321,6 +326,28 @@
 只返回 `seq > after` 的，不重复刷屏。
 
 ---
+
+### 商家上下文（单商家自营，旁路挂接）
+
+商家端是「一个老板守一家店」的单人视图：不排队、不抢单、不切号，也不使用客服账号体系。
+所以 `/merchant/...` 这组端点**只带 `X-App-Token`**，按 `shop_id` 取本店数据：
+
+* **额度** `GET /v1/merchant/quota` → `{plan_id, plan_name, quota_total, quota_used, quota_remaining}`。
+  数字全部由服务端 `BillingStore` 现算，前端一个都不写死。
+* **小妖** `GET|PUT /v1/merchant/shops/{shop_id}/monster` → `{shop_id, monster, monster_name, options:[{id,name}]}`。
+  PUT 请求体 `{ "monster": "dujiao|baibu|yaguai" }`，写回 `Shop` 聚合并同步店铺标识；
+  不认识的小妖 → `400` / `code=40001`。
+* **会话** `GET|POST /v1/merchant/shops/{shop_id}/session`。会话键由店铺派生（`shop-{shop_id}`），
+  状态仍是客服侧同一套 `SessionState`：`bot`（自动回复中）→ `waiting_human`（转人工中）
+  → `human`（人工回复中）→ `closed`。POST 即「转人工」，请求体 `{shop_id, message, client_ts}`。
+* **回复** `POST /v1/merchant/shops/{shop_id}/reply` 请求体 `{ "text": "..." }`。
+  第一次回复自动完成 `waiting_human → human`，之后统一追加；空文本 → `400` / `code=40001`。
+* **自动回复记录** `GET /v1/merchant/shops/{shop_id}/auto-replies?limit=` →
+  `[ConsultationRecord]`（按 `shop_id` 过滤，不分游客问还是商家自测问，最近优先），
+  商家借此看到小妖实际答了什么，而不只是人工回复。
+
+这组端点复用统一外壳、统一错误码与会话状态机，不改动 `SupportStore` / `BillingStore` 既有语义，
+也不进游客白名单（游客调用面仍是 §4.1 那 5 条）。
 
 ## 3.6 计费上下文（第 22~26 项，mock 支付）
 

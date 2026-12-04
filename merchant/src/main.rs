@@ -11,8 +11,10 @@ use eframe::egui;
 use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, RegisterShopRequest, StatsToday};
 use sanguai_domain::*;
-use sanguai_infrastructure::api_contract::VisitorQuotaView;
-use sanguai_infrastructure::http_client::{HttpBackendClient, VisitorClient};
+use sanguai_infrastructure::api_contract::{
+    MerchantMonsterView, MerchantQuotaView, MerchantSessionView,
+};
+use sanguai_infrastructure::http_client::HttpBackendClient;
 use sanguai_infrastructure::prefs::{self, Prefs};
 use sanguai_infrastructure::telemetry;
 use sanguai_infrastructure::telemetry::event::*;
@@ -78,10 +80,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[derive(PartialEq, Clone, Copy)]
 enum View {
     Chat,
+    /// 自动回复记录：游客问了什么、小妖怎么答的（需求③，商家要看得见）
+    AutoReplies,
     Register,
     Qa,
     Stats,
     Settings,
+}
+
+/// 商家手工会话三态：唯一真源是后台会话 `state`，这里只是界面阶段的映射。
+#[derive(PartialEq, Clone, Copy)]
+enum HandoffPhase {
+    /// `bot`：小妖自动回复，输入框锁定
+    Bot,
+    /// `waiting_human`：已转人工、等待接单，按钮不可重复点
+    Waiting,
+    /// `human`：商家在人工回复，输入框解锁
+    Human,
 }
 
 struct MerchantApp {
@@ -127,13 +142,42 @@ struct MerchantApp {
     weekly: Option<WeeklyAggregate>,
     /// 埋点上报开关（默认关，落在用户配置目录）。
     prefs: Prefs,
-    // 套餐额度（第 22 项）：服务端算好，这里只轮询展示剩余次数。
-    quota: Option<VisitorQuotaView>,
-    quota_rx: Receiver<VisitorQuotaView>,
-    quota_tx: Sender<VisitorQuotaView>,
+    // 套餐额度（第 22 项 + 单店自营改造）：套餐名 / 已用 / 剩余全部由后台算好，
+    // 走 `/v1/merchant/quota`，前端一个数字都不硬编码。
+    quota: Option<MerchantQuotaView>,
+    quota_rx: Receiver<MerchantQuotaView>,
+    quota_tx: Sender<MerchantQuotaView>,
     next_quota_poll: std::time::Instant,
     /// 上次看到的额度：用尽那一刻只发一次 quota_exhausted，不刷屏。
     last_quota_remaining: Option<u64>,
+    /// 本店运维快照（小妖配置 / 会话状态 / 自动回复记录）的轮询通道，
+    /// 三类数据一次请求各自拉到，后台在线时 5 秒一轮。
+    ops_rx: Receiver<MerchantOpsPoll>,
+    ops_tx: Sender<MerchantOpsPoll>,
+    next_ops_poll: std::time::Instant,
+    /// 本店值班小妖配置（GET `/v1/merchant/shops/{id}/monster`）
+    monster_cfg: Option<MerchantMonsterView>,
+    monster_status: String,
+    /// 当前会话：`state` 决定界面处于自动回复中 / 转人工中 / 人工回复中
+    session: Option<MerchantSessionView>,
+    session_status: String,
+    /// 商家点过「转人工」但后台还没回同步结果时的过渡态（点一下就锁住按钮，
+    /// 防连点；后台确认后以拿到的那份会话视图为准）。
+    handoff_pending: bool,
+    /// 本店自动回复记录（游客问 + 小妖答）
+    auto_replies: Vec<ConsultationRecord>,
+    auto_status: String,
+    /// 自动回复记录上次成功拉取的时刻（界面上给出「几秒前刷新」的依据）
+    auto_fetched_ms: Option<i64>,
+    /// 已并进消息流的人工回复最大 seq：轮询时只补新回复，不重复追加。
+    last_session_reply_seq: u64,
+}
+
+/// 一次运维轮询的产物：小妖配置 / 会话 / 自动回复，三者互不阻塞。
+struct MerchantOpsPoll {
+    monster: Result<MerchantMonsterView, String>,
+    session: Result<MerchantSessionView, String>,
+    auto: Result<Vec<ConsultationRecord>, String>,
 }
 
 impl MerchantApp {
@@ -156,6 +200,7 @@ impl MerchantApp {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let (quota_tx, quota_rx) = std::sync::mpsc::channel();
+        let (ops_tx, ops_rx) = std::sync::mpsc::channel();
         let (pf, _) = prefs::load("merchant");
         Self {
             assets: kit::Assets::load(ctx),
@@ -195,6 +240,18 @@ impl MerchantApp {
             quota_tx,
             next_quota_poll: std::time::Instant::now(),
             last_quota_remaining: None,
+            ops_rx,
+            ops_tx,
+            next_ops_poll: std::time::Instant::now(),
+            monster_cfg: None,
+            monster_status: String::new(),
+            session: None,
+            session_status: String::new(),
+            handoff_pending: false,
+            auto_replies: Vec::new(),
+            auto_status: String::new(),
+            auto_fetched_ms: None,
+            last_session_reply_seq: 0,
         }
     }
 
@@ -216,6 +273,16 @@ impl MerchantApp {
         self.chat.suggestions.clear();
         self.stats = None;
         self.weekly = None;
+        self.session = None;
+        self.session_status.clear();
+        self.handoff_pending = false;
+        self.auto_replies.clear();
+        self.auto_status.clear();
+        self.auto_fetched_ms = None;
+        self.last_session_reply_seq = 0;
+        self.monster_cfg = None;
+        self.monster_status.clear();
+        self.next_ops_poll = std::time::Instant::now();
     }
 
     fn ensure_shop_loaded(&mut self) {
@@ -270,17 +337,17 @@ impl MerchantApp {
     /// 第 22 项：后台算额度，客户端只查询展示。15 秒一轮，后台不在线就保留上次值。
     fn poll_quota(&mut self) {
         while let Ok(q) = self.quota_rx.try_recv() {
-            // 用尽：商家端记一次 quota_exhausted（不刷屏）。管理视图（套餐标识、
-            // 总数/已用）只能从客服管理接口拿，这里只看游客同款的 `remaining`。
-            if q.remaining == 0 && self.last_quota_remaining != Some(0) {
+            // 用尽：商家端记一次 quota_exhausted（不刷屏）。套餐标识 / 总数 / 已用
+            // 现在都由后台的 `/v1/merchant/quota` 一并给出，不再留空。
+            if q.quota_remaining == 0 && self.last_quota_remaining != Some(0) {
                 telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
-                    plan_id: String::new(),
-                    quota_total: 0,
-                    quota_used: 0,
+                    plan_id: q.plan_id.clone(),
+                    quota_total: q.quota_total,
+                    quota_used: q.quota_used,
                 }));
-                applog::info("额度", "免费次数已用完");
+                applog::info("额度", format!("{} 今日额度已用完", q.plan_name));
             }
-            self.last_quota_remaining = Some(q.remaining);
+            self.last_quota_remaining = Some(q.quota_remaining);
             self.quota = Some(q);
         }
         let now = std::time::Instant::now();
@@ -289,12 +356,110 @@ impl MerchantApp {
             let conn: ConnConfig = self.store.get("conn").unwrap_or_default();
             let tx = self.quota_tx.clone();
             std::thread::spawn(move || {
-                // 商家端顶部只显示「今天还能问几次」这种游客同款视图，
-                // 所以走 VisitorClient 的收窄接口，不碰管理视图。
-                if let Ok(q) = VisitorClient::new(&conn).quota() {
+                // 单店自营视图：套餐名 + 已用 + 剩余，一个接口全给。
+                if let Ok(q) = HttpBackendClient::new(&conn).merchant_quota() {
                     let _ = tx.send(q);
                 }
             });
+        }
+    }
+
+    /// 本店运维轮询：小妖配置 / 会话状态 / 自动回复记录。
+    ///
+    /// 一次线程里串三个请求（后台在本机，开销可忽略），后台不在线就整轮跳过、
+    /// 保留上一次成功值；会话视图变了要同步刷新消息流。
+    fn poll_ops(&mut self) {
+        while let Ok(p) = self.ops_rx.try_recv() {
+            match p.monster {
+                Ok(v) => {
+                    self.monster_cfg = Some(v);
+                    self.monster_status.clear();
+                }
+                Err(e) => self.monster_status = format!("取小妖配置失败：{e}"),
+            }
+            match p.session {
+                Ok(v) => {
+                    let changed = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.state != v.state || s.replies.len() != v.replies.len())
+                        .unwrap_or(true);
+                    self.session = Some(v);
+                    self.session_status.clear();
+                    if changed {
+                        self.apply_session_to_chat();
+                    }
+                }
+                Err(e) => self.session_status = format!("取会话状态失败：{e}"),
+            }
+            match p.auto {
+                Ok(list) => {
+                    self.auto_replies = list;
+                    self.auto_status.clear();
+                    self.auto_fetched_ms = Some(now_ms());
+                }
+                Err(e) => self.auto_status = format!("取自动回复记录失败：{e}"),
+            }
+        }
+        let now = std::time::Instant::now();
+        if now < self.next_ops_poll {
+            return;
+        }
+        self.next_ops_poll = now + std::time::Duration::from_secs(5);
+        let Some(shop_id) = self.bound.clone() else {
+            return;
+        };
+        let conn: ConnConfig = self.store.get("conn").unwrap_or_default();
+        let tx = self.ops_tx.clone();
+        std::thread::spawn(move || {
+            let client = HttpBackendClient::new(&conn);
+            let p = MerchantOpsPoll {
+                monster: client.merchant_monster(&shop_id),
+                session: client.merchant_session(&shop_id),
+                auto: client.merchant_auto_replies(&shop_id, 20),
+            };
+            let _ = tx.send(p);
+        });
+    }
+
+    /// 把后台给的人工会话视图并进本店消息流。
+    ///
+    /// 消息流只有两只角色：游客（Role::User）与小妖（Role::Bot）。商家人工回复
+    /// 也落在 Role::Bot 上，用 tag「人工回复」把两者区分开（不新增角色，免动 kit）。
+    /// 这里按会话 `replies` 的 seq 增量补进消息流，避免每次轮询重复追加。
+    fn apply_session_to_chat(&mut self) {
+        let Some(sess) = self.session.clone() else {
+            return;
+        };
+        let Some(shop) = self.shop_full.clone() else {
+            return;
+        };
+        let before = self.chat.msgs.len();
+        for r in &sess.replies {
+            if r.seq <= self.last_session_reply_seq {
+                continue;
+            }
+            self.chat.msgs.push(ChatMessage {
+                role: Role::Bot,
+                text: r.text.clone(),
+                tag: Some("人工回复".to_string()),
+            });
+        }
+        if let Some(last) = sess.replies.last() {
+            self.last_session_reply_seq = last.seq;
+        }
+        if self.chat.msgs.len() != before {
+            self.save_chat();
+            applog::info(
+                "商家",
+                format!(
+                    "会话 {} 状态={} 人工回复 {} 条（店铺 {}）",
+                    sess.session_id,
+                    sess.state,
+                    sess.replies.len(),
+                    shop.id
+                ),
+            );
         }
     }
 
@@ -424,6 +589,18 @@ impl MerchantApp {
     }
 }
 
+fn truncate(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn monster_name(id: &str) -> String {
     monsters()
         .into_iter()
@@ -444,12 +621,17 @@ impl eframe::App for MerchantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.poll_quota();
+        self.poll_ops();
         if self.refresh_stats && self.bound.is_some() {
             self.refresh_stats = false;
             self.load_stats();
         }
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else {
+            // 轮询（额度 / 小妖配置 / 会话 / 自动回复）要有由头才会被驱动：
+            // 没在思考时也每秒醒一次，界面上的后台状态才会跟着变。
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000));
         }
         let chat = self.view == View::Chat;
 
@@ -458,20 +640,31 @@ impl eframe::App for MerchantApp {
             .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 12.0)))
             .show(ctx, |ui| {
                 kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
-                // 第 22 项：剩余额度（服务端计数）。用尽时红色并给出可读提示。
+                // 第 22 项 / 需求②：顶部常驻「套餐名 · 今日剩余 N 次（已用 M / 共 T）」。
+                // 三个数字全部来自后台 `/v1/merchant/quota`，前端不做任何加减或写死。
                 if let Some(q) = &self.quota {
-                    let txt = if q.remaining == 0 {
-                        "剩余次数已用完".to_string()
+                    let color = if q.quota_remaining == 0 { kit::C_RED } else { kit::C_GREY };
+                    let txt = if q.quota_remaining == 0 {
+                        format!("{} · 今日剩余 0 次（已用 {} / 共 {}）", q.plan_name, q.quota_used, q.quota_total)
                     } else {
-                        format!("今天还能问 {} 次", q.remaining)
+                        format!(
+                            "{} · 今日剩余 {} 次（已用 {} / 共 {}）",
+                            q.plan_name, q.quota_remaining, q.quota_used, q.quota_total
+                        )
                     };
-                    let color = if q.remaining == 0 { kit::C_RED } else { kit::C_GREY };
                     ui.label(RichText::new(txt).size(kit::T_AUX).color(color));
+                    if q.quota_remaining == 0 {
+                        ui.label(RichText::new("升级套餐后即可恢复").size(kit::T_AUX).color(kit::C_RED));
+                    }
+                    ui.add_space(6.0);
+                } else {
+                    ui.label(RichText::new("正在读取套餐额度…").size(kit::T_AUX).color(kit::C_GREY));
                     ui.add_space(6.0);
                 }
                 ui.horizontal(|ui| {
                     for (view, label) in [
                         (View::Chat, "本店客服"),
+                        (View::AutoReplies, "自动回复"),
                         (View::Register, "雇小妖"),
                         (View::Qa, "问答管理"),
                         (View::Stats, "本店统计"),
@@ -511,6 +704,7 @@ impl eframe::App for MerchantApp {
                         View::Register => self.view_register(ui),
                         View::Qa => self.view_qa(ui),
                         View::Stats => self.view_stats(ui),
+                        View::AutoReplies => self.view_auto_replies(ui),
                         View::Chat => {}
                     }
                 });
@@ -604,6 +798,130 @@ impl MerchantApp {
             -1.0,
             Some(&format!("{} · 值班中", shop.name)),
         );
+        // 需求⑤：本店值班小妖选择。三只小妖由后台 `/monster` 接口给出（不写死
+        // 名字），选中即写回后台店铺聚合，下次拉取以后台为准。
+        self.view_monster_picker(ui, &shop);
+    }
+
+    /// 小妖选择行：当前值班 + 候选（id/名字都来自后台）。
+    fn view_monster_picker(&mut self, ui: &mut egui::Ui, shop: &Shop) {
+        let (current, options) = match &self.monster_cfg {
+            Some(cfg) => (cfg.monster.clone(), cfg.options.clone()),
+            None => (
+                shop.monster.clone(),
+                monsters()
+                    .into_iter()
+                    .map(|m| sanguai_infrastructure::api_contract::MonsterOption {
+                        id: m.id.to_string(),
+                        name: m.name.to_string(),
+                    })
+                    .collect(),
+            ),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("值班小妖：").size(kit::T_AUX).color(kit::C_GREY));
+            for opt in &options {
+                let selected = opt.id == current;
+                let btn = egui::Button::new(
+                    RichText::new(&opt.name)
+                        .size(13.0)
+                        .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
+                )
+                .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
+                .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                .rounding(egui::Rounding::same(kit::R_PILL));
+                if ui.add(btn).clicked() && !selected {
+                    self.select_monster(&shop.id, &opt.id);
+                }
+            }
+            if !self.monster_status.is_empty() {
+                ui.label(RichText::new(&self.monster_status).size(kit::T_AUX).color(kit::C_RED));
+            }
+        });
+    }
+
+    /// 选小妖：写回后台（店铺聚合 + 身份表），成功就刷新本店快照。
+    fn select_monster(&mut self, shop_id: &str, monster: &str) {
+        applog::info("商家", format!("换值班小妖：店铺 {shop_id} → {monster}"));
+        match self.client().set_merchant_monster(shop_id, monster) {
+            Ok(v) => {
+                self.monster_status.clear();
+                self.monster_cfg = Some(v);
+                self.shop_loaded_for = None; // 强制重取本店完整数据（含新小妖人设）
+                self.ensure_shop_loaded();
+                self.next_ops_poll = std::time::Instant::now();
+            }
+            Err(e) => self.monster_status = format!("换小妖失败：{e}"),
+        }
+    }
+
+    /// 自动回复记录页（需求③）：游客问 + 小妖答，最近优先，数据来自
+    /// `GET /v1/merchant/shops/{id}/auto-replies`。
+    fn view_auto_replies(&mut self, ui: &mut egui::Ui) {
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("自动回复记录").size(19.0).strong().color(kit::C_TEAL));
+                ui.add_space(8.0);
+                if kit::ghost_button(ui, "立即刷新").clicked() {
+                    self.next_ops_poll = std::time::Instant::now();
+                }
+                if let Some(ms) = self.auto_fetched_ms {
+                    let ago = ((now_ms() - ms).max(0) / 1000) as u64;
+                    ui.label(
+                        RichText::new(format!("{ago} 秒前刷新（每 5 秒自动更新）"))
+                            .size(kit::T_AUX)
+                            .color(kit::C_GREY),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("这里是小妖替你回答游客的原话。要接手某场对话，去「本店客服」点转人工。")
+                    .size(13.5)
+                    .color(kit::C_GREY),
+            );
+            ui.add_space(10.0);
+            if !self.auto_status.is_empty() {
+                ui.label(RichText::new(&self.auto_status).size(13.0).color(kit::C_RED));
+            }
+            if self.bound.is_none() {
+                ui.label(RichText::new("先绑定店铺才能看本店自动回复。").size(13.5).color(kit::C_GREY));
+                return;
+            }
+            if self.auto_replies.is_empty() {
+                ui.label(
+                    RichText::new("本店还没有游客来问过；等第一位游客上门，小妖的回答会出现在这里。")
+                        .size(13.5)
+                        .color(kit::C_GREY),
+                );
+                return;
+            }
+            let list = self.auto_replies.clone();
+            for r in &list {
+                kit::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} · {}", monster_name(&r.monster), r.ts))
+                                .size(kit::T_AUX)
+                                .color(kit::C_GREY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(if r.source == "ai" { "AI增强" } else { "本地知识库" })
+                                .size(kit::T_AUX)
+                                .color(kit::C_TEAL),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("游客：{}", r.user)).size(13.5).color(kit::C_INK));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(format!("小妖：{}", r.answer)).size(13.5).color(kit::C_INK));
+                });
+                ui.add_space(6.0);
+            }
+        });
     }
 
     /// 商家端聊天页的消息区（放在 CentralPanel 里自己滚动）。
@@ -627,15 +945,178 @@ impl MerchantApp {
         });
     }
 
+    /// 界面三态：后台 `state` 是唯一真源，这里只做映射
+    /// `bot → 自动回复中`、`waiting_human → 转人工中`、`human → 人工回复中`、
+    /// 还没开会话（None / closed）也按自动回复中处理。
+    fn handoff_phase(&self) -> HandoffPhase {
+        match self.session.as_ref().map(|s| s.state.as_str()) {
+            Some("waiting_human") => HandoffPhase::Waiting,
+            Some("human") => HandoffPhase::Human,
+            _ => HandoffPhase::Bot,
+        }
+    }
+
     /// 商家端聊天页的输入区（放在底部固定面板里）。
+    ///
+    /// 需求④：**默认只读**。自动回复中时输入框不可打字，原位只有一个「转人工」
+    /// 按钮；点了转人工（写回后台 `bot → waiting_human`）后进入「转人工中」，
+    /// 人工回复中才真正解锁输入框。按钮文字 / 可点性都跟着三态走，不做两套真源。
     fn view_chat_compose(&mut self, ui: &mut egui::Ui) {
         let Some(shop) = self.shop_full.clone() else {
             return;
         };
+        let phase = self.handoff_phase();
+        // 状态条：让商家一眼看清现在谁在回。
+        ui.horizontal(|ui| {
+            let (dot, label, color) = match phase {
+                HandoffPhase::Bot => ("●", "自动回复中（小妖替你值守）", kit::C_GREY),
+                HandoffPhase::Waiting => ("●", "转人工中（等待接单）", kit::C_GOLD),
+                HandoffPhase::Human => ("●", "人工回复中（你在回）", kit::C_TEAL),
+            };
+            ui.label(RichText::new(dot).size(kit::T_AUX).color(color));
+            ui.label(RichText::new(label).size(kit::T_AUX).color(color));
+            if let Some(s) = &self.session {
+                if s.state == "waiting_human" {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("摘要：{}", truncate(&s.last_message_summary, 40)))
+                            .size(kit::T_AUX)
+                            .color(kit::C_GREY),
+                    );
+                }
+            }
+            if !self.session_status.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&self.session_status).size(kit::T_AUX).color(kit::C_RED));
+            }
+        });
+        ui.add_space(6.0);
+        match phase {
+            HandoffPhase::Bot => self.compose_locked(ui, &shop),
+            HandoffPhase::Waiting => self.compose_waiting(ui, &shop),
+            HandoffPhase::Human => self.compose_human(ui, &shop),
+        }
+    }
+
+    /// 自动回复中：输入区不可打字，只放「转人工」按钮。
+    fn compose_locked(&mut self, ui: &mut egui::Ui, shop: &Shop) {
+        ui.horizontal(|ui| {
+            let mut locked = String::new();
+            let hint = ui.add_enabled(
+                false,
+                egui::TextEdit::singleline(&mut locked)
+                    .hint_text("小妖正在自动回复；要亲自接话，请先点右侧「转人工」")
+                    .desired_width((ui.available_width() - 140.0).max(80.0)),
+            );
+            hint.on_hover_text("自动回复中，输入框锁定");
+            let btn = ui.add_enabled(
+                !self.handoff_pending,
+                egui::Button::new(
+                    RichText::new(if self.handoff_pending { "转人工中…" } else { "转人工" })
+                        .color(egui::Color32::WHITE)
+                        .size(kit::T_BODY),
+                )
+                .fill(if self.handoff_pending { kit::C_GREY } else { kit::C_TEAL })
+                .stroke(egui::Stroke::NONE)
+                .rounding(egui::Rounding::same(kit::R_SM))
+                .min_size(egui::vec2(120.0, kit::H_CTRL)),
+            );
+            if btn.clicked() {
+                self.start_handoff(&shop.id);
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!(
+                "本店自动回复由「{}」负责；点「转人工」后会有客服/你自己接手。",
+                monster_name(&shop.monster)
+            ))
+            .size(kit::T_AUX)
+            .color(kit::C_GREY),
+        );
+    }
+
+    /// 转人工中：转人工已写回后台，输入框**已解锁**（需求④：点过转人工才可打字）；
+    /// 「转人工」按钮变成不可再点的「已转人工」；发出第一句即自动接单进入人工回复中。
+    fn compose_waiting(&mut self, ui: &mut egui::Ui, shop: &Shop) {
         if let Some(kit::ChatAction::Send(t)) =
             kit::chat_compose(ui, &mut self.chat, &shop.qa, false, false, None)
         {
-            self.do_send(t);
+            self.do_merchant_reply(&shop.id, t);
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!(
+                "转人工已提交（会话 shop-{}）；在这里发送第一句即由你接手。",
+                shop.id
+            ))
+            .size(kit::T_AUX)
+            .color(kit::C_GREY),
+        );
+    }
+
+    /// 人工回复中：输入框解锁，发送即 `human → human` 追加一条人工回复。
+    fn compose_human(&mut self, ui: &mut egui::Ui, shop: &Shop) {
+        if let Some(kit::ChatAction::Send(t)) =
+            kit::chat_compose(ui, &mut self.chat, &shop.qa, false, false, None)
+        {
+            self.do_merchant_reply(&shop.id, t);
+        }
+    }
+
+    /// 点「转人工」：写回后台 `bot → waiting_human`。
+    fn start_handoff(&mut self, shop_id: &str) {
+        if self.handoff_pending {
+            return;
+        }
+        self.handoff_pending = true;
+        let summary = self
+            .session
+            .as_ref()
+            .map(|s| s.last_message_summary.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.chat.msgs.last().map(|m| truncate(&m.text, 60)))
+            .unwrap_or_default();
+        let client = self.client();
+        let shop_id = shop_id.to_string();
+        applog::info("商家", format!("点转人工：店铺 {shop_id} 会话 shop-{shop_id}"));
+        match client.merchant_handoff(&shop_id, &summary) {
+            Ok(v) => {
+                let phase = v.state.clone();
+                self.session = Some(v);
+                self.session_status.clear();
+                self.handoff_pending = false;
+                self.apply_session_to_chat();
+                applog::info("商家", format!("转人工已写回后台：state={phase}"));
+                // 后台状态变了，下一轮立刻刷新一次，界面无需等 5 秒。
+                self.next_ops_poll = std::time::Instant::now();
+            }
+            Err(e) => {
+                self.handoff_pending = false;
+                self.session_status = format!("转人工失败：{e}");
+                applog::warn("商家", format!("转人工失败：{e}"));
+            }
+        }
+    }
+
+    /// 人工回复：`waiting_human → human`（首次回复自动接单）或 `human → human`。
+    fn do_merchant_reply(&mut self, shop_id: &str, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match self.client().merchant_reply(shop_id, &text) {
+            Ok(v) => {
+                self.session = Some(v);
+                self.session_status.clear();
+                self.apply_session_to_chat();
+                // 本地已经拿到官方回写视图，下一轮轮询只补增量。
+                self.next_ops_poll = std::time::Instant::now();
+            }
+            Err(e) => {
+                self.session_status = format!("回复失败：{e}");
+                applog::warn("商家", format!("人工回复失败：{e}"));
+            }
         }
     }
 

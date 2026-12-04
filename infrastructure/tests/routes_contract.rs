@@ -345,18 +345,18 @@ fn registered_routes_match_api_contract_doc() {
         .expect("读不到 ../docs/api-contract.md（测试的工作目录应是 infrastructure/）");
 
     let relative = contract_from_doc(&doc);
-    // 先证明「解析器真的读出了东西」：契约表是 37 条路径 / 43 个方法对。
+    // 先证明「解析器真的读出了东西」：契约表是 42 条路径 / 50 个方法对。
     let rel_paths: BTreeSet<&str> = relative.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         rel_paths.len(),
-        37,
-        "契约表解析出 {} 条路径，预期 37 条（要么文档变了，要么解析器坏了）：{rel_paths:#?}",
+        42,
+        "契约表解析出 {} 条路径，预期 42 条（要么文档变了，要么解析器坏了）：{rel_paths:#?}",
         rel_paths.len()
     );
     assert_eq!(
         relative.len(),
-        43,
-        "契约表解析出 {} 个方法对，预期 43 个：{relative:#?}",
+        50,
+        "契约表解析出 {} 个方法对，预期 50 个：{relative:#?}",
         relative.len()
     );
     assert!(
@@ -375,18 +375,18 @@ fn registered_routes_match_api_contract_doc() {
 
     let actual = actual_routes();
 
-    // 非空 / 数量自检：75 条路径、87 个方法对。
+    // 非空 / 数量自检：85 条路径、101 个方法对。
     let actual_paths: BTreeSet<&str> = actual.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         actual_paths.len(),
-        75,
-        "实际注册 {} 条路径，预期 75 条：{actual_paths:#?}",
+        85,
+        "实际注册 {} 条路径，预期 85 条：{actual_paths:#?}",
         actual_paths.len()
     );
     assert_eq!(
         actual.len(),
-        87,
-        "实际注册 {} 个方法对，预期 87 个",
+        101,
+        "实际注册 {} 个方法对，预期 101 个",
         actual.len()
     );
 
