@@ -43,6 +43,9 @@
 | 控制层配置 | `sanguai-control.exe` 同目录的 `config.json` |
 | 管理员密码文件（可选） | 后台 exe 同目录或当前目录的 `admin_password.txt` |
 | 日志 | 控制台输出；Rust 后台同时写运行日志文件 |
+| 全链路追踪（热数据） | 后台同目录 `logs/traces/traces-<日期>-<序号>.jsonl`（目录可在「全链路追踪」页改） |
+| 全链路追踪（归档） | 默认 `logs/traces/archive/archive-<日期>-<序号>.jsonl`，只留 warning 及以上 |
+| 最近一次清理报告 | `logs/traces/cleanup-report.json`（后台「最近一次清理」卡片同源） |
 
 模型地址、模型名、API Key、倍率、并发、超时、重试、冷却、排队上限**全部在「模型来源」
 页改**，支持逗号外的 JSON 导入导出；填错的 JSON 会当场报错，线上生效值不动。
@@ -93,3 +96,25 @@ curl -s http://127.0.0.1:8642/v1/merchant/quota -H "X-App-Token: sanguai-demo"
 ```
 
 完整接口清单见 `docs/api-contract.md` 第 3 节（`/admin/*` 段）。
+
+### 4.1 日志保留与归档（10 天热数据）
+
+- **热数据默认留 10 天**：10 天内全字段可查、可导出；天数在「全链路追踪」页改，保存后立即生效。
+- **满期只降级不删光**：满 10 天的记录里，`warning` / `error` 写进归档目录长期留着当故障线索，
+  `info` / `debug` 清掉。每条记录写入时就带级别（`debug` / `info` / `warning` / `error`），
+  模型调用失败、超时、解析异常、回传失败一律 warning 或以上。
+- **清理可解释**：每轮清理写一条报告（`cleanup-report.json`），后台「最近一次清理」卡片显示
+  清了多少条、留了多少条、按什么时间切点清的。清理按 `prune_every_hours`（默认 24 小时）
+  定时跑，跑失败只记一条 warning，不影响主进程。
+- **磁盘兜底**：归档单独放 `archive/`，体积超过 `archive_max_bytes`（默认 512 MB）就删最老的归档；
+  到上限 90% 就在后台标红告警。宁可先清最老的 info，也不把磁盘写满。
+
+```bash
+# 手动清一轮（返回报告：清了多少 / 留了多少 / 切点）
+curl -s -X POST http://127.0.0.1:8642/v1/admin/traces/prune \
+  -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>"
+
+# 只看 warning 及以上（含归档）
+curl -s "http://127.0.0.1:8642/v1/admin/traces?level=warning&archive=1" \
+  -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>"
+```

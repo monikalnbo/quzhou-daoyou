@@ -101,6 +101,7 @@ pub fn admin_routes() -> Router<ServerState> {
         .route("/admin/traces", get(admin_traces_list))
         .route("/admin/traces/config", get(admin_traces_config_get).put(admin_traces_config_put))
         .route("/admin/traces/export", get(admin_traces_export))
+        .route("/admin/traces/prune", post(admin_traces_prune))
         .route("/admin/traces/:trace_id", get(admin_traces_get))
 }
 
@@ -123,6 +124,8 @@ fn trace_query_of(uri: &axum::http::Uri) -> crate::trace::TraceQuery {
                 "since_ms" => q.since_ms = v.parse().ok(),
                 "until_ms" => q.until_ms = v.parse().ok(),
                 "limit" => q.limit = v.parse().ok(),
+                "archive" => q.archive = Some(matches!(v.as_str(), "1" | "true" | "yes")),
+                "min_level" | "level" => q.min_level = Some(v),
                 _ => {}
             }
         }
@@ -214,6 +217,17 @@ async fn admin_traces_export(State(st): State<ServerState>, uri: axum::http::Uri
         "filename": name,
         "count": count,
         "jsonl": jsonl,
+    }))
+    .into_response()
+}
+
+/// `POST /admin/traces/prune`：立刻跑一轮归档清理（后台「按保留天数清理一次」）。
+/// 返回本轮报告：清了多少条、留了多少条、时间切点、归档体积。
+async fn admin_traces_prune(State(st): State<ServerState>) -> Response {
+    let report = st.traces.prune();
+    Json(serde_json::json!({
+        "report": report,
+        "stats": st.traces.stats(),
     }))
     .into_response()
 }

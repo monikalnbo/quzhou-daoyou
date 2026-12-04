@@ -159,11 +159,39 @@
 | GET | `/admin/stats` | **需管理员 token**：调用统计（成功 / 失败 / 回退 / 按来源） | `CallStats` |
 | GET | `/admin/control` | **需管理员 token**：Python 控制层状态 | `ControlLayerStatus` |
 | GET | `/admin/effective/{monster_id}` | **需管理员 token**：某只小妖实际生效模型（打码） | `{source, persona}` |
-| GET | `/admin/traces/config` | **需管理员 token**：追踪存储配置（开关 / 目录 / 单文件上限 / 保留天数 / 脱敏） | `{config, stats}` |
-| PUT | `/admin/traces/config` | **需管理员 token**：改追踪配置（即时生效并落盘） | `{config, stats}` |
-| GET | `/admin/traces?trace_id=&session_id=&merchant_id=&client=&monster=&model=&failed=&since_ms=&until_ms=&limit=` | **需管理员/客服 token**：全链路追踪列表（摘要，最新优先） | `{items, count, stats}` |
+| GET | `/admin/traces/config` | **需管理员 token**：追踪存储配置（开关 / 目录 / 单文件上限 / 保留天数 / 归档目录 / 归档级别 / 体积上限 / 清理间隔 / 脱敏） | `{config, stats}` |
+| PUT | `/admin/traces/config` | **需管理员 token**：改追踪配置（即时生效并落盘，保留天数变了立刻跑一轮清理） | `{config, stats}` |
+| GET | `/admin/traces?trace_id=&session_id=&merchant_id=&client=&monster=&model=&failed=&since_ms=&until_ms=&level=&archive=&limit=` | **需管理员/客服 token**：全链路追踪列表（摘要，最新优先；`level` = 只看该级别及以上，`archive=1` = 连归档一起查） | `{items, count, stats}` |
 | GET | `/admin/traces/export?…同筛选…` | **需管理员 token**：按筛选导出 JSONL 文本 | `{filename, count, jsonl}` |
-| GET | `/admin/traces/{trace_id}` | **需管理员/客服 token**：一条完整 trace（问题 / 思考 / 回答 / 耗时 / 报错） | `TraceRecord` |
+| POST | `/admin/traces/prune` | **需管理员 token**：立刻跑一轮归档清理，返回本轮报告（清了多少条 / 留了多少条 / 切点 / 归档体积） | `{report, stats}` |
+| GET | `/admin/traces/{trace_id}` | **需管理员/客服 token**：一条完整 trace（问题 / 思考 / 回答 / 耗时 / 报错 / 级别） | `TraceRecord` |
+
+`TraceRecord.level` 取值 `debug` / `info` / `warning` / `error`，写入时按记录事实定死：
+
+| 级别 | 什么时候记 |
+| --- | --- |
+| `error` | 失败且带服务端错误（5xx / 连接失败 / 重试耗尽）；或有模型调用报错且连兜底回答都没有 |
+| `warning` | 模型调用失败但有兜底回答、有重试、或返回失败状态码；回传失败也记 warning |
+| `info` | 正常问答（含直接命中本地知识库） |
+| `debug` | 没有问题、也没调过模型的空记录（自检 / 探测） |
+
+`stats.last_cleanup` 是最近一次清理报告：
+
+```json
+{
+  "at_ms": 1767225600000, "cutoff_ms": 1766361600000,
+  "total": 1200, "cleared": 1100, "kept": 100,
+  "files_removed": 3, "files_rewritten": 2,
+  "archive_files": 8, "archive_bytes": 1048576, "archive_records": 900,
+  "archive_alert": false, "disk_cleared": 0, "note": ""
+}
+```
+
+**保留策略**：热数据默认保留 10 天（`retention_days`，后台可调，改完立即生效）。
+满期的记录走归档：`warning` 及以上（`archive_keep_level`，可调成 `error`）写进归档目录
+（`archive_dir`，默认 `<落盘目录>/archive/`）长期保留，`info` / `debug` 清掉。归档体积超过
+`archive_max_bytes`（默认 512 MB）时删最老的归档兜底，达到上限 90% 就在后台告警
+（`archive_alert`）。清理按 `prune_every_hours`（默认 24 小时）定时跑，失败只记一条 warning，不影响主进程。
 
 ### 转人工（handoff）
 

@@ -300,6 +300,17 @@ fn trace_config_roundtrip_and_disable_takes_effect() {
     );
     assert_eq!(code, 200, "读配置失败：{v}");
     assert!(data(&v)["config"].get("retention_days").is_some());
+    assert_eq!(data(&v)["config"]["retention_days"], 10, "默认热数据保留 10 天");
+    // 保留策略的新字段要能读到（归档目录 / 保留级别 / 清理间隔 / 体积告警）。
+    assert!(data(&v)["config"].get("archive_dir").is_some());
+    assert_eq!(data(&v)["config"]["archive_keep_level"], "warning");
+    assert!(data(&v)["config"].get("archive_max_bytes").is_some());
+    assert!(data(&v)["config"].get("prune_every_hours").is_some());
+    assert_eq!(data(&v)["config"]["disk_alert"], true);
+    assert!(
+        data(&v)["stats"].get("archive_dir").is_some(),
+        "状态里要给出归档目录与体积"
+    );
 
     // 改成保留 3 天 + 关脱敏，保存后读回来必须一致。
     let mut cfg = data(&v)["config"].clone();
@@ -328,6 +339,87 @@ fn trace_config_roundtrip_and_disable_takes_effect() {
     assert!(
         ctx.traces.get("t-after-off").is_none(),
         "关掉开关后不应再写新 trace"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_endpoint_reports_cleared_and_kept() {
+    let dir = tmp_dir("prune_api");
+    let ctx = start("prune_api", dir.clone());
+    wait_ready(&ctx.base);
+    let token = login(&ctx.base);
+
+    // 服务起来后放两条 11 天前的记录（一条 info、一条 warning），再调清理接口。
+    // （启动时目录是空的，不会提前被启动清理吃掉。）
+    let old_ms = chrono::Utc::now().timestamp_millis() - 11 * 86_400_000;
+    let info = serde_json::json!({
+        "trace_id": "t-old-info",
+        "client": "visitor",
+        "question": "老问题",
+        "received_ms": old_ms,
+        "model_calls": [{"model": "m", "ok": true}],
+    });
+    let warn = serde_json::json!({
+        "trace_id": "t-old-warn",
+        "client": "visitor",
+        "question": "老问题失败",
+        "received_ms": old_ms,
+        "failed": true,
+        "error": "502",
+        "answer": "兜底",
+        "model_calls": [{"model": "m", "ok": false, "http_status": 502, "error": "bad gateway"}],
+    });
+    let mut body = String::new();
+    for r in [info, warn] {
+        body.push_str(&serde_json::to_string(&r).unwrap());
+        body.push('\n');
+    }
+    std::fs::write(dir.join("traces-20250101-0001.jsonl"), body).unwrap();
+
+    let (code, v) = req(
+        "POST",
+        &format!("{}/v1/admin/traces/prune", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "清理接口失败：{v}");
+    let r = data(&v)["report"].clone();
+    assert_eq!(r["total"], 2, "两条都满期：{v}");
+    assert_eq!(r["cleared"], 1, "info 清掉");
+    assert_eq!(r["kept"], 1, "warning 留下");
+    assert!(r["cutoff_ms"].as_i64().unwrap() > old_ms, "切点要在记录之后");
+    assert!(!dir.join("traces-20250101-0001.jsonl").exists(), "热文件清空即删除");
+
+    // 归档里的 warning 还能按 trace_id 查到（带 archive=1）。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/admin/traces?trace_id=t-old-warn&archive=1", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(data(&v)["count"], 1, "归档里的 warning 要查得到：{v}");
+    // info 期满后不再留。
+    let (_, v) = req(
+        "GET",
+        &format!("{}/v1/admin/traces?trace_id=t-old-info&archive=1", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(data(&v)["count"], 0, "info 期满后不留：{v}");
+
+    // 配置接口能读回最近一次清理报告。
+    let (_, v) = req(
+        "GET",
+        &format!("{}/v1/admin/traces/config", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(
+        data(&v)["stats"]["last_cleanup"]["kept"], 1,
+        "后台状态里要能读到清理报告：{v}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

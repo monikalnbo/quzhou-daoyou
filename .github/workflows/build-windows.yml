@@ -232,8 +232,9 @@ jobs:
           Write-Host "telemetry 单测通过：$n 个"
 
       # 全链路追踪（阶段二）：落盘 / 幂等重试 / 脱敏开关 / 保留天数清理 /
-      # 写失败不 panic / 配置即时生效。独立目录跑，不碰真实日志。
-      - name: "Unit tests (traces - store / idempotent / redact / retention)"
+      # 写失败不 panic / 配置即时生效 / 级别推导 / 归档只降级不删光 / 磁盘兜底。
+      # 独立目录跑，不碰真实日志。
+      - name: "Unit tests (traces - store / idempotent / redact / retention / level / archive)"
         timeout-minutes: 15
         shell: pwsh
         run: |
@@ -244,18 +245,26 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 13) { throw "追踪测试只跑了 $n 个，少于预期的 13 个" }
+          # 现在文件里共 20 个用例（本轮新增 级别推导 / 归档降级 / 磁盘兜底 / 保留 0 天）。
+          if ($n -lt 20) { throw "追踪测试只跑了 $n 个，少于预期的 20 个" }
           foreach ($case in @(
             "append_if_new_is_idempotent_for_retries",
             "redaction_masks_phone_id_and_can_be_disabled",
             "disabled_or_unwritable_store_never_panics",
             "config_change_takes_effect_immediately",
             "sparse_client_trace_tolerates_missing_fields",
-            "prune_removes_old_trace_files"
+            "prune_removes_old_trace_files",
+            "default_retention_is_ten_days",
+            "level_is_stamped_from_facts_at_write_time",
+            "min_level_filter_keeps_warning_and_above",
+            "prune_archives_warning_and_drops_info",
+            "prune_keeps_fresh_records_in_mixed_file",
+            "archive_over_cap_drops_oldest_and_alerts",
+            "retention_zero_disables_prune"
           )) {
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪用例没出现在输出里：$case" }
           }
-          Write-Host "追踪单测通过：$n 个（幂等 / 脱敏 / 写失败 / 保留天数均覆盖）"
+          Write-Host "追踪单测通过：$n 个（幂等 / 脱敏 / 写失败 / 保留 / 级别 / 归档均覆盖）"
 
       - name: "Unit tests (client trace - 客户端观感 / 不伪造模型轨迹)"
         timeout-minutes: 15
@@ -469,17 +478,18 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 5) { throw "追踪集成测试只跑了 $n 个，少于预期的 5 个" }
+          if ($n -lt 6) { throw "追踪集成测试只跑了 $n 个，少于预期的 6 个" }
           foreach ($case in @(
             "chat_writes_trace_and_backend_can_query_it",
             "retries_do_not_duplicate_and_failed_filter_works",
             "trace_config_roundtrip_and_disable_takes_effect",
             "unwritable_trace_dir_does_not_break_chat",
-            "client_can_upload_trace_via_events_and_retry_is_idempotent"
+            "client_can_upload_trace_via_events_and_retry_is_idempotent",
+            "prune_endpoint_reports_cleared_and_kept"
           )) {
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪集成用例没出现在输出里：$case" }
           }
-          Write-Host "追踪集成测试通过：$n 个（落盘 / 筛选 / 导出 / 配置 / 写失败不拖垮对话）"
+          Write-Host "追踪集成测试通过：$n 个（落盘 / 筛选 / 导出 / 配置 / 清理归档 / 写失败不拖垮对话）"
 
       # 端口三条断言（用户第 6 条）：默认 8642 生效、SANGUAI_PORT 覆盖生效
       # （含非法值回退）、端口被占用给中文可读错误且不 panic（先占住端口确定性构造）。

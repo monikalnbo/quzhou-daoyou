@@ -527,13 +527,18 @@ impl PlatformAdmin {
         cfg: crate::trace::TraceConfig,
     ) -> Result<crate::trace::TraceConfig, ApiError> {
         let detail = format!(
-            "enabled={} dir={} max_file={}MB retention={}天 redact={} limit={}",
+            "enabled={} dir={} max_file={}MB retention={}天 redact={} limit={} archive_dir={} keep={} archive_max={}MB every={}h disk_alert={}",
             cfg.enabled,
             if cfg.dir.trim().is_empty() { "默认" } else { cfg.dir.as_str() },
             cfg.max_file_bytes / (1024 * 1024),
             cfg.retention_days,
             cfg.redact,
-            cfg.memory_limit
+            cfg.memory_limit,
+            if cfg.archive_dir.trim().is_empty() { "默认 archive/" } else { cfg.archive_dir.as_str() },
+            cfg.archive_keep_level.as_str(),
+            cfg.archive_max_bytes / (1024 * 1024),
+            cfg.prune_every_hours,
+            cfg.disk_alert
         );
         let saved = cfg.clone();
         self.with_write(actor, "traces.save", "traces", detail, move |next| {

@@ -95,14 +95,16 @@ pub fn trace_finish() -> (Option<TraceCtx>, Vec<ModelCall>) {
 /// 把上下文 + 调用明细装配成一条完整 trace。
 pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source: &str) -> TraceRecord {
     let model_ms: u64 = calls.iter().map(|c| c.total_ms).sum();
-    let failed = calls.iter().any(|c| !c.ok) && answer.is_empty();
+    // 有模型调用报错就算失败（哪怕后来用兜底回答给了用户），
+    // 否则「AI 挂了、回了本地兜底」会被记成 info，故障线索就丢了。
+    let failed = calls.iter().any(|c| !c.ok);
     let error = calls
         .iter()
         .rev()
         .find(|c| !c.ok)
         .map(|c| c.error.clone())
         .unwrap_or_default();
-    TraceRecord {
+    let mut rec = TraceRecord {
         trace_id: ctx.trace_id.clone(),
         session_id: ctx.session_id.clone(),
         merchant_id: ctx.merchant_id.clone(),
@@ -123,9 +125,13 @@ pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source:
         error: redact_text(&error, ctx.redact),
         model_calls: calls,
         notes: Vec::new(),
+        // 等级在这里按事实定死，后面不再猜。
+        level: String::new(),
         // 记住构建时的开关：后台之后改了配置也不会把已按「不脱敏」构建的记录反过来打码。
         redact: ctx.redact,
-    }
+    };
+    rec.stamp_level();
+    rec
 }
 
 /// 按开关决定是否脱敏（`off` = 原样返回，后台可调）。
@@ -149,7 +155,8 @@ pub struct TraceConfig {
     /// 单文件最大字节数；超过就滚动到新文件 `traces-<日期>-<序号>.jsonl`。
     #[serde(default = "default_max_bytes")]
     pub max_file_bytes: u64,
-    /// 最多保留多少天（0 = 不自动清理）。
+    /// 热数据保留多少天（0 = 不自动清理）。满期后热文件走归档：
+    /// 只保留 `warning` 及以上级别的记录，info 及以下清掉。
     #[serde(default = "default_retention")]
     pub retention_days: u32,
     /// 一次列表查询最多返回多少条（后台详情/筛选不受影响）。
@@ -158,6 +165,21 @@ pub struct TraceConfig {
     /// 脱敏开关（关掉后原样保存用户问题与模型返回）。
     #[serde(default = "default_true")]
     pub redact: bool,
+    /// 归档目录；空串 = 落盘目录下的 `archive/`。归档文件长期保留。
+    #[serde(default)]
+    pub archive_dir: String,
+    /// 归档保留的最低级别：`warning`（默认）/ `error`。低于它的记录归档时清掉。
+    #[serde(default = "default_archive_keep")]
+    pub archive_keep_level: String,
+    /// 归档体积上限（字节）；超过就提前删最老的 info，并对仍超限告警。
+    #[serde(default = "default_archive_max_bytes")]
+    pub archive_max_bytes: u64,
+    /// 定时清理间隔（小时，默认 24 = 每天一次）；0 = 只在启动和改配置时清。
+    #[serde(default = "default_prune_every_hours")]
+    pub prune_every_hours: u32,
+    /// 是否在后台界面 / 接口上给出磁盘兜底告警。
+    #[serde(default = "default_true")]
+    pub disk_alert: bool,
 }
 
 fn default_true() -> bool {
@@ -166,11 +188,23 @@ fn default_true() -> bool {
 fn default_max_bytes() -> u64 {
     32 * 1024 * 1024
 }
+/// 热数据默认 10 天（用户要求：10 天内全字段可查）。
 fn default_retention() -> u32 {
-    30
+    10
 }
 fn default_mem_cap() -> usize {
     2000
+}
+/// 归档默认只留 `warning` 及以上。
+fn default_archive_keep() -> String {
+    "warning".to_string()
+}
+/// 归档体积默认上限 512MB。
+fn default_archive_max_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+fn default_prune_every_hours() -> u32 {
+    24
 }
 
 impl Default for TraceConfig {
@@ -182,6 +216,48 @@ impl Default for TraceConfig {
             retention_days: default_retention(),
             memory_limit: default_mem_cap(),
             redact: true,
+            archive_dir: String::new(),
+            archive_keep_level: default_archive_keep(),
+            archive_max_bytes: default_archive_max_bytes(),
+            prune_every_hours: default_prune_every_hours(),
+            disk_alert: true,
+        }
+    }
+}
+
+/// 日志级别（由记录本身的事实推导，不是事后猜）。
+///
+/// 推导规则（[`TraceRecord::level`]）：
+/// * `error`   —— 失败且带服务端错误（5xx / 连接失败 / 重试耗尽）；
+/// * `warning` —— 失败但最终给了兜底回答、有重试、或模型调用出错；
+/// * `info`    —— 正常问答（含直接命中本地知识库）；
+/// * `debug`   —— 正常但没调过模型且没有问题的空记录（自检 / 探测）。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+impl Level {
+    /// 从字符串宽松解析（后台配置 / 查询参数用）。
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "error" | "critical" | "fatal" => Level::Error,
+            "warning" | "warn" => Level::Warning,
+            "debug" | "trace" => Level::Debug,
+            _ => Level::Info,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warning => "warning",
+            Level::Error => "error",
         }
     }
 }
@@ -289,6 +365,12 @@ pub struct TraceRecord {
     /// 写入时是否要脱敏（构建时按当时配置决定；手工构造的记录可自行设置）。
     #[serde(default)]
     pub redact: bool,
+    /// 日志级别（`debug` / `info` / `warning` / `error`）。
+    ///
+    /// 写入时由 [`TraceRecord::derive_level`] 按记录事实确定并落库；
+    /// 老记录没有这个字段时读出来为空串，用 [`TraceRecord::level`] 现算。
+    #[serde(default)]
+    pub level: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -308,9 +390,54 @@ impl TraceRecord {
         }
     }
 
+    /// 按记录里已有的事实推导级别。**只读事实，不猜**：
+    ///
+    /// * `error`：`failed` 且 `error` 非空，或有模型调用报错但没有兜底回答；
+    /// * `warning`：`failed`（给了兜底回答 / 客户端报错）、有重试、或有模型的
+    ///   `http_status` 为失败码；
+    /// * `debug`：没有问题、也没有模型调用的空记录（自检 / 探测）；
+    /// * `info`：其余正常问答。
+    pub fn derive_level(&self) -> Level {
+        let call_failed = self.model_calls.iter().any(|c| !c.ok);
+        let retried = self.model_calls.iter().any(|c| c.retries > 0);
+        let bad_status = self
+            .model_calls
+            .iter()
+            .any(|c| !c.ok && (c.http_status == 0 || c.http_status >= 400));
+        let has_calls = !self.model_calls.is_empty();
+        if self.failed && !self.error.trim().is_empty() {
+            Level::Error
+        } else if call_failed && self.answer.trim().is_empty() {
+            Level::Error
+        } else if self.failed || call_failed || retried || bad_status {
+            Level::Warning
+        } else if !has_calls && self.question.trim().is_empty() {
+            Level::Debug
+        } else {
+            Level::Info
+        }
+    }
+
+    /// 落库用的级别字符串：写库时已定就用手里的，老记录现算。
+    pub fn level(&self) -> Level {
+        if self.level.trim().is_empty() {
+            self.derive_level()
+        } else {
+            Level::parse(&self.level)
+        }
+    }
+
+    /// 写入前定级别（幂等：已有值不覆盖，保证「写入时定死」）。
+    pub fn stamp_level(&mut self) {
+        if self.level.trim().is_empty() {
+            self.level = self.derive_level().as_str().to_string();
+        }
+    }
+
     /// 后台列表 / 筛选用的一行摘要（不含全文，体积小）。
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({
+            "level": self.level().as_str(),
             "trace_id": self.trace_id,
             "session_id": self.session_id,
             "merchant_id": self.merchant_id,
@@ -360,6 +487,12 @@ pub struct TraceQuery {
     /// 返回条数上限（默认 100，最多 1000）。
     #[serde(default)]
     pub limit: Option<usize>,
+    /// `true` = 连归档目录一起查（归档里只有 warning 及以上，长期保留）。
+    #[serde(default)]
+    pub archive: Option<bool>,
+    /// 只看某个级别及以上（`warning` = 只看 warning + error）。
+    #[serde(default)]
+    pub min_level: Option<String>,
 }
 
 fn default_trace_dir() -> PathBuf {
@@ -401,6 +534,8 @@ pub struct TraceStore {
     state: Mutex<WriteState>,
     /// 写入失败计数（后台可见，便于发现磁盘满）。
     write_errors: Mutex<u64>,
+    /// 最近一次清理报告（内存缓存；落盘在 `cleanup-report.json`）。
+    last_report: Mutex<Option<CleanupReport>>,
 }
 
 #[derive(Default)]
@@ -429,6 +564,7 @@ impl TraceStore {
             dir: Mutex::new(dir),
             state: Mutex::new(WriteState::default()),
             write_errors: Mutex::new(0),
+            last_report: Mutex::new(None),
         });
         // 启动时按保留天数清一次；清不掉也不影响启动。
         let _ = store.prune();
@@ -480,11 +616,13 @@ impl TraceStore {
     }
 
     /// 写入一条 trace。返回错误而不是 panic；调用方可以忽略返回值。
-    pub fn append(&self, rec: TraceRecord) -> Result<(), String> {
+    pub fn append(&self, mut rec: TraceRecord) -> Result<(), String> {
         let cfg = self.config();
         if !cfg.enabled {
             return Ok(());
         }
+        // 级别在写库这一刻定死（按记录事实推导），之后不再靠猜。
+        rec.stamp_level();
         // 脱敏：用户问题 / 模型返回 / 提示词里可能带手机号、身份证等，
         // 按配置打码后落盘（开关后台可调）。serve 时 [`build_record`] 已按
         // 当时的开关处理过提问 / 回答，这里补问模型调用的明细与附注。
@@ -591,7 +729,10 @@ impl TraceStore {
             .filter(|e| {
                 e.file_name()
                     .to_str()
-                    .map(|n| n.starts_with("traces-") && n.ends_with(".jsonl"))
+                    .map(|n| {
+                        (n.starts_with("traces-") || n.starts_with("archive-"))
+                            && n.ends_with(".jsonl")
+                    })
                     .unwrap_or(false)
             })
             .filter_map(|e| {
@@ -703,6 +844,11 @@ impl TraceStore {
         if q.failed_only.unwrap_or(false) && !r.failed {
             return false;
         }
+        if let Some(v) = q.min_level.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if r.level() < Level::parse(v) {
+                return false;
+            }
+        }
         if let Some(s) = q.since_ms {
             if r.received_ms < s {
                 return false;
@@ -722,15 +868,23 @@ impl TraceStore {
         let limit = q.limit.unwrap_or(100).clamp(1, 1000);
         // 只从尾部取「候选行」，最多按上限 * 4（防止大量不命中时扫全文件）。
         let scan = limit.saturating_mul(4).max(64);
-        let dir = self.dir();
+        let mut dirs = vec![self.dir()];
+        if q.archive.unwrap_or(false) {
+            dirs.push(self.archive_dir());
+        }
         let mut out = Vec::new();
-        for (path, span) in self.spans_newest_first(&dir, scan) {
+        for dir in dirs {
+            for (path, span) in self.spans_newest_first(&dir, scan) {
+                if out.len() >= limit {
+                    break;
+                }
+                let Some(r) = self.read_at(&path, span) else { continue };
+                if Self::matches(&r, q) {
+                    out.push(r);
+                }
+            }
             if out.len() >= limit {
                 break;
-            }
-            let Some(r) = self.read_at(&path, span) else { continue };
-            if Self::matches(&r, q) {
-                out.push(r);
             }
         }
         out
@@ -777,70 +931,401 @@ impl TraceStore {
         out
     }
 
-    /// 统计：总条数（受扫描上限约束）/ 失败条数 / 文件数 / 占用字节。
+    /// 统计：热目录条数（受扫描上限约束）/ 失败条数 / 文件数 / 占用字节 /
+    /// 归档目录体积 / 磁盘兜底告警 / 最近一次清理报告。
     pub fn stats(&self) -> serde_json::Value {
         let dir = self.dir();
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("traces-") && name.ends_with(".jsonl") {
-                    files += 1;
-                    bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-                }
-            }
-        }
+        let (files, bytes) = dir_usage(&dir);
+        let archive_dir = self.archive_dir();
+        let (archive_files, archive_bytes) = dir_usage(&archive_dir);
+        let cfg = self.config();
+        let max_archive = cfg.archive_max_bytes.max(1);
+        let archive_alert = cfg.disk_alert && archive_bytes * 10 >= max_archive * 9;
         let recent = self.query(&TraceQuery {
             limit: Some(1000),
             ..Default::default()
         });
         let failed = recent.iter().filter(|r| r.failed).count();
+        let level_counts = |v: &[TraceRecord]| {
+            serde_json::json!({
+                "debug": v.iter().filter(|r| r.level() == Level::Debug).count(),
+                "info": v.iter().filter(|r| r.level() == Level::Info).count(),
+                "warning": v.iter().filter(|r| r.level() == Level::Warning).count(),
+                "error": v.iter().filter(|r| r.level() == Level::Error).count(),
+            })
+        };
         serde_json::json!({
             "dir": dir.display().to_string(),
             "files": files,
             "bytes": bytes,
             "recent_count": recent.len(),
             "recent_failed": failed,
+            "recent_levels": level_counts(&recent),
             "write_errors": self.write_errors(),
             "enabled": self.enabled(),
+            "retention_days": cfg.retention_days,
+            "archive_dir": archive_dir.display().to_string(),
+            "archive_files": archive_files,
+            "archive_bytes": archive_bytes,
+            "archive_max_bytes": max_archive,
+            "archive_alert": archive_alert,
+            "last_cleanup": self.last_cleanup(),
         })
     }
 
-    /// 按保留天数清理过期文件；返回删掉的文件数。0 天 = 不清理。
-    pub fn prune(&self) -> usize {
+    /// 归档目录：配置里没写就是落盘目录下的 `archive/`。
+    pub fn archive_dir(&self) -> PathBuf {
         let cfg = self.config();
-        if cfg.retention_days == 0 {
-            return 0;
+        if !cfg.archive_dir.trim().is_empty() {
+            return PathBuf::from(cfg.archive_dir.trim());
         }
-        let dir = self.dir();
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return 0;
+        self.dir().join("archive")
+    }
+
+    /// 最近一次清理报告（重启后从 `<dir>/cleanup-report.json` 读回）。
+    pub fn last_cleanup(&self) -> Option<CleanupReport> {
+        if let Ok(r) = self.last_report.lock() {
+            if r.is_some() {
+                return r.clone();
+            }
+        }
+        let path = self.dir().join(CLEANUP_REPORT_FILE);
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// 按保留天数跑一轮归档清理，并留一份可解释的报告。
+    ///
+    /// 规则（后台可调）：
+    /// * 满 `retention_days` 天（按记录里的 `received_ms`，缺失时退回文件修改时间）
+    ///   的记录离开热目录；
+    /// * 级别 ≥ `archive_keep_level`（默认 `warning`）的写进归档目录长期保留；
+    /// * 低于该级别的（`info` / `debug`）直接清掉；
+    /// * 归档目录超过 `archive_max_bytes` 时删最老的归档文件兜底，并告警。
+    ///
+    /// 正在写的那个热文件本轮不动（避免和并发追加打架），它满期后迟早会滚动出去。
+    /// 任何单文件出错只跳过该文件，绝不 panic、不影响主流程。
+    pub fn prune(&self) -> CleanupReport {
+        self.prune_at(now_ms())
+    }
+
+    /// 以指定时间跑一轮清理（测试注入「现在」用）。
+    pub fn prune_at(&self, now_ms: i64) -> CleanupReport {
+        let cfg = self.config();
+        let mut report = CleanupReport {
+            at_ms: now_ms,
+            ..Default::default()
         };
-        let cutoff = std::time::SystemTime::now()
-            - std::time::Duration::from_secs(cfg.retention_days as u64 * 86_400);
-        let mut removed = 0usize;
-        for e in rd.flatten() {
-            let p = e.path();
-            let is_trace = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("traces-") && n.ends_with(".jsonl"))
-                .unwrap_or(false);
-            if !is_trace {
+        if cfg.retention_days == 0 {
+            report.note = "保留天数为 0，未自动清理".to_string();
+            self.store_report(&report);
+            return report;
+        }
+        report.cutoff_ms = now_ms - cfg.retention_days as i64 * 86_400_000;
+        let keep_level = Level::parse(&cfg.archive_keep_level);
+        let hot_dir = self.dir();
+        let archive_dir = self.archive_dir();
+        let active = self.state.lock().ok().and_then(|s| s.file.clone());
+
+        let mut keep_lines: Vec<String> = Vec::new();
+        let mut remove_files: Vec<PathBuf> = Vec::new();
+        let mut rewrite_files: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for path in data_files(&hot_dir) {
+            if active.as_ref() == Some(&path) {
                 continue;
             }
-            let old = e
-                .metadata()
+            // 归档目录被配成和热目录同一个时，别把归档再「归档」一遍。
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("archive-"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let fallback_ms = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
-                .map(|m| m < cutoff)
-                .unwrap_or(false);
-            if old && std::fs::remove_file(&p).is_ok() {
-                removed += 1;
+                .map(system_time_ms)
+                .unwrap_or(now_ms);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                errors.push(format!("读不了 {}", path.display()));
+                continue;
+            };
+            let mut rest: Vec<String> = Vec::new();
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let rec = serde_json::from_str::<TraceRecord>(line).ok();
+                let Some(rec) = rec else {
+                    // 解析不了的行原样留在热目录：宁可留着，也不误删。
+                    rest.push(line.to_string());
+                    continue;
+                };
+                let at = if rec.received_ms > 0 {
+                    rec.received_ms
+                } else {
+                    fallback_ms
+                };
+                if at >= report.cutoff_ms {
+                    rest.push(line.to_string());
+                    continue;
+                }
+                report.total += 1;
+                if rec.level() >= keep_level {
+                    keep_lines.push(line.to_string());
+                    report.kept += 1;
+                } else {
+                    report.cleared += 1;
+                }
+            }
+            if rest.len() as u64 == text.lines().filter(|l| !l.trim().is_empty()).count() as u64 {
+                // 一条都没满期，不用重写。
+                continue;
+            }
+            if rest.is_empty() {
+                remove_files.push(path);
+            } else {
+                rewrite_files.push((path, rest));
             }
         }
-        removed
+
+        // 1) 满期记录里留下的（warning+）写进归档。
+        let mut archive_ok = true;
+        if !keep_lines.is_empty() {
+            if let Err(e) = self.append_archive(&archive_dir, &cfg, &keep_lines) {
+                archive_ok = false;
+                errors.push(e);
+            }
+        }
+        // 归档没写成功就**不动热文件**：宁可这轮不清，也不能把还没归档的线索删掉。
+        if !archive_ok {
+            report.note = if report.note.is_empty() {
+                errors.join("；")
+            } else {
+                format!("{}；{}", report.note, errors.join("；"))
+            };
+            let (files, bytes) = dir_usage(&archive_dir);
+            report.archive_files = files;
+            report.archive_bytes = bytes;
+            self.store_report(&report);
+            return report;
+        }
+        // 2) 重写 / 删除热文件。
+        for (path, rest) in rewrite_files {
+            let tmp = path.with_extension("jsonl.tmp");
+            let body = format!("{}\n", rest.join("\n"));
+            if std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
+                report.files_rewritten += 1;
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                errors.push(format!("重写失败 {}", path.display()));
+            }
+        }
+        for path in remove_files {
+            if std::fs::remove_file(&path).is_ok() {
+                report.files_removed += 1;
+            }
+        }
+
+        // 3) 归档体积兜底：超过上限就删最老的归档文件（最老的经验即最老的 info 线索）。
+        let (archive_files, mut archive_bytes) = dir_usage(&archive_dir);
+        let max_archive = cfg.archive_max_bytes.max(1);
+        report.archive_alert = archive_bytes * 10 >= max_archive * 9;
+        if archive_bytes > max_archive {
+            for path in data_files(&archive_dir) {
+                if archive_bytes <= max_archive {
+                    break;
+                }
+                let n = count_lines(&path);
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    archive_bytes = archive_bytes.saturating_sub(size);
+                    report.disk_cleared += n;
+                }
+            }
+            report.note = format!(
+                "归档超过上限 {} MB，已删最老归档兜底",
+                max_archive / (1024 * 1024)
+            );
+        } else if report.archive_alert {
+            report.note = "归档体积已接近上限，请调大上限或缩短保留天数".to_string();
+        }
+        if !errors.is_empty() {
+            report.note = if report.note.is_empty() {
+                errors.join("；")
+            } else {
+                format!("{}；{}", report.note, errors.join("；"))
+            };
+        }
+        let (archive_files2, archive_bytes2) = dir_usage(&archive_dir);
+        report.archive_files = archive_files2.max(archive_files);
+        report.archive_bytes = archive_bytes2;
+        report.archive_records = sum_lines(&archive_dir);
+        self.store_report(&report);
+        report
     }
+
+    /// 把要长期保留的记录追加到归档目录（按天 + 序号滚动）。
+    fn append_archive(
+        &self,
+        archive_dir: &Path,
+        cfg: &TraceConfig,
+        lines: &[String],
+    ) -> Result<(), String> {
+        std::fs::create_dir_all(archive_dir)
+            .map_err(|e| format!("归档目录创建失败 {}：{e}", archive_dir.display()))?;
+        let max = cfg.max_file_bytes.max(1024);
+        let day = chrono::Local::now().format("%Y%m%d").to_string();
+        let mut seq = std::fs::read_dir(archive_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter_map(|n| {
+                let (d, s) = n
+                    .strip_prefix("archive-")?
+                    .strip_suffix(".jsonl")?
+                    .split_once('-')?;
+                (d == day).then(|| s.parse::<u64>().ok()).flatten()
+            })
+            .max()
+            .unwrap_or(0);
+        let mut path = archive_dir.join(format!("archive-{day}-{seq:04}.jsonl"));
+        let mut bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("归档打开失败 {}：{e}", path.display()))?;
+        for line in lines {
+            let need = line.len() as u64 + 1;
+            if bytes + need > max && bytes > 0 {
+                seq += 1;
+                path = archive_dir.join(format!("archive-{day}-{seq:04}.jsonl"));
+                bytes = 0;
+                f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| format!("归档打开失败 {}：{e}", path.display()))?;
+            }
+            writeln!(f, "{line}").map_err(|e| format!("归档写入失败：{e}"))?;
+            bytes += need;
+        }
+        Ok(())
+    }
+
+    /// 报告落盘（失败只忽略：清理本身不能因为写报告失败而失败）。
+    fn store_report(&self, report: &CleanupReport) {
+        if let Ok(mut r) = self.last_report.lock() {
+            *r = Some(report.clone());
+        }
+        let dir = self.dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(report) {
+            let _ = std::fs::write(dir.join(CLEANUP_REPORT_FILE), text);
+        }
+    }
+}
+
+/// 清理报告文件名（放在热目录里，不是 JSONL 数据文件）。
+const CLEANUP_REPORT_FILE: &str = "cleanup-report.json";
+
+/// 一轮归档清理的结果（后台留档、界面可看）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CleanupReport {
+    /// 本轮清理时间（UTC 毫秒）。
+    pub at_ms: i64,
+    /// 时间切点（UTC 毫秒）：`received_ms` 早于它的记录算满期。
+    pub cutoff_ms: i64,
+    /// 满期处理了多少条（= 清掉 + 归档保留）。
+    pub total: u64,
+    /// 清掉了多少条（低于归档保留级别）。
+    pub cleared: u64,
+    /// 保留了多少条（warning 及以上，写进归档）。
+    pub kept: u64,
+    /// 删除的热文件个数。
+    pub files_removed: u64,
+    /// 重写（只删掉部分过期记录）的热文件个数。
+    pub files_rewritten: u64,
+    /// 归档目录现有文件数。
+    pub archive_files: usize,
+    /// 归档目录占用字节。
+    pub archive_bytes: u64,
+    /// 归档目录现有记录条数（估算体积用，直接数行）。
+    pub archive_records: u64,
+    /// 归档接近 / 超过上限（后台告警）。
+    pub archive_alert: bool,
+    /// 归档超限时删掉的最老归档记录条数（磁盘兜底）。
+    pub disk_cleared: u64,
+    /// 附注（正常为空串）。
+    pub note: String,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn system_time_ms(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 目录里按名字升序的 JSONL 数据文件（热目录 `traces-*` / 归档 `archive-*`）。
+fn data_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| {
+                    (n.starts_with("traces-") || n.starts_with("archive-")) && n.ends_with(".jsonl")
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn dir_usage(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for p in data_files(dir) {
+        files += 1;
+        bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    }
+    (files, bytes)
+}
+
+fn count_lines(path: &Path) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut n = 0u64;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => n += buf[..k].iter().filter(|b| **b == b'\n').count() as u64,
+            Err(_) => break,
+        }
+    }
+    n
+}
+
+fn sum_lines(dir: &Path) -> u64 {
+    data_files(dir).iter().map(|p| count_lines(p)).sum()
 }
 
 /// 按配置对一条 trace 里的自由文本做脱敏（复用埋点那套规则，口径一致）。
@@ -1016,8 +1501,9 @@ mod tests {
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
         let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
         f.set_modified(when).unwrap();
-        let removed = s.prune();
-        assert_eq!(removed, 1, "应删掉 1 个过期文件");
+        let report = s.prune();
+        assert_eq!(report.files_removed, 1, "应删掉 1 个过期文件");
+        assert_eq!(report.total, 1, "满期 1 条（内容为空级别，归档时清掉）");
         assert!(!old.exists());
         assert!(fresh.exists(), "新文件不能误删");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1140,6 +1626,213 @@ mod tests {
         let rec2: TraceRecord =
             serde_json::from_value(serde_json::json!({"trace_id": "t-only"})).unwrap();
         assert_eq!(rec2.trace_id, "t-only");
+    }
+
+    #[test]
+    fn default_retention_is_ten_days() {
+        let cfg = TraceConfig::default();
+        assert_eq!(cfg.retention_days, 10, "热数据默认保留 10 天");
+        assert_eq!(cfg.archive_keep_level, "warning", "归档默认留 warning 及以上");
+        assert_eq!(cfg.prune_every_hours, 24, "默认每天清理一次");
+        assert!(cfg.disk_alert);
+    }
+
+    #[test]
+    fn level_is_stamped_from_facts_at_write_time() {
+        // 正常问答 = info。
+        let dir = tmpdir("lv-ok");
+        let s = TraceStore::with_dir(&dir);
+        s.append(rec("t-info")).unwrap();
+        assert_eq!(s.get("t-info").unwrap().level, "info");
+
+        // 模型调用了但失败、仍给了兜底回答 = warning。
+        let mut warn = rec("t-warn");
+        warn.model_calls[0].ok = false;
+        warn.model_calls[0].http_status = 500;
+        warn.model_calls[0].error = "timeout".to_string();
+        warn.failed = true;
+        warn.answer = "本地兜底回答".to_string();
+        s.append(warn).unwrap();
+        assert_eq!(
+            s.get("t-warn").unwrap().level,
+            "warning",
+            "有失败但有回答要记 warning"
+        );
+
+        // 失败且带错误 = error。
+        let mut err = rec("t-err");
+        err.failed = true;
+        err.error = "连接失败".to_string();
+        s.append(err).unwrap();
+        assert_eq!(s.get("t-err").unwrap().level, "error");
+
+        // 空记录（没问、没调模型）= debug。
+        let mut dbg = TraceRecord::new("t-debug");
+        dbg.received_ms = 1;
+        s.append(dbg).unwrap();
+        assert_eq!(s.get("t-debug").unwrap().level, "debug");
+
+        // 已有级别不被覆盖（写入时定死）。
+        let mut preset = rec("t-preset");
+        preset.level = "warning".to_string();
+        s.append(preset).unwrap();
+        assert_eq!(s.get("t-preset").unwrap().level, "warning");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn min_level_filter_keeps_warning_and_above() {
+        let dir = tmpdir("lvq");
+        let s = TraceStore::with_dir(&dir);
+        s.append(rec("t-a")).unwrap(); // info
+        let mut w = rec("t-b");
+        w.model_calls[0].ok = false;
+        w.model_calls[0].error = "x".into();
+        w.failed = true;
+        w.answer = "兜底".into();
+        s.append(w).unwrap(); // warning
+        let mut e = rec("t-c");
+        e.failed = true;
+        e.error = "挂了".into();
+        s.append(e).unwrap(); // error
+        let hits = s.query(&TraceQuery {
+            min_level: Some("warning".to_string()),
+            ..Default::default()
+        });
+        let ids: Vec<&str> = hits.iter().map(|r| r.trace_id.as_str()).collect();
+        assert_eq!(ids, vec!["t-c", "t-b"], "只看 warning 及以上：{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_lines(path: &Path, recs: &[TraceRecord]) {
+        let mut body = String::new();
+        for r in recs {
+            body.push_str(&serde_json::to_string(r).unwrap());
+            body.push('\n');
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn prune_archives_warning_and_drops_info() {
+        let dir = tmpdir("arch");
+        let now = 1_800_000_000_000i64;
+        let old = now - 11 * 86_400_000; // 11 天前 > 默认保留 10 天
+        let mut info = rec("t-old-info");
+        info.received_ms = old;
+        let mut warn = rec("t-old-warn");
+        warn.received_ms = old;
+        warn.model_calls[0].ok = false;
+        warn.model_calls[0].http_status = 502;
+        warn.model_calls[0].error = "bad gateway".to_string();
+        warn.failed = true;
+        warn.answer = "兜底".to_string();
+        // 记录直接写进热文件（模拟上一进程留下的老文件）。
+        write_lines(&dir.join("traces-20250101-0001.jsonl"), &[info, warn]);
+
+        let s = TraceStore::with_dir(&dir);
+        let r = s.prune_at(now);
+        assert_eq!(r.total, 2, "两条都满期");
+        assert_eq!(r.cleared, 1, "info 清掉");
+        assert_eq!(r.kept, 1, "warning 留下");
+        assert_eq!(r.cutoff_ms, now - 10 * 86_400_000, "切点按 10 天算");
+        assert_eq!(r.files_removed, 1, "整文件都满期就删掉热文件");
+        assert!(!dir.join("traces-20250101-0001.jsonl").exists());
+        // 归档里只有 warning 那条，且长期可查。
+        assert_eq!(r.archive_records, 1);
+        let hits = s.query(&TraceQuery {
+            trace_id: Some("t-old-warn".to_string()),
+            archive: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(hits.len(), 1, "归档里的 warning 要按 trace_id 查得到");
+        let gone = s.query(&TraceQuery {
+            trace_id: Some("t-old-info".to_string()),
+            archive: Some(true),
+            ..Default::default()
+        });
+        assert!(gone.is_empty(), "info 期满后不留");
+        // 清理报告要能读回来（重启后同样）。
+        let saved = s.last_cleanup().expect("要留一份清理报告");
+        assert_eq!(saved.total, 2);
+        assert_eq!(saved.kept, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_fresh_records_in_mixed_file() {
+        let dir = tmpdir("mixed");
+        let now = 1_800_000_000_000i64;
+        let mut old = rec("t-old");
+        old.received_ms = now - 12 * 86_400_000;
+        let mut fresh = rec("t-fresh");
+        fresh.received_ms = now - 86_400_000;
+        write_lines(&dir.join("traces-20250101-0001.jsonl"), &[old, fresh]);
+
+        let s = TraceStore::with_dir(&dir);
+        let r = s.prune_at(now);
+        assert_eq!(r.files_rewritten, 1, "只删满期记录，热文件写回");
+        assert_eq!(r.cleared, 1);
+        let hits = s.query(&TraceQuery {
+            trace_id: Some("t-fresh".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(hits.len(), 1, "未满期记录必须还在热目录");
+        assert!(s.last_cleanup().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_over_cap_drops_oldest_and_alerts() {
+        let dir = tmpdir("cap");
+        let adir = dir.join("archive");
+        std::fs::create_dir_all(&adir).unwrap();
+        let mut a = rec("t-arch-a");
+        a.received_ms = 1;
+        let mut b = rec("t-arch-b");
+        b.received_ms = 2;
+        let old_path = adir.join("archive-20200101-0001.jsonl");
+        let new_path = adir.join("archive-20200102-0001.jsonl");
+        write_lines(&old_path, &[a]);
+        write_lines(&new_path, &[b]);
+        // 上限设成「只剩最新那个文件时正好不超过」：删掉最老的那个即可，
+        // 剩余体积达到上限的 90%+，后台应告警。
+        let newer_bytes = std::fs::metadata(&new_path).unwrap().len();
+
+        let s = TraceStore::open(TraceConfig {
+            dir: dir.to_string_lossy().to_string(),
+            archive_max_bytes: newer_bytes,
+            ..Default::default()
+        });
+        let r = s.prune_at(1_800_000_000_000);
+        assert!(r.disk_cleared >= 1, "超限要删最老归档兜底");
+        assert!(!old_path.exists(), "先删最老的归档文件");
+        assert!(new_path.exists(), "只删到不超限为止");
+        assert!(
+            !r.note.is_empty() || r.archive_alert,
+            "超限要有可解释的提示 / 告警"
+        );
+        let st = s.stats();
+        assert_eq!(st["archive_alert"], true, "体积告警要出现在后台状态里");
+        assert!(st.get("last_cleanup").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retention_zero_disables_prune() {
+        let dir = tmpdir("keep");
+        let mut old = rec("t-keep");
+        old.received_ms = 0;
+        write_lines(&dir.join("traces-20240101-0001.jsonl"), &[old]);
+        let s = TraceStore::open(TraceConfig {
+            dir: dir.to_string_lossy().to_string(),
+            retention_days: 0,
+            ..Default::default()
+        });
+        let r = s.prune_at(1_800_000_000_000);
+        assert_eq!(r.total, 0, "保留 0 天 = 不自动清理");
+        assert!(dir.join("traces-20240101-0001.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

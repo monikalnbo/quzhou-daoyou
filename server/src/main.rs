@@ -95,6 +95,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 全链路追踪：HTTP 接口与后台界面共用同一个实例（同一份目录 / 同一批文件）。
     let traces = sanguai_infrastructure::trace::TraceStore::open(admin.traces());
 
+    // 保留策略的定时清理：启动先跑一轮（`TraceStore::open` 已跑过），之后按
+    // `prune_every_hours` 周期跑（默认 24 小时）。失败只记一条 warning，绝不影响主进程。
+    {
+        let traces = traces.clone();
+        std::thread::spawn(move || loop {
+            let hours = traces.config().prune_every_hours.max(1) as u64;
+            std::thread::sleep(std::time::Duration::from_secs(hours * 3600));
+            let report = traces.prune();
+            if report.note.is_empty() {
+                applog::info(
+                    "追踪清理",
+                    format!(
+                        "清 {} 条、留 {} 条（切点 {}），归档 {} 个文件 / {} MB",
+                        report.cleared,
+                        report.kept,
+                        report.cutoff_ms,
+                        report.archive_files,
+                        report.archive_bytes / (1024 * 1024)
+                    ),
+                );
+            } else {
+                applog::warn("追踪清理", format!("{report:?}"));
+            }
+            if report.archive_alert {
+                applog::warn(
+                    "追踪清理",
+                    format!(
+                        "归档体积 {} MB 已达到上限的 90%，请调大上限或缩短保留天数",
+                        report.archive_bytes / (1024 * 1024)
+                    ),
+                );
+            }
+        });
+    }
+
     let headless = std::env::args().any(|a| a == "--headless")
         || std::env::var("SANGUAI_HEADLESS").map(|v| v == "1").unwrap_or(false);
     // 停机收尾钩子：SIGTERM / SIGINT 触发优雅停机后，由 store 显式 flush 数据库。
@@ -253,6 +288,10 @@ struct AdminApp {
     tr_merchant: String,
     tr_model: String,
     tr_failed_only: bool,
+    /// 连归档目录一起查（归档里只有 warning 及以上）。
+    tr_archive: bool,
+    /// 最低级别下拉：`全部` / `debug` / `info` / `warning` / `error`。
+    tr_min_level: String,
     tr_limit: usize,
     /// 当前筛出的列表与选中的详情
     tr_rows: Vec<sanguai_infrastructure::trace::TraceRecord>,
@@ -322,6 +361,8 @@ impl AdminApp {
             tr_model: String::new(),
             tr_failed_only: false,
             tr_limit: 100,
+            tr_archive: false,
+            tr_min_level: "全部".to_string(),
             tr_rows: Vec::new(),
             tr_selected: None,
             tr_status: String::new(),
@@ -1269,6 +1310,12 @@ impl AdminApp {
             since_ms: None,
             until_ms: None,
             limit: Some(self.tr_limit.clamp(1, 1000)),
+            archive: if self.tr_archive { Some(true) } else { None },
+            min_level: if self.tr_min_level == "全部" {
+                None
+            } else {
+                Some(self.tr_min_level.clone())
+            },
         }
     }
 
@@ -1310,8 +1357,14 @@ impl AdminApp {
     }
 
     fn do_trace_prune(&mut self) {
-        let n = self.traces.prune();
-        self.tr_status = format!("按保留 {} 天清理，删除 {} 个过期文件。", self.trace_cfg.retention_days, n);
+        let r = self.traces.prune();
+        self.tr_status = format!(
+            "清理完成（切点 {}）：满期 {} 条，清掉 {} 条（info 及以下），归档保留 {} 条（warning 及以上）。",
+            ms_to_local(&r.cutoff_ms),
+            r.total,
+            r.cleared,
+            r.kept
+        );
     }
 
     fn view_traces(&mut self, ui: &mut egui::Ui) {
@@ -1342,12 +1395,17 @@ impl AdminApp {
             );
             ui.label(
                 RichText::new(format!(
-                    "目录：{}\n文件 {} 个 · 占用 {} 字节 · 近期失败 {} 条 · 写失败计数 {}",
+                    "目录：{}\n文件 {} 个 · 占用 {} 字节 · 近期失败 {} 条 · 写失败计数 {}\n近 1000 条级别：info {} · warning {} · error {} · debug {} · 热数据保留 {} 天",
                     s_of("dir"),
                     s_of("files"),
                     s_of("bytes"),
                     s_of("recent_failed"),
                     s_of("write_errors"),
+                    s_of("recent_levels")["info"],
+                    s_of("recent_levels")["warning"],
+                    s_of("recent_levels")["error"],
+                    s_of("recent_levels")["debug"],
+                    s_of("retention_days"),
                 ))
                 .size(12.5)
                 .color(kit::C_GREY),
@@ -1370,6 +1428,18 @@ impl AdminApp {
             kit::form_input(ui, &mut self.tr_model, "例如 gpt-4o-mini", fw);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.tr_failed_only, "只看失败");
+                ui.add_space(12.0);
+                ui.checkbox(&mut self.tr_archive, "含归档（warning 及以上）");
+            });
+            ui.horizontal(|ui| {
+                ui.label("最低级别");
+                egui::ComboBox::from_id_salt("tr_min_level")
+                    .selected_text(self.tr_min_level.clone())
+                    .show_ui(ui, |ui| {
+                        for lv in ["全部", "debug", "info", "warning", "error"] {
+                            ui.selectable_value(&mut self.tr_min_level, lv.to_string(), lv);
+                        }
+                    });
                 ui.add_space(12.0);
                 ui.label("最多条数");
                 let mut lim = self.tr_limit as i32;
@@ -1402,8 +1472,10 @@ impl AdminApp {
             let rows = self.tr_rows.clone();
             for r in rows {
                 let when = ms_to_local(&r.received_ms);
+                let lv = r.level();
                 let head = format!(
-                    "{} · {} · {} · {} · {}ms{}",
+                    "[{}] {} · {} · {} · {} · {}ms{}",
+                    lv.as_str(),
                     when,
                     if r.client.is_empty() { "?" } else { r.client.as_str() },
                     if r.monster_name.is_empty() { r.monster.as_str() } else { r.monster_name.as_str() },
@@ -1413,11 +1485,15 @@ impl AdminApp {
                 );
                 let q: String = r.question.chars().take(60).collect();
                 let label = if q.is_empty() { head.clone() } else { format!("{head}\n问：{q}") };
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(12.5)
-                        .color(if r.failed { red } else { kit::C_TEAL }),
-                )
+                let color = match lv {
+                    sanguai_infrastructure::trace::Level::Error => red,
+                    sanguai_infrastructure::trace::Level::Warning => {
+                        egui::Color32::from_rgb(200, 140, 40)
+                    }
+                    _ if r.failed => red,
+                    _ => kit::C_TEAL,
+                };
+                let btn = egui::Button::new(RichText::new(label).size(12.5).color(color))
                 .fill(egui::Color32::TRANSPARENT)
                 .stroke(egui::Stroke::NONE);
                 if ui.add(btn).clicked() {
@@ -1465,6 +1541,119 @@ impl AdminApp {
                 }
             });
         });
+
+        // ---- 保留策略 / 归档 ----
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("保留策略与归档（满期只降级、不粗暴删光）").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "热数据保留期满后自动走归档：warning / error 长期留着当故障线索，info / debug 清掉。",
+                )
+                .size(12.5)
+                .color(kit::C_GREY),
+            );
+            ui.add_space(6.0);
+            let fw = ui.available_width().min(420.0);
+            kit::form_label(ui, "归档目录（留空 = 落盘目录下 archive/）");
+            kit::form_input(ui, &mut self.trace_cfg.archive_dir, "例如 D:\\sanguai\\logs\\traces\\archive", fw);
+            ui.horizontal(|ui| {
+                ui.label("归档保留级别");
+                egui::ComboBox::from_id_salt("tr_keep_level")
+                    .selected_text(self.trace_cfg.archive_keep_level.clone())
+                    .show_ui(ui, |ui| {
+                        for lv in ["warning", "error"] {
+                            ui.selectable_value(
+                                &mut self.trace_cfg.archive_keep_level,
+                                lv.to_string(),
+                                lv,
+                            );
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.label("清理间隔（小时，0 = 只启动/保存时清）");
+                let mut h = self.trace_cfg.prune_every_hours;
+                if ui.add(egui::DragValue::new(&mut h).range(0..=720)).changed() {
+                    self.trace_cfg.prune_every_hours = h;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("归档体积上限（MB）");
+                let mut mb = (self.trace_cfg.archive_max_bytes / (1024 * 1024)).max(1);
+                if ui.add(egui::DragValue::new(&mut mb).range(1..=102400)).changed() {
+                    self.trace_cfg.archive_max_bytes = mb * 1024 * 1024;
+                }
+                ui.add_space(12.0);
+                ui.checkbox(&mut self.trace_cfg.disk_alert, "磁盘接近上限时后台告警");
+            });
+            ui.add_space(8.0);
+            if kit::primary_button(ui, "保存保留策略", kit::C_TEAL).clicked() {
+                self.do_trace_save_cfg();
+            }
+        });
+
+        // ---- 最近一次清理报告 ----
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("最近一次清理").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            match self.traces.last_cleanup() {
+                None => {
+                    ui.label(
+                        RichText::new("还没有清理记录：启动或保存配置后会跑一轮。")
+                            .size(12.5)
+                            .color(kit::C_GREY),
+                    );
+                }
+                Some(r) => {
+                    let archive_alert = stats.get("archive_alert").and_then(|v| v.as_bool()).unwrap_or(false);
+                    ui.label(
+                        RichText::new(format!(
+                            "时间 {} · 切点 {} · 满期 {} 条 · 清掉 {} 条 · 归档保留 {} 条",
+                            ms_to_local(&r.at_ms),
+                            ms_to_local(&r.cutoff_ms),
+                            r.total,
+                            r.cleared,
+                            r.kept
+                        ))
+                        .size(12.5),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "归档目录：{} · {} 个文件 · {} MB / 上限 {} MB · 约 {} 条",
+                            self.traces.archive_dir().display(),
+                            r.archive_files,
+                            r.archive_bytes / (1024 * 1024),
+                            self.trace_cfg.archive_max_bytes / (1024 * 1024),
+                            r.archive_records
+                        ))
+                        .size(12.0)
+                        .color(kit::C_GREY),
+                    );
+                    if r.disk_cleared > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "磁盘兜底：归档超限，已删最老归档 {} 条。",
+                                r.disk_cleared
+                            ))
+                            .size(12.0)
+                            .color(red),
+                        );
+                    }
+                    if archive_alert && self.trace_cfg.disk_alert {
+                        ui.label(
+                            RichText::new("⚠ 归档体积已到上限的 90%：建议调大上限或缩短保留天数。")
+                                .size(12.5)
+                                .color(red),
+                        );
+                    }
+                    if !r.note.is_empty() {
+                        ui.label(RichText::new(&r.note).size(12.0).color(kit::C_GREY));
+                    }
+                }
+            }
+        });
     }
 
     fn trace_detail(&self, ui: &mut egui::Ui, r: &sanguai_infrastructure::trace::TraceRecord) {
@@ -1474,8 +1663,13 @@ impl AdminApp {
             ui.label(RichText::new("详情").size(17.0).strong().color(kit::C_TEAL));
             ui.label(
                 RichText::new(format!(
-                    "trace_id：{} · 会话：{} · 商家：{} · 端：{} · 渠道：{}",
-                    r.trace_id, r.session_id, r.merchant_id, r.client, r.context
+                    "级别：{} · trace_id：{} · 会话：{} · 商家：{} · 端：{} · 渠道：{}",
+                    r.level().as_str(),
+                    r.trace_id,
+                    r.session_id,
+                    r.merchant_id,
+                    r.client,
+                    r.context
                 ))
                 .size(12.5)
                 .color(kit::C_GREY),
