@@ -506,6 +506,13 @@ pub struct LineSpan {
     pub len: u64,
 }
 
+impl LineSpan {
+    /// 空行（清理留下的占位）：读出来是空串，解析必然失败，直接跳过。
+    fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
 /// 在一段字节里按 `\n` 切出全部行（行不含 `\n`）。
 fn split_lines(buf: &[u8]) -> Vec<&[u8]> {
     buf.split(|b| *b == b'\n')
@@ -523,6 +530,10 @@ fn read_span(path: &Path, span: LineSpan) -> Option<Vec<u8>> {
 }
 
 fn parse_record(bytes: &[u8]) -> Option<TraceRecord> {
+    // 清理占位行不是记录：不能让它在后台列表里冒充一条空 trace。
+    if bytes.starts_with(TRACE_CLEAR_MASK.as_bytes()) {
+        return None;
+    }
     serde_json::from_slice(bytes).ok()
 }
 
@@ -766,8 +777,8 @@ impl TraceStore {
                     let nl = buf[..pos].iter().rposition(|b| *b == b'\n');
                     let line_start = nl.map(|i| i + 1).unwrap_or(0);
                     let line_end = pos;
-                    // 行尾可能正好是文件末尾的换行，跳过空行
-                    if line_end > line_start {
+                    // 行尾可能正好是文件末尾的换行，跳过空行（含清理留下的占位空行）
+                    if line_end > line_start && buf[line_start..line_end].iter().any(|b| *b != b'\r') {
                         let offset = start + line_start as u64;
                         let llen = (line_end - line_start) as u64;
                         let span = LineSpan {
@@ -873,12 +884,20 @@ impl TraceStore {
             dirs.push(self.archive_dir());
         }
         let mut out = Vec::new();
+        // 跳过清理标记行 / 空占位：它们不算候选，别把有效候选挤掉。
+        let valid = |p: &Path, s: LineSpan| -> Option<TraceRecord> {
+            let bytes = read_span(p, s)?;
+            if s.is_empty() || bytes.starts_with(TRACE_CLEAR_MASK.as_bytes()) {
+                return None;
+            }
+            parse_record(&bytes)
+        };
         for dir in dirs {
             for (path, span) in self.spans_newest_first(&dir, scan) {
                 if out.len() >= limit {
                     break;
                 }
-                let Some(r) = self.read_at(&path, span) else { continue };
+                let Some(r) = valid(&path, span) else { continue };
                 if Self::matches(&r, q) {
                     out.push(r);
                 }
@@ -911,7 +930,11 @@ impl TraceStore {
 /// 最新的一条（后台「最近一条」/ 自检用）。
     pub fn newest(&self) -> Option<TraceRecord> {
     let dir = self.dir();
-    for (path, span) in self.spans_newest_first(&dir, 1) {
+    // 跳过清理占位 / 标记行：扫 8 条候选，第一条能解析的就是最新的。
+    for (path, span) in self.spans_newest_first(&dir, 8) {
+        if span.is_empty() {
+            continue;
+        }
         if let Some(r) = self.read_at(&path, span) {
             return Some(r);
         }
@@ -1028,9 +1051,14 @@ impl TraceStore {
         let active = self.state.lock().ok().and_then(|s| s.file.clone());
 
         let mut keep_lines: Vec<String> = Vec::new();
-        let mut remove_files: Vec<PathBuf> = Vec::new();
+        // 要整份重写的热文件（混着「清掉 / 归档」两类满期记录）。
+        // 清掉的行留空行占位、原行号不变 —— 否则行号一变，按行号缓存的
+        // 「上一行起始偏移」会指到别的行上，滚动写会把新记录插进旧行里。
         let mut rewrite_files: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut remove_files: Vec<PathBuf> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
+        // 整份都满期（不用留任何行）的文件：直接删，不重写。
+        let mut all_gone_remove: Vec<PathBuf> = Vec::new();
 
         for path in data_files(&hot_dir) {
             if active.as_ref() == Some(&path) {
@@ -1045,23 +1073,25 @@ impl TraceStore {
             {
                 continue;
             }
-            let fallback_ms = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .map(system_time_ms)
-                .unwrap_or(now_ms);
+            let fallback_ms = mtime_ms(&path);
             let Ok(text) = std::fs::read_to_string(&path) else {
                 errors.push(format!("读不了 {}", path.display()));
                 continue;
             };
-            let mut rest: Vec<String> = Vec::new();
+            // 一遍扫完：满期的归档保留，未满期的留下；文件里只剩一类时才走快路
+            // （整份删 / 不动），混着才需要重写。
+            let mut keep = 0usize; // 未满期，原样留在热文件
+            let mut unparsable = 0usize; // 解析不了 / 上次清理的标记行，留着
+            let mut expired = 0usize; // 满期总条数（归档的 + 清掉的）
+            // 先只做统计，决定这个文件走哪条路；不在这一轮里记具体行，
+            // 避免同一内容出现两次时把未满期的那行也误清。
             for line in text.lines() {
-                if line.trim().is_empty() {
+                if line.trim().is_empty() || line.trim() == TRACE_CLEAR_MASK {
+                    unparsable += 1;
                     continue;
                 }
-                let rec = serde_json::from_str::<TraceRecord>(line).ok();
-                let Some(rec) = rec else {
-                    // 解析不了的行原样留在热目录：宁可留着，也不误删。
-                    rest.push(line.to_string());
+                let Some(rec) = serde_json::from_str::<TraceRecord>(line).ok() else {
+                    unparsable += 1;
                     continue;
                 };
                 let at = if rec.received_ms > 0 {
@@ -1070,9 +1100,10 @@ impl TraceStore {
                     fallback_ms
                 };
                 if at >= report.cutoff_ms {
-                    rest.push(line.to_string());
+                    keep += 1;
                     continue;
                 }
+                expired += 1;
                 report.total += 1;
                 if rec.level() >= keep_level {
                     keep_lines.push(line.to_string());
@@ -1081,16 +1112,38 @@ impl TraceStore {
                     report.cleared += 1;
                 }
             }
-            if rest.len() as u64 == text.lines().filter(|l| !l.trim().is_empty()).count() as u64 {
-                // 一条都没满期，不用重写。
+            if expired == 0 {
+                // 一条都没满期，不用动。
                 continue;
             }
-            if rest.is_empty() {
-                remove_files.push(path);
-            } else {
-                rewrite_files.push((path, rest));
+            if keep == 0 && unparsable == 0 {
+                // 整份都满期、没有要留的：直接删文件，不做无意义的空行重写。
+                all_gone_remove.push(path);
+                continue;
             }
+            // 混着未满期记录：按原行号再走一遍，满期的行清空（留空行占位）。
+            let mut out: Vec<String> = Vec::with_capacity(text.lines().count());
+            let mut left = expired; // 还剩几条满期行要清（内容重复时按条数算）
+            for line in text.lines() {
+                let mut gone = false;
+                if left > 0 && !line.trim().is_empty() && line.trim() != TRACE_CLEAR_MASK {
+                    if let Ok(rec) = serde_json::from_str::<TraceRecord>(line) {
+                        let at = if rec.received_ms > 0 {
+                            rec.received_ms
+                        } else {
+                            fallback_ms
+                        };
+                        if at < report.cutoff_ms {
+                            left -= 1;
+                            gone = true;
+                        }
+                    }
+                }
+                out.push(if gone { String::new() } else { line.to_string() });
+            }
+            rewrite_files.push((path, out));
         }
+        remove_files.extend(all_gone_remove);
 
         // 1) 满期记录里留下的（warning+）写进归档。
         let mut archive_ok = true;
@@ -1113,23 +1166,35 @@ impl TraceStore {
             self.store_report(&report);
             return report;
         }
-        // 2) 重写 / 删除热文件。
-        for (path, rest) in rewrite_files {
+        // 2) 先删整份都满期的文件，再重写混着未满期记录的文件。
+        //    重写时空行占位、行号不变，并在文件头加一行 `{TRACE_CLEAR_MASK}`。
+        for path in remove_files {
+            if std::fs::remove_file(&path).is_ok() {
+                report.files_removed += 1;
+            }
+        }
+        for (path, lines) in rewrite_files {
             let tmp = path.with_extension("jsonl.tmp");
-            let body = format!("{}\n", rest.join("\n"));
+            let mut body = String::new();
+            body.push_str(TRACE_CLEAR_MASK);
+            body.push('\n');
+            for l in &lines {
+                body.push_str(l);
+                body.push('\n');
+            }
             if std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
+                // 写回后体积变了，缓存里的字节数要跟着对齐（下一次滚动判断才准）。
+                if let Ok(mut st) = self.state.lock() {
+                    if st.file.as_ref() == Some(&path) {
+                        st.bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    }
+                }
                 report.files_rewritten += 1;
             } else {
                 let _ = std::fs::remove_file(&tmp);
                 errors.push(format!("重写失败 {}", path.display()));
             }
         }
-        for path in remove_files {
-            if std::fs::remove_file(&path).is_ok() {
-                report.files_removed += 1;
-            }
-        }
-
         // 3) 归档体积兜底：超过上限就删最老的归档文件（最老的经验即最老的 info 线索）。
         let (archive_files, mut archive_bytes) = dir_usage(&archive_dir);
         let max_archive = cfg.archive_max_bytes.max(1);
@@ -1235,6 +1300,10 @@ impl TraceStore {
 /// 清理报告文件名（放在热目录里，不是 JSONL 数据文件）。
 const CLEANUP_REPORT_FILE: &str = "cleanup-report.json";
 
+/// 清理过的热文件第一行标记（不是合法 trace：缺 `trace_id`，后台按「跳过」处理）。
+/// 作用是让「这份文件里的空行是被清理占位」这件事本身有据可查，也能和脏数据区分。
+const TRACE_CLEAR_MASK: &str = "{\"_cleared\":true}";
+
 /// 一轮归档清理的结果（后台留档、界面可看）。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -1277,6 +1346,14 @@ fn system_time_ms(t: std::time::SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// 文件的修改时间（毫秒）。记录没带 `received_ms` 时用它当清理切点依据。
+fn mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(system_time_ms)
+        .unwrap_or(0)
+}
+
 /// 目录里按名字升序的 JSONL 数据文件（热目录 `traces-*` / 归档 `archive-*`）。
 fn data_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -1308,20 +1385,12 @@ fn dir_usage(dir: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
+/// 记录条数 = 非空且非清理标记的行数（清理占位的空行、文件头标记不算一条）。
 fn count_lines(path: &Path) -> u64 {
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return 0;
-    };
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut n = 0u64;
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(k) => n += buf[..k].iter().filter(|b| **b == b'\n').count() as u64,
-            Err(_) => break,
-        }
-    }
-    n
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && l.trim() != TRACE_CLEAR_MASK)
+        .count() as u64
 }
 
 fn sum_lines(dir: &Path) -> u64 {
@@ -1462,7 +1531,18 @@ mod tests {
         });
         s.append(rec("t-x")).unwrap();
         assert!(s.get("t-x").is_none());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // 只看数据文件：清理报告（cleanup-report.json）不是 trace 数据，不计入。
+        let data: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.starts_with("traces-") || n.starts_with("archive-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(data.len(), 0, "关闭后不许写任何 trace 文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1595,7 +1675,9 @@ mod tests {
     fn config_change_takes_effect_immediately() {
         let dir = tmpdir("cfg");
         let s = TraceStore::with_dir(&dir);
-        s.append(rec("t-a")).unwrap();
+        let mut a = rec("t-a");
+        a.received_ms = now_ms(); // 按「现在」落盘，才不会被默认 10 天保留当成满期。
+        s.append(a).unwrap();
         // 关掉开关后立刻不再写。
         let mut cfg = s.config();
         cfg.enabled = false;
@@ -1773,11 +1855,35 @@ mod tests {
         let r = s.prune_at(now);
         assert_eq!(r.files_rewritten, 1, "只删满期记录，热文件写回");
         assert_eq!(r.cleared, 1);
+        // 行号不能漂：满期那条留空行占位，未满期那条仍在原来的行上。
+        let text = std::fs::read_to_string(dir.join("traces-20250101-0001.jsonl")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "掩码行 + 原两行，行号不变：{lines:?}");
+        assert_eq!(lines[0], TRACE_CLEAR_MASK);
+        assert!(lines[1].trim().is_empty(), "清掉的行留空占位");
+        assert!(lines[2].contains("t-fresh"), "未满期记录原位保留");
         let hits = s.query(&TraceQuery {
             trace_id: Some("t-fresh".to_string()),
             ..Default::default()
         });
         assert_eq!(hits.len(), 1, "未满期记录必须还在热目录");
+        // 清理后继续写入：必须写在新行上，不能因为偏移缓存放错位置。
+        // 先把活跃文件指向这份被重写的文件（生产中它多半就是当前写着的文件）。
+        {
+            let mut st = s.state.lock().unwrap();
+            st.file = Some(dir.join("traces-20250101-0001.jsonl"));
+            st.bytes = std::fs::metadata(dir.join("traces-20250101-0001.jsonl")).unwrap().len();
+        }
+        let mut after = rec("t-after");
+        after.received_ms = now;
+        s.append(after).unwrap();
+        assert!(s.get("t-after").is_some(), "清理后写入的记录要读得回来");
+        assert!(s.get("t-fresh").is_some(), "清理后旧记录不能被写坏");
+        let body = std::fs::read_to_string(dir.join("traces-20250101-0001.jsonl")).unwrap();
+        assert!(
+            body.lines().filter(|l| !l.trim().is_empty()).count() == 3,
+            "掩码 + 未满期 + 新写入，共 3 行：{body:?}"
+        );
         assert!(s.last_cleanup().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1793,17 +1899,18 @@ mod tests {
         b.received_ms = 2;
         let old_path = adir.join("archive-20200101-0001.jsonl");
         let new_path = adir.join("archive-20200102-0001.jsonl");
-        write_lines(&old_path, &[a]);
-        write_lines(&new_path, &[b]);
         // 上限设成「只剩最新那个文件时正好不超过」：删掉最老的那个即可，
         // 剩余体积达到上限的 90%+，后台应告警。
-        let newer_bytes = std::fs::metadata(&new_path).unwrap().len();
-
+        let newer_bytes = serde_json::to_string(&b).unwrap().len() as u64 + 1;
+        // 先建 store 再放超限文件：直接测 prune_at 本身，
+        // 避免 open 的启动清理先把文件删了，后面就没得删。
         let s = TraceStore::open(TraceConfig {
             dir: dir.to_string_lossy().to_string(),
             archive_max_bytes: newer_bytes,
             ..Default::default()
         });
+        write_lines(&old_path, &[a]);
+        write_lines(&new_path, &[b]);
         let r = s.prune_at(1_800_000_000_000);
         assert!(r.disk_cleared >= 1, "超限要删最老归档兜底");
         assert!(!old_path.exists(), "先删最老的归档文件");
