@@ -478,14 +478,15 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 6) { throw "追踪集成测试只跑了 $n 个，少于预期的 6 个" }
+          if ($n -lt 7) { throw "追踪集成测试只跑了 $n 个，少于预期的 7 个" }
           foreach ($case in @(
             "chat_writes_trace_and_backend_can_query_it",
             "retries_do_not_duplicate_and_failed_filter_works",
             "trace_config_roundtrip_and_disable_takes_effect",
             "unwritable_trace_dir_does_not_break_chat",
             "client_can_upload_trace_via_events_and_retry_is_idempotent",
-            "prune_endpoint_reports_cleared_and_kept"
+            "prune_endpoint_reports_cleared_and_kept",
+            "client_runtime_logs_are_uploaded_stored_and_filterable"
           )) {
             if ($txt -notmatch [regex]::Escape($case)) { throw "追踪集成用例没出现在输出里：$case" }
           }
