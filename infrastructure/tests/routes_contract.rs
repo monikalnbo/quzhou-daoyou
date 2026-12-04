@@ -350,18 +350,18 @@ fn registered_routes_match_api_contract_doc() {
         .expect("读不到 ../docs/api-contract.md（测试的工作目录应是 infrastructure/）");
 
     let relative = contract_from_doc(&doc);
-    // 先证明「解析器真的读出了东西」：契约表是 62 条路径 / 76 个方法对。
+    // 先证明「解析器真的读出了东西」：契约表是 63 条路径 / 77 个方法对。
     let rel_paths: BTreeSet<&str> = relative.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         rel_paths.len(),
-        62,
-        "契约表解析出 {} 条路径，预期 62 条（要么文档变了，要么解析器坏了）：{rel_paths:#?}",
+        63,
+        "契约表解析出 {} 条路径，预期 63 条（要么文档变了，要么解析器坏了）：{rel_paths:#?}",
         rel_paths.len()
     );
     assert_eq!(
         relative.len(),
-        76,
-        "契约表解析出 {} 个方法对，预期 76 个：{relative:#?}",
+        77,
+        "契约表解析出 {} 个方法对，预期 77 个：{relative:#?}",
         relative.len()
     );
     assert!(
