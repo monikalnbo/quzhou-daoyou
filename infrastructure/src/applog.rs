@@ -58,12 +58,74 @@ pub struct Logger {
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 static MAIN_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
 
-/// 日志目录（初始化后有效；未初始化时返回 exe 同目录下的 logs）。
+/// 初始化完成前写下的日志（`log_startup` 常在 `init` 之前调用）。
+///
+/// 三端启动顺序都是「先 `log_startup` 再尽量 `init`」：以前这段时间的日志
+/// 只进 stderr，本地文件和待传队列都拿不到，CI 的 `local_file_exists=false`
+/// 就是它造成的。现在先暂存，`init` 里一次性补写进文件并转发上报。
+static PRE_INIT: Mutex<Vec<PreLine>> = Mutex::new(Vec::new());
+const PRE_INIT_CAP: usize = 500;
+
+/// 初始化前写下的一条日志（还没进文件 / 还没进上报队列）。
+#[derive(Clone)]
+struct PreLine {
+    level: String,
+    ch: String,
+    msg: String,
+}
+
+/// 启动阶段日志的上报待发清单：`init` 时填，`telemetry::init` 取走后进待传队列。
+///
+/// 顺序上埋点总在 `applog::init` 之后初始化，所以这段时间只能先攒着；
+/// 攒不是为了丢，是为了「后台也能看到启动这几十行」。
+static FORWARD_BACKLOG: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
+
+/// 启动阶段待上报日志的上限：埋点始终不初始化时也不能无限长。
+const FORWARD_BACKLOG_CAP: usize = 1000;
+
+/// 取走启动阶段待上报的日志：`(app, level, channel, message)`。
+pub fn drain_startup_backlog() -> Vec<(String, String, String, String)> {
+    FORWARD_BACKLOG
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
+
+/// 日志目录的**推测值**（初始化前也能调用）。
+///
+/// 初始化后就是真实目录；初始化前先按默认规则猜一个（`SANXIAOYAO_EVENT_DIR`
+/// 或 `%LOCALAPPDATA%\SanXiaoYao\logs`），仅用于打日志 / 展示，不能据此
+/// 判断本地兜底文件在不在——那个用 [`dir_opt`]。
 pub fn dir() -> PathBuf {
     match LOGGER.get() {
         Some(l) => l.dir.clone(),
         None => default_dir(),
     }
+}
+
+/// 日志**真的**落在哪：初始化后返回实际目录，初始化前返回 `None`。
+///
+/// 验收工具用它判断「本地兜底文件到底在不在初始化后的那个目录里」。
+pub fn dir_opt() -> Option<PathBuf> {
+    LOGGER.get().map(|l| l.dir.clone())
+}
+
+/// 目录实际可写时返回它（写一个探针文件验证），否则回退到
+/// `%LOCALAPPDATA%\SanXiaoYao\logs`，最后退到系统临时目录。
+///
+/// `init` 与「开日志文件」共用这一套判定，保证 `log_startup` 与 `init`
+/// 里算出的目录是同一个（以前各算各的，探针把日志写进一个目录、
+/// 验收却在另一个目录里找，`local_file_exists` 就假阴性了）。
+fn resolve_dir() -> PathBuf {
+    let want = default_dir();
+    if writable(&want) {
+        return want;
+    }
+    let alt = fallback_dir();
+    if writable(&alt) {
+        return alt;
+    }
+    std::env::temp_dir().join("SanXiaoYao").join("logs")
 }
 
 /// 当前日志文件路径（未初始化返回空）。
@@ -189,30 +251,21 @@ fn open_log(dir: &Path, app: &str) -> Option<(File, PathBuf)> {
 /// 初始化日志。重复调用返回已有实例。version 建议传 `env!("CARGO_PKG_VERSION")`。
 pub fn init(app: &str, version: &str) -> &'static Logger {
     LOGGER.get_or_init(|| {
-        let want = default_dir();
         // 先按 exe 同目录试；写不了就整份回退到 %LOCALAPPDATA%\SanXiaoYao\logs。
-        let mut fell_back = false;
-        let opened = if writable(&want) {
-            open_log(&want, app)
-        } else {
-            None
-        };
-        let (file, path) = match opened {
-            Some(v) => v,
-            None => {
-                fell_back = true;
-                let alt = fallback_dir();
-                open_log(&alt, app).unwrap_or_else(|| {
-                    // 两处都写不了：退到系统临时目录，至少别把程序搞崩。
-                    let tmp = std::env::temp_dir().join("SanXiaoYao").join("logs");
-                    open_log(&tmp, app).expect("日志目录完全不可用")
-                })
-            }
-        };
+        // 与 `log_startup` 用同一个 `resolve_dir`，两边算出来的目录一定一致。
+        let dir0 = resolve_dir();
+        let fell_back = dir0 != default_dir();
+        let (file, path) = open_log(&dir0, app)
+            .map(|v| (v.0, v.1))
+            .unwrap_or_else(|| {
+                // 连解析出的目录都打不开：退到系统临时目录，至少别把程序搞崩。
+                let tmp = std::env::temp_dir().join("SanXiaoYao").join("logs");
+                open_log(&tmp, app).expect("日志目录完全不可用")
+            });
         let dir = path
             .parent()
             .map(|p| p.to_path_buf())
-            .unwrap_or_else(default_dir);
+            .unwrap_or(dir0);
         let _ = MAIN_THREAD.set(std::thread::current().id());
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         let lg = Logger {
@@ -223,37 +276,101 @@ pub fn init(app: &str, version: &str) -> &'static Logger {
             level: env_level(),
         };
         // 首行就写清楚真实路径，用户打开 log 第一眼能看到。
+        // 这几行同样要上报后台（「日志全部传输」不区分是不是启动头）：
+        // 进程被强杀时，后台只剩这几行也够判断「端起来了、目录在哪」。
+        let mut header: Vec<(&str, String)> = vec![(
+            "info",
+            format!("日志文件：{}", path.display()),
+        )];
+        if fell_back {
+            header.push((
+                "warning",
+                format!("程序目录不可写，日志已改存到：{}", path.display()),
+            ));
+        }
+        header.push((
+            "info",
+            format!("启动 {} v{}，日志级别 {}", app, version, lg.level.label()),
+        ));
         {
             let mut f = lg.file.lock().expect("日志锁");
-            let _ = writeln!(f, "{} [信息] [日志] 日志文件：{}", stamp(), path.display());
-            if fell_back {
-                let _ = writeln!(
-                    f,
-                    "{} [注意] [日志] 程序目录不可写，日志已改存到：{}",
-                    stamp(),
-                    path.display()
-                );
+            for (_, msg) in &header {
+                let _ = writeln!(f, "{} [信息] [日志] {}", stamp(), msg);
             }
-            let _ = writeln!(
-                f,
-                "{} [信息] [日志] 启动 {} v{}，日志级别 {}",
-                stamp(),
-                app,
-                version,
-                lg.level.label()
-            );
             let _ = f.flush();
         }
         lg.bytes
             .store(fs::metadata(&path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+        // 初始化前暂存的启动日志（`log_startup` 写在 `init` 之前）补写进文件；
+        // 本地文件落一份，同一批再进待传队列——不丢任何一条。
+        let pending: Vec<PreLine> = PRE_INIT
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if !pending.is_empty() {
+            if let Ok(mut f) = lg.file.lock() {
+                for p in &pending {
+                    let _ = writeln!(f, "{} [{}] [{}] {}", stamp(), p.level, p.ch, p.msg);
+                }
+                let _ = f.flush();
+            }
+        }
+        // 启动头 + 暂存日志合并成一批待上报。
+        let mut forward: Vec<(String, String, String)> = Vec::new();
+        for (lv, msg) in &header {
+            forward.push(((*lv).to_string(), "日志".to_string(), msg.clone()));
+        }
+        for p in &pending {
+            let level = match p.level.as_str() {
+                "错误" => "error",
+                "注意" => "warning",
+                "调试" => "debug",
+                _ => "info",
+            };
+            forward.push((level.to_string(), p.ch.clone(), p.msg.clone()));
+        }
+        if !forward.is_empty() && forward_enabled() {
+            // 埋点可能还没初始化（三端都是先 applog::init 再 telemetry::init）：
+            // 先按「未就绪」塞进清单，再 ensure。这样两种时序都不漏——
+            // 埋点此前已起：ensure 直接返回，下面自己把清单灌进队列；
+            // 埋点此后才起：`Telemetry::start` 会收走清单进队列。
+            if let Ok(mut q) = FORWARD_BACKLOG.lock() {
+                for (lv, ch, msg) in &forward {
+                    q.push((app.to_string(), lv.clone(), ch.clone(), msg.clone()));
+                }
+            }
+            let tel = crate::telemetry::ensure(app, version);
+            let rest = drain_startup_backlog();
+            for (app_name, lv, ch, msg) in rest {
+                let entry = serde_json::json!({
+                    "app": app_name,
+                    "level": lv,
+                    "channel": ch,
+                    "message": msg,
+                    "file": lg.dir.to_string_lossy(),
+                });
+                let _ = tel.record_log(entry);
+            }
+        }
         lg
     })
 }
 
 fn write_line(level: Level, ch: &str, msg: &str) {
     let Some(l) = LOGGER.get() else {
-        // 还没初始化就写日志：只落 stderr（控制台子系统时能看到），不影响程序。
+        // 还没初始化就写日志：先落 stderr，**再暂存**，等 init 补写进文件并上报。
+        // 只暂存不丢弃：启动阶段的日志同样是排障证据。
         eprintln!("[{ch}] {msg}");
+        if let Ok(mut q) = PRE_INIT.lock() {
+            if q.len() >= PRE_INIT_CAP {
+                q.remove(0);
+            }
+            q.push(PreLine {
+                level: level.label().to_string(),
+                ch: ch.to_string(),
+                msg: msg.to_string(),
+            });
+        }
         return;
     };
     if level > l.level {
@@ -278,17 +395,42 @@ fn write_line(level: Level, ch: &str, msg: &str) {
 /// 把刚写进本地日志的这一行交给埋点模块排队上传后台。
 ///
 /// 旁路：任何失败都只吞掉（不能因为上报把日志写坏或死循环）。
-fn forward_to_backend(l: &Logger, level: Level, ch: &str, msg: &str) {
-    // 服务端进程本身不上传日志：它**就是**接收端，再往回推会自己打自己。
-    // 环境变量只读一次（每行日志都读一次 `var` 是白白的系统调用）。
+/// 这个进程要不要把日志往后台推。
+///
+/// 服务端进程本身**不**推：它**就是**接收端，再往回推会自己打自己。
+/// 环境变量只读一次（每行日志都读一次 `var` 是白白的系统调用）。
+fn forward_enabled() -> bool {
     static FORWARD_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FORWARD_OFF.get_or_init(|| std::env::var("SANXIAOYAO_DISABLE_LOG_FORWARD").is_ok()) {
+    !*FORWARD_OFF.get_or_init(|| std::env::var("SANXIAOYAO_DISABLE_LOG_FORWARD").is_ok())
+}
+
+fn forward_to_backend(l: &Logger, level: Level, ch: &str, msg: &str) {
+    if !forward_enabled() {
         return;
     }
+    // 埋点还没初始化（启动后头几十行通常落在这里）：先攒着，
+    // `telemetry::init` 会一次性收走，别让这几行从上报链里消失。
     let Some(tel) = crate::telemetry::global() else {
+        if let Ok(mut q) = FORWARD_BACKLOG.lock() {
+            if q.len() >= FORWARD_BACKLOG_CAP {
+                q.remove(0);
+            }
+            q.push((
+                l.app.clone(),
+                match level {
+                    Level::Error => "error",
+                    Level::Warn => "warning",
+                    Level::Info => "info",
+                    Level::Debug => "debug",
+                }
+                .to_string(),
+                ch.to_string(),
+                msg.to_string(),
+            ));
+        }
         return;
     };
-    let entry = serde_json::json!({
+    let mut entry = serde_json::json!({
         "app": l.app,
         "level": match level {
             Level::Error => "error",
@@ -300,6 +442,13 @@ fn forward_to_backend(l: &Logger, level: Level, ch: &str, msg: &str) {
         "message": msg,
         "file": l.dir.to_string_lossy(),
     });
+    // 这条日志属于哪次提问（有 trace 上下文时才有）：后台按 trace_id 一条线看全。
+    let tid = crate::telemetry::log_trace_id();
+    if !tid.is_empty() {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("trace_id".to_string(), serde_json::json!(tid));
+        }
+    }
     let _ = tel.record_log(entry);
 }
 

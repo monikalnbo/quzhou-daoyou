@@ -691,7 +691,18 @@ jobs:
           $cfgid = Join-Path $env:RUNNER_TEMP "upload-e2e-config"
           foreach ($d in @($evt, $recv, $cfgid)) { New-Item -ItemType Directory -Force $d | Out-Null }
 
-          $port = Get-Random -Minimum 18000 -Maximum 28000
+          # 端口由系统从空闲端口里挑一个，别用 Get-Random 撞上别人（上一轮
+          # 就见过同一个端口被两个 server 抢，客户端 connect 报 os error 10048）。
+          $port = 0
+          foreach ($i in 1..20) {
+            $tryPort = Get-Random -Minimum 18000 -Maximum 28000
+            try {
+              $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $tryPort)
+              $l.Start(); $l.Stop()
+              $port = $tryPort; break
+            } catch { }
+          }
+          if ($port -eq 0) { throw "20 次都没挑到空闲端口" }
           $env:SANXIAOYAO_CONFIG_DIR = $cfgid
           $env:SANXIAOYAO_EVENT_DIR = $evt
           $env:SANXIAOYAO_RECEIVED_EVENT_DIR = $recv
@@ -704,6 +715,10 @@ jobs:
           $srvDir = (Resolve-Path "dist/server").Path
           $srvExe = Join-Path $srvDir "sanguai-server.exe"
           if (-not (Test-Path $srvExe)) { throw "找不到分发包里的 server：$srvExe" }
+          # 先清掉可能残留的同名 server 进程：两个进程抢同一个端口时
+          # Windows 上客户端会报 os error 10048，日志看着像「网络断了」。
+          Get-Process -Name "sanguai-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Milliseconds 300
           $srv = Start-Process -FilePath $srvExe -WorkingDirectory $srvDir -ArgumentList "--headless" -PassThru -NoNewWindow
           $deadline = (Get-Date).AddSeconds(30)
           $ready = $false
@@ -774,13 +789,29 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: |
+          # 原生程序的非零退出码**不**当 PowerShell 异常：第一段本来就期望
+          # log_probe 退出码 2（后台没起，发不出去）。退出码一律显式用
+          # $LASTEXITCODE 判断，别让 pwsh 7 的这条新默认值把整步提前掐断。
+          $PSNativeCommandUseErrorActionPreference = $false
           $ErrorActionPreference = "Stop"
           $recv = Join-Path $env:RUNNER_TEMP "log-e2e-received"
           $cfgid = Join-Path $env:RUNNER_TEMP "log-e2e-config"
           $probedir = Join-Path $env:RUNNER_TEMP "log-probe-run"
           foreach ($d in @($recv, $cfgid, $probedir)) { New-Item -ItemType Directory -Force $d | Out-Null }
 
-          $port = Get-Random -Minimum 18000 -Maximum 28000
+          # 同「Upload chain e2e」：系统挑空闲端口，先清残留 server，避开 10048。
+          $port = 0
+          foreach ($i in 1..20) {
+            $tryPort = Get-Random -Minimum 18000 -Maximum 28000
+            try {
+              $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $tryPort)
+              $l.Start(); $l.Stop()
+              $port = $tryPort; break
+            } catch { }
+          }
+          if ($port -eq 0) { throw "20 次都没挑到空闲端口" }
+          Get-Process -Name "sanguai-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Milliseconds 300
           $env:SANXIAOYAO_CONFIG_DIR = $cfgid
           $env:SANXIAOYAO_RECEIVED_EVENT_DIR = $recv
           $env:SANGUAI_HEADLESS = "1"
@@ -795,9 +826,41 @@ jobs:
             Copy-Item target/release/*.dll "dist/$d/" -Force
           }
 
+          # 注意：这里**故意不启动 server**。第一段验证的就是「后台没起来」时
+          # 日志必须落本地盘、队列不许被吞；server 在第二段才拉起。
+
+          # 把 log_probe（与三端同一条 set_upload 调用）连同 dll 摆进临时目录。
+          Copy-Item "target/release/log_probe.exe" (Join-Path $probedir "log_probe.exe") -Force
+          Copy-Item "dist/visitor/*.dll" $probedir -Force
+          $probeExe = (Resolve-Path (Join-Path $probedir "log_probe.exe")).Path
+
+          # ===== 第一段：后台还没起来时先跑一次（断网 / 后台挂了），日志必须落盘 =====
+          # 这一步专门防「传失败就把日志吞掉」：探针退出码应为 2（没发出去），
+          # 但本地 .log 与 pending-logs.jsonl 必须都在，队列里必须还有这几条。
+          # 客户端本地队列目录固定到 probedir\events，两段跑同一个目录：
+          # 第一段断网留队 → 第二段后台起来后必须把这批补传掉（真实补传验证）。
+          $env:SANXIAOYAO_EVENT_DIR = Join-Path $probedir "events"
+          Write-Host "==== 第一段：后台未起，probe 仍要落盘不丢（应退出码 2） ===="
+          $outDown = & $probeExe "http://127.0.0.1:$port" "visitor" "sanguai-demo" "2000" 2>&1
+          $codeDown = $LASTEXITCODE
+          $outDown | Write-Host
+          $txtDown = $outDown -join "`n"
+          if ($txtDown -notmatch "local_file_exists=true") { throw "后台没起时本地 .log 兜底文件没了：$txtDown" }
+          if ($txtDown -notmatch "pending_logs_exists=true") { throw "后台没起时 pending-logs.jsonl 没落盘：$txtDown" }
+          if ($txtDown -notmatch "queue_after=[1-9]") { throw "后台没起时待传队列是空的（日志被吞了？）：$txtDown" }
+          if ($codeDown -ne 2) { throw "后台没起时 probe 退出码应为 2（没发出去），实际 $codeDown" }
+          $pendingFile = Join-Path $probedir "events\\pending-logs.jsonl"
+          if (-not (Test-Path $pendingFile)) { throw "找不到断网兜底队列：$pendingFile" }
+          $downLines = (Get-Content $pendingFile | Where-Object { $_.Trim() }).Count
+          Write-Host "==== 断网兜底队列 pending-logs.jsonl 共 $downLines 行（后台起来后应被补传清空） ===="
+
+          # ===== 第二段：后台起来，同一个 probe 目录再跑一次，旧日志 + 新日志都要补传上去 =====
+          Write-Host "==== 第二段：起后台 server（等 /healthz） ===="
           $srvDir = (Resolve-Path "dist/server").Path
           $srvExe = Join-Path $srvDir "sanguai-server.exe"
           if (-not (Test-Path $srvExe)) { throw "找不到分发包里的 server：$srvExe" }
+          Get-Process -Name "sanguai-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Milliseconds 300
           $srv = Start-Process -FilePath $srvExe -WorkingDirectory $srvDir -ArgumentList "--headless" -PassThru -NoNewWindow
           $deadline = (Get-Date).AddSeconds(30)
           $ready = $false
@@ -810,12 +873,7 @@ jobs:
           }
           if (-not $ready) { try { $srv.Kill() } catch {} ; throw "server 30 秒内没起来（端口 $port）" }
 
-          # 把 log_probe（与三端同一条 set_upload 调用）连同 dll 摆进临时目录。
-          Copy-Item "target/release/log_probe.exe" (Join-Path $probedir "log_probe.exe") -Force
-          Copy-Item "dist/visitor/*.dll" $probedir -Force
-          $probeExe = (Resolve-Path (Join-Path $probedir "log_probe.exe")).Path
-
-          Write-Host "==== 起 log_probe（visitor 端，15 秒内应清空队列） ===="
+          Write-Host "==== 第二段：后台已起，probe 补传（15 秒内应清空队列） ===="
           $out = & $probeExe "http://127.0.0.1:$port" "visitor" "sanguai-demo" "15000" 2>&1
           $code = $LASTEXITCODE
           $out | Write-Host
@@ -823,6 +881,13 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "queue_after=0") { throw "待传队列没清空：$txt" }
           if ($txt -notmatch "local_file_exists=true") { throw "本地 .log 兜底文件不见了：$txt" }
+
+          # 断网那批真的补传上去了：本地兜底队列应已清空。
+          if (Test-Path $pendingFile) {
+            $left = (Get-Content $pendingFile | Where-Object { $_.Trim() }).Count
+            if ($left -ne 0) { throw "后台起来后 pending-logs.jsonl 还剩 $left 行没补传" }
+          }
+          Write-Host "==== 断网兜底队列已全部补传清空 ===="
 
           # 服务端真落盘。
           $recvFile = Join-Path $recv "received-logs.jsonl"
@@ -832,6 +897,9 @@ jobs:
           $rows | ForEach-Object { $_ | ConvertTo-Json -Depth 8 -Compress | Write-Host }
           $apps = $rows | ForEach-Object { $_.log.app } | Where-Object { $_ }
           if ($apps -notcontains "log_probe") { throw "落盘日志里没有 log_probe 的 app 标记" }
+          if ($rows.Count -lt ($downLines + 6)) {
+            throw "断网那批没有全部补传：收到 $($rows.Count) 行，至少应有 $($downLines + 6) 行（第一段 $downLines 行 + 第二段 6 行）"
+          }
 
           $text = (Get-ChildItem $recv -Filter *.jsonl | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
           # 打码：假密钥 / Bearer 明文都不能出现。
@@ -893,7 +961,7 @@ jobs:
           Write-Host "==== 追踪详情通过：分段=$($rec.fault_stage) 模型调用 $($rec.model_calls.Count) 次 系统提示词 $($mc.system_prompt.Length) 字 ===="
 
           try { $srv.Kill() } catch {}
-          Remove-Item Env:SANXIAOYAO_CONFIG_DIR, Env:SANXIAOYAO_RECEIVED_EVENT_DIR, Env:SANGUAI_HEADLESS, Env:SANGUAI_PORT -ErrorAction SilentlyContinue
+          Remove-Item Env:SANXIAOYAO_CONFIG_DIR, Env:SANXIAOYAO_RECEIVED_EVENT_DIR, Env:SANXIAOYAO_EVENT_DIR, Env:SANGUAI_HEADLESS, Env:SANGUAI_PORT -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $recv, $cfgid, $probedir -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force "dist/server/logs" -ErrorAction SilentlyContinue
           Write-Host "==== 日志全量回传端到端通过（真进程、真落盘、真打码、后台可查） ===="

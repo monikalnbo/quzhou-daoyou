@@ -163,6 +163,9 @@ impl AdminRoutingGateway {
             ],
             "temperature": 0.7
         });
+        // 原始请求原文：不含 Authorization 头（密钥根本不进这里），
+        // 与真正发出去的 body 一致，落库前还会过一遍打码。
+        let raw_request = serde_json::to_string(&body).unwrap_or_default();
         let resp = agent
             .post(&url)
             .set("Authorization", &format!("Bearer {}", src.api_key))
@@ -171,13 +174,17 @@ impl AdminRoutingGateway {
         match resp {
             Ok(r) => {
                 let status = r.status();
-                let v: serde_json::Value = match r.into_json() {
+                // 先拿原始响应文本，再解析 —— 解析失败时也能把原文留给后台看。
+                let raw_text = r.into_string().unwrap_or_default();
+                let v: serde_json::Value = match serde_json::from_str(&raw_text) {
                     Ok(v) => v,
                     Err(e) => {
                         return (
                             Err((format!("响应解析失败：{e}"), status)),
                             CallSample {
                                 http_status: status,
+                                raw_request,
+                                raw_response: cap_raw(raw_text),
                                 ..Default::default()
                             },
                         )
@@ -186,6 +193,8 @@ impl AdminRoutingGateway {
                 let mut sample = CallSample {
                     http_status: status,
                     usage: v.get("usage").filter(|u| !u.is_null()).cloned(),
+                    raw_request,
+                    raw_response: cap_raw(raw_text),
                     ..Default::default()
                 };
                 // reasoning / thinking：不同服务字段名不一样，按优先级找。
@@ -226,16 +235,34 @@ impl AdminRoutingGateway {
                     Err((format!("HTTP {code}：{brief}"), code)),
                     CallSample {
                         http_status: code,
+                        raw_request,
+                        raw_response: cap_raw(text),
                         ..Default::default()
                     },
                 )
             }
             Err(e) => (
                 Err((format!("网络错误：{e}"), 0)),
-                CallSample::default(),
+                // 网络层就断了：响应体为空，但请求原文要留住（能看清发没发出去）。
+                CallSample {
+                    raw_request,
+                    raw_response: format!("网络错误：{e}"),
+                    ..Default::default()
+                },
             ),
         }
     }
+}
+
+/// 原始请求 / 响应体积上限：正常回复几 KB，异常时也别把追踪库撑爆。
+fn cap_raw(s: String) -> String {
+    const MAX: usize = 20_000;
+    if s.chars().count() <= MAX {
+        return s;
+    }
+    let mut out: String = s.chars().take(MAX).collect();
+    out.push_str("…（已截断）");
+    out
 }
 
 /// 一次模型调用的原始采集数据（拼 `ModelCall` 用）。
@@ -245,6 +272,10 @@ struct CallSample {
     usage: Option<serde_json::Value>,
     reasoning: crate::trace::Reasoning,
     raw_answer: String,
+    /// 实际发出的请求体 JSON 原文（脱敏前；落库前统一打码）。
+    raw_request: String,
+    /// 模型返回的响应体 JSON 原文（HTTP 报错时是错误响应体）。
+    raw_response: String,
 }
 
 /// system 提示词版本号：内容哈希前 12 位（判断「是不是人设/提示词改过」）。
@@ -533,6 +564,8 @@ impl AiGateway for AdminRoutingGateway {
             c.usage = sample.usage;
             c.reasoning = sample.reasoning;
             c.answer = sample.raw_answer;
+            c.raw_request = cap_raw(sample.raw_request);
+            c.raw_response = sample.raw_response;
             if !ok {
                 c.error = last_err;
             }

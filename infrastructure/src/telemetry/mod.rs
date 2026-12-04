@@ -52,6 +52,44 @@ pub const DIR_ENV: &str = sink::DIR_ENV;
 /// 匿名标识文件名。
 pub const IDENTITY_FILE: &str = "pseudo_id.txt";
 
+/// 运行日志补传队列的磁盘路径（与内部队列指向同一个文件）。
+///
+/// 端上自检 / 验收工具用它回答「断网时日志到底落在哪」。
+pub fn pending_logs_path() -> PathBuf {
+    sink::default_dir().join(PENDING_LOGS_FILE)
+}
+
+thread_local! {
+    /// 当前线程正在处理的那次提问的 trace_id（可空）。
+    ///
+    /// 服务端在 `/v1/chat` 的阻塞任务里设置它，运行日志自动带上 trace_id，
+    /// 后台就能按 trace_id 把「这条提问的日志」和「这条提问的追踪」串成一根线，
+    /// 不用靠时间戳猜。三端（visitor/merchant/support）本来就在同一进程里调
+    /// 模型，也可以自行 `set_log_trace_id` 把本机日志挂到 trace 上。
+    static LOG_TRACE_ID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// 设置 / 清空当前线程的运行日志 trace_id（传空串 = 清空）。
+///
+/// 旁路能力：只在日志条目里多加一个字段，不改任何业务逻辑。
+pub fn set_log_trace_id(id: &str) {
+    LOG_TRACE_ID.with(|c| {
+        let mut s = c.borrow_mut();
+        s.clear();
+        s.push_str(id);
+    });
+}
+
+/// 当前线程的日志 trace_id（没设置则为空串）。
+pub fn log_trace_id() -> String {
+    LOG_TRACE_ID.with(|c| c.borrow().clone())
+}
+
+/// 客户端追踪补传队列的磁盘路径。
+pub fn pending_traces_path() -> PathBuf {
+    sink::default_dir().join(PENDING_TRACES_FILE)
+}
+
 /// 上报统计（额外于落盘计数）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UploadStats {
@@ -75,6 +113,9 @@ struct Inner {
     /// 已发生的「一轮对话」数（session_end 用）。
     rounds: u64,
     last_role: String,
+    /// 最近一次日志「真发成功」的条数：推演工具（`log_probe`）据此判断
+    /// 「队列是不是再也推不动了」，不必只靠等服务窗口到点。
+    log_sent_events: u64,
 }
 
 /// 埋点门面。全局唯一，由 [`init`] 创建。
@@ -96,6 +137,14 @@ static GLOBAL: OnceLock<Arc<Telemetry>> = OnceLock::new();
 /// 初始化（幂等）：第一次调用决定 site / version，之后原样返回。
 pub fn init(site: &str, version: &str) -> &'static Telemetry {
     GLOBAL.get_or_init(|| Telemetry::start(site, version))
+}
+
+/// 必取埋点：调用方明确要求「这一步不能没有埋点」（如启动日志补写）。
+///
+/// 未初始化时按默认身份初始化一次——比静默丢日志强；埋点自己的失败仍是
+/// 旁路，不影响主流程。
+pub fn ensure(site: &str, version: &str) -> &'static Telemetry {
+    init(site, version)
 }
 
 /// 已初始化则返回，用于「没有 UI 也能记一笔」的场景。
@@ -190,11 +239,36 @@ impl Telemetry {
                 stats: UploadStats::default(),
                 rounds: 0,
                 last_role: String::new(),
+                log_sent_events: 0,
             }),
             notify: tx,
             notify_rx: Mutex::new(Some(rx)),
             shutdown_flag: AtomicU64::new(0),
         });
+        // 启动阶段的日志（`applog::init` 早于埋点初始化）在这里补进待传队列：
+        // 攒着是为了「后台也能看到刚启动这几行」，不是为了丢。
+        let backlog = crate::applog::drain_startup_backlog();
+        if !backlog.is_empty() {
+            let lines: Vec<String> = backlog
+                .into_iter()
+                .filter_map(|(app, level, channel, message)| {
+                    let entry = serde_json::json!({
+                        "app": app,
+                        "level": level,
+                        "channel": channel,
+                        "message": message,
+                        "site": arc.site,
+                        "app_version": arc.app_version,
+                        "session_id": arc.session_id,
+                        "ts": now_ms(),
+                    });
+                    serde_json::to_string(&redact::redact_value(&entry)).ok()
+                })
+                .collect();
+            if let Ok(mut g) = arc.inner.lock() {
+                let _ = g.log_queue.push_capped(&lines, MAX_LOGS);
+            }
+        }
         let weak: Weak<Telemetry> = Arc::downgrade(&arc);
         std::thread::Builder::new()
             .name("telemetry-uploader".to_string())
@@ -390,9 +464,24 @@ impl Telemetry {
         Ok(())
     }
 
-    /// 待补传的运行日志条数。
+    /// 累计「真发成功」的日志条数；连续不变 = 队列推不动（后台没起 / 网络断）。
+    pub fn logs_sent_total(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|g| g.log_sent_events)
+            .unwrap_or(0)
+    }
+
+    /// 待补传的运行日志条数（= 磁盘队列里还没发成功的行数）。
+    ///
+    /// 用户硬要求「日志不许静默丢」在界面上的体现：这个数字归零，= 每一条
+    /// 都真的被后台收下了。因为补传是「先 peek 发、成功才 drop_front」，
+    /// 进程半路被强杀时这个数不会先归零再丢数据。
     pub fn pending_logs_len(&self) -> usize {
-        self.inner.lock().map(|g| g.log_queue.len()).unwrap_or(0)
+        self.inner
+            .lock()
+            .map(|g| g.log_queue.len())
+            .unwrap_or(0)
     }
 
     /// 待补传的追踪条数（本地队列里的行数，含还没发出去的）。
@@ -516,29 +605,36 @@ impl Telemetry {
         }
     }
 
-    /// 补传运行日志：按批发，失败整批退回队列（顺序不乱、一条不丢）。
+    /// 补传运行日志：按批发，**发成功才从磁盘队列移走**（顺序不乱、一条不丢）。
     ///
     /// 一轮唤醒把能发的都发掉（一次最多 `max_batch` 条），失败立即停手等下一拍。
+    ///
+    /// 两个细节都是用户「不许静默丢」那条硬要求逼出来的：
+    /// * 发的这一批在发出前只 `peek` 不 `take`：进程中途被强杀，这一批仍在
+    ///   `pending-logs.jsonl` 里，下次启动继续补；
+    /// * `drop_front` 先 Compact 再 rename，**写不进去就不移**——宁可下一拍
+    ///   重复发一次（服务端能容忍重复），也不能在「发送成功、落盘失败」的
+    ///   窗口里把日志从磁盘上抹掉。
     fn flush_logs(&self, cfg: &UploadConfig, retries: bool) {
         loop {
             let batch = {
                 let Ok(g) = self.inner.lock() else { return };
-                let take = cfg.max_batch.min(g.log_queue.len());
-                if take == 0 {
-                    return;
-                }
-                let lines = g.log_queue.take(take);
+                let lines = g.log_queue.peek(cfg.max_batch);
                 if lines.is_empty() {
                     return;
                 }
                 lines
             };
+            let total = batch.len();
             let rows: Vec<serde_json::Value> = batch
                 .iter()
                 .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
                 .collect();
             if rows.is_empty() {
-                // 全是坏行：丢掉，别卡住后面的日志。
+                // 全是坏行：移走，别卡住后面的日志。
+                if let Ok(g) = self.inner.lock() {
+                    let _ = g.log_queue.drop_front(total);
+                }
                 crate::applog::warn("日志上报", "运行日志队列里全是无法解析的行，已跳过");
                 continue;
             }
@@ -548,17 +644,29 @@ impl Telemetry {
                 uploader::send_log_batch(cfg, &rows)
             };
             if let Err(e) = res {
-                // 发送失败：这批原样退回队头（`push` 是追加，队列顺序仍以行为准）。
-                let _ = self
-                    .inner
-                    .lock()
-                    .map(|g| g.log_queue.push(&batch))
-                    .ok();
+                // 发送失败：这批一直在磁盘上没动过，什么都不用做，下一拍原样重发。
                 crate::applog::warn(
                     "日志上报",
-                    format!("运行日志补传失败，{} 条已留队：{e}", batch.len()),
+                    format!("运行日志补传失败，{total} 条已留队：{e}"),
                 );
                 return;
+            }
+            // 发成功：只移走真正发出去的那些行（坏行也一并移走，避免永远卡队头）。
+            let removed = {
+                let Ok(g) = self.inner.lock() else { return };
+                g.log_queue.drop_front(total)
+            };
+            if !removed {
+                // 服务端已收下，但本地队列没改掉（磁盘满 / 权限）：下一拍会重发
+                // 这一批。重复好过丢——后台按行内容去重是幂等的。
+                crate::applog::warn(
+                    "日志上报",
+                    format!("运行日志已发出，但本地队列落盘失败，{total} 条下一拍重发"),
+                );
+                return;
+            }
+            if let Ok(mut g) = self.inner.lock() {
+                g.log_sent_events += total as u64;
             }
         }
     }
@@ -654,6 +762,37 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn pending_queue_peek_does_not_consume_and_drop_front_is_exact() {
+        let dir = tmpdir("peek");
+        let q = PendingQueue::new_named(&dir, "pending-logs.jsonl");
+        q.push(&["a".to_string(), "b".to_string(), "c".to_string()])
+            .unwrap();
+        // peek 只看不动：模拟「发到一半进程挂了」，这一批必须还在磁盘上。
+        assert_eq!(q.peek(2), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(q.len(), 3, "peek 不能把队列内容吃掉");
+        assert_eq!(q.peek(100).len(), 3);
+        // 只有发成功才 drop_front，且只移走真正发出去的那部分。
+        assert!(q.drop_front(2), "正常落盘应成功");
+        assert_eq!(q.peek(10), vec!["c".to_string()]);
+        assert!(q.drop_front(5), "超过剩余条数：按实际清空（幂等）");
+        assert_eq!(q.len(), 0);
+        assert!(!q.path().exists(), "队列清空后文件应删掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_trace_id_is_thread_local_and_clearable() {
+        set_log_trace_id("t-abc");
+        assert_eq!(log_trace_id(), "t-abc");
+        set_log_trace_id("");
+        assert!(log_trace_id().is_empty());
+        // 另一个线程不受影响（否则日志会把 trace_id 串到别的请求上）。
+        set_log_trace_id("t-main");
+        let other = std::thread::spawn(log_trace_id).join().unwrap();
+        assert!(other.is_empty(), "trace_id 必须是线程局部的，实际 {other}");
     }
 
     #[test]

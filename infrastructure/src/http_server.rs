@@ -559,6 +559,10 @@ async fn chat(
     }
     let services = st.services.clone();
     // 服务端也记一条：上下文 / 角色 / 字数 / 原话（不记设备 id 等标识）。
+    // 带上 trace_id：后台能把这条日志与同一次提问的追踪串起来。
+    // 只在这一行日志前后临时挂上 / 还原，别把这根线程后面的别的请求串上。
+    let prev_tid = crate::telemetry::log_trace_id();
+    crate::telemetry::set_log_trace_id(&trace_id);
     crate::applog::info(
         "对话",
         format!(
@@ -569,6 +573,7 @@ async fn chat(
             message
         ),
     );
+    crate::telemetry::set_log_trace_id(&prev_tid);
     // 追踪要用的字段先拷出来（spawn_blocking 会移动 req）。
     let trace_ctx = crate::trace::TraceCtx {
         trace_id: trace_id.clone(),
@@ -587,6 +592,8 @@ async fn chat(
         // 在这个阻塞线程里开追踪上下文；应用层与网关都不改签名，
         // 网关读线程局部上下文把每次模型调用明细挂在同一 trace 上。
         crate::trace::trace_begin(trace_ctx.clone());
+        // 同一线程上写的运行日志（模型调用失败 / 兜底等）也带上这个 trace_id。
+        crate::telemetry::set_log_trace_id(&trace_ctx.trace_id);
         let out = run_chat(services, req, message);
         let (ctx, calls) = crate::trace::trace_finish();
         if let Some(ctx) = ctx {
@@ -616,27 +623,45 @@ async fn chat(
                 }
             }
         }
+        // 阻塞线程会被复用：用完清掉，别让这一次提问的 trace_id 串到
+        // 同一线程上后面别的任务写的日志里。
+        crate::telemetry::set_log_trace_id("");
         out
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败：{e}")))
     .and_then(|r| r)
-    .inspect(|r| {
-        crate::applog::info(
-            "对话",
-            format!(
-                "回答返回 字数={} 来源={} 用时={}ms",
-                r.answer.chars().count(),
-                r.source,
-                t0.elapsed().as_millis()
-            ),
-        );
+    .inspect({
+        let tid = trace_id.clone();
+        move |r| {
+            // 这两个回调跑在 tokio 工作线程上，而且任务可能换线程poll：
+            // 先临时挂 trace_id 写日志，写完还原成原来的值（通常是空），
+            // 既不丢这一行的 trace_id，也不会串到同线程别的请求上。
+            let prev = crate::telemetry::log_trace_id();
+            crate::telemetry::set_log_trace_id(&tid);
+            crate::applog::info(
+                "对话",
+                format!(
+                    "回答返回 字数={} 来源={} 用时={}ms",
+                    r.answer.chars().count(),
+                    r.source,
+                    t0.elapsed().as_millis()
+                ),
+            );
+            crate::telemetry::set_log_trace_id(&prev);
+        }
     })
-    .inspect_err(|(code, msg)| {
-        crate::applog::error(
-            "对话",
-            format!("回答失败 HTTP {}：{}（{}ms）", code.as_u16(), msg, t0.elapsed().as_millis()),
-        );
+    .inspect_err({
+        let tid = trace_id.clone();
+        move |(code, msg)| {
+            let prev = crate::telemetry::log_trace_id();
+            crate::telemetry::set_log_trace_id(&tid);
+            crate::applog::error(
+                "对话",
+                format!("回答失败 HTTP {}：{}（{}ms）", code.as_u16(), msg, t0.elapsed().as_millis()),
+            );
+            crate::telemetry::set_log_trace_id(&prev);
+        }
     })
     .map(|j| {
         // 把 trace_id 回给客户端：客户端可带在同一次提问的后续事件里，

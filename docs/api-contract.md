@@ -165,7 +165,7 @@
 | GET | `/admin/traces?trace_id=&session_id=&merchant_id=&client=&monster=&model=&failed=&since_ms=&until_ms=&level=&archive=&limit=` | **需管理员/客服 token**：全链路追踪列表（摘要，最新优先；`level` = 只看该级别及以上，`archive=1` = 连归档一起查） | `{items, count, stats}` |
 | GET | `/admin/traces/export?…同筛选…` | **需管理员 token**：按筛选导出 JSONL 文本 | `{filename, count, jsonl}` |
 | POST | `/admin/traces/prune` | **需管理员 token**：立刻跑一轮归档清理，返回本轮报告（清了多少条 / 留了多少条 / 切点 / 归档体积） | `{report, stats}` |
-| GET | `/admin/logs?app=&level=&q=&since_ms=&until_ms=&limit=` | **需管理员/客服 token**：客户端回传的运行日志（最新优先；`level` = 只看该级别及以上） | `{items, count, scanned, stored_path}` |
+| GET | `/admin/logs?app=&level=&q=&trace_id=&since_ms=&until_ms=&limit=` | **需管理员/客服 token**：客户端回传的运行日志（最新优先；`level` = 只看该级别及以上；`trace_id` = 只看某一次提问） | `{items, count, scanned, stored_path}` |
 | GET | `/admin/traces/{trace_id}` | **需管理员/客服 token**：一条完整 trace（问题 / 思考 / 回答 / 耗时 / 报错 / 级别） | `TraceRecord` |
 
 `TraceRecord.level` 取值 `debug` / `info` / `warning` / `error`，写入时按记录事实定死：
@@ -312,6 +312,9 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 - `channel`：写日志的模块（如 `模型调用`、`追踪`、`上报`），方便在后台按频道筛。
 - `message`：正文，**不截断**；用户问题与模型返回的原文会在这里出现（要求看
   故障原文），只对密钥 / 手机号等做打码，规则见下文「打码字段」。
+- `trace_id`（可选）：这条日志属于哪次提问。服务端处理 `/v1/chat` 时给自己那条
+  提问日志自动打上，后台就能按 `trace_id` 把「这条提问的日志」和「这条提问的追踪」
+  串成一根线；不在这条链路上的普通日志不带该字段。
 
 响应：
 
@@ -321,6 +324,13 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 
 落盘失败返回 `500`（客户端把这一批留在 `pending-logs.jsonl` 里，网络恢复后按
 1/2/4/8/16 秒退避重传，**不因为传不上去就吞日志**）。请求体不是合法 JSON → `400`。
+
+**客户端队列语义（磁盘优先，发成功才出队）**：每条日志先落
+`pending-logs.jsonl`（与 `pending-events.jsonl` 同目录，`SANXIAOYAO_EVENT_DIR` 可改），
+后台回 `code=0` 才从队头移走。网络中断 / 后台没起来 / 进程被杀，这批日志**原样留在
+磁盘上**，下一次启动或补传线程（每 30 秒一拍）继续发；只有真的传成功才出队，不存在
+「发送途中丢一批」的窗口。超上限（20000 行）时丢最旧的，且**先落盘再丢**。
+本地 `.log` 文件同时照写一份（用户自己也能看），两处冗余。
 
 每行落盘格式：
 
@@ -335,11 +345,17 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 | `app` | 只看某个端：`visitor` / `merchant` / `support` / `server` |
 | `level` | 最低级别，只看该级别及以上（`warning` = warning + error） |
 | `q` | 关键字，匹配频道 / 正文 / 端 |
+| `trace_id` | 只看某一次提问的日志（与 `/admin/traces/{trace_id}` 的 id 同一个） |
 | `since_ms` / `until_ms` | 时间范围（UTC 毫秒，含端点） |
 | `limit` | 最多返回多少条（默认 500，上限 5000） |
 
+后台界面「日志 / 轨迹」页同样是这几个筛选项（端 / trace_id / 关键字 / 最低级别），
+点任意一行展开详情：日志正文、`trace_id`、「只看这次提问的日志」按钮，以及该行的
+**完整原文 JSON**。模型侧的**原始请求 / 原始响应**在「全链路追踪」详情里每条模型调用
+下按「原始请求（JSON，密钥已打码）」「原始响应（JSON，密钥已打码）」折叠展示。
+
 返回 `{items, count, scanned, stored_path}`，每条 item 是
-`{ts, received_ms, app, level, channel, message, session_id, request_id}`。
+`{ts, received_ms, app, level, channel, message, session_id, request_id, trace_id?}`。
 后台界面「日志 / 轨迹」用的就是这个函数（`admin_api::query_received_logs`），
 界面和接口看到的完全一样。
 

@@ -508,6 +508,9 @@ impl MerchantApp {
             let t0 = std::time::Instant::now();
             // 全链路追踪（旁路）：与服务端同一个 trace_id，商家端只补客户端观感。
             let trace = client_trace::start("merchant", "shop", &id, &monster, &text, "");
+            // 旁路：这个工作线程之后写的日志都挂到本次 trace_id 上（后台按 trace_id
+            // 把「端发起 → 后台 → 模型 → 回答」串成一根线），不改界面逻辑。
+            client_trace::bind_thread(&trace.trace_id);
             let resp = client
                 .chat_with_trace(
                     &ChatRequest {

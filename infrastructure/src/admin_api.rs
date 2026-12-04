@@ -265,7 +265,8 @@ async fn admin_traces_config_put(
 /// `GET /admin/logs`：客户端回传的运行日志（`received-logs.jsonl`）。
 ///
 /// 筛选：`app`（哪个端）、`level`（最低级别，含更严重的）、`q`（关键字，匹配
-/// 频道 / 正文）、`since_ms` / `until_ms`、`limit`（默认 500，最新优先）。
+/// 频道 / 正文）或 `trace_id`（只看某一次提问）、`since_ms` / `until_ms`、
+/// `limit`（默认 500，最新优先）。
 /// 一行对应客户端写的一条日志，`received_ms` 是服务端收到的时刻。
 async fn admin_logs_list(State(_st): State<ServerState>, uri: axum::http::Uri) -> Response {
     let mut f = ReceivedLogQuery::default();
@@ -275,6 +276,7 @@ async fn admin_logs_list(State(_st): State<ServerState>, uri: axum::http::Uri) -
                 "app" | "client" => f.app = v,
                 "level" | "min_level" => f.min_level = v,
                 "q" | "kw" => f.q = v,
+                "trace_id" => f.trace_id = v,
                 "since_ms" => f.since_ms = v.parse().ok(),
                 "until_ms" => f.until_ms = v.parse().ok(),
                 "limit" => {
@@ -298,6 +300,8 @@ pub struct ReceivedLogQuery {
     pub min_level: String,
     /// 关键字（匹配频道 / 正文 / 端）。
     pub q: String,
+    /// 只查某一次提问的日志（把端侧日志与同一条 trace 串起来）；空 = 全部。
+    pub trace_id: String,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
     /// 最多返回多少条（默认 500，上限 5000）。
@@ -311,6 +315,7 @@ pub fn query_received_logs(f: &ReceivedLogQuery) -> serde_json::Value {
     let app = f.app.trim();
     let min_level = f.min_level.trim();
     let q = f.q.trim();
+    let tid = f.trace_id.trim();
     let limit = if f.limit == 0 { 500 } else { f.limit.min(5000) };
     let since_ms = f.since_ms;
     let until_ms = f.until_ms;
@@ -343,6 +348,10 @@ pub fn query_received_logs(f: &ReceivedLogQuery) -> serde_json::Value {
         let received = row.get("received_ms").and_then(|v| v.as_i64()).unwrap_or(0);
         let ts = log.get("ts").and_then(|v| v.as_i64()).unwrap_or(received);
         if !app.is_empty() && app_v != app {
+            continue;
+        }
+        // 按 trace_id 精确筛：同一次提问从端到后台的所有日志一条线拉出来。
+        if !tid.is_empty() && log.get("trace_id").and_then(|v| v.as_str()).unwrap_or("") != tid {
             continue;
         }
         if !min_level.is_empty() && rank(lvl) < floor {
@@ -378,6 +387,7 @@ pub fn query_received_logs(f: &ReceivedLogQuery) -> serde_json::Value {
             "channel": log.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
             "message": log.get("message").and_then(|v| v.as_str()).unwrap_or(""),
             "session_id": log.get("session_id").and_then(|v| v.as_str()).unwrap_or(""),
+            "trace_id": log.get("trace_id").and_then(|v| v.as_str()).unwrap_or(""),
             "request_id": row.get("request_id").and_then(|v| v.as_str()).unwrap_or(""),
         }));
         if items.len() >= limit {

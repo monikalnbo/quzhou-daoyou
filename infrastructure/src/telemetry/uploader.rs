@@ -301,6 +301,55 @@ impl PendingQueue {
         std::fs::rename(&tmp, &self.path)
     }
 
+    /// 只读看队头最多 `max` 条（**不删**）。
+    ///
+    /// 给「发成功才出队」用：网络请求期间这个文件要一直保留整批，进程被
+    /// 强杀 / 掉电也不会丢；发成功后再用 [`Self::drop_front`] 精确移走。
+    /// 以前 `take` 是先移除再发，发到一半进程挂了，这一批就从磁盘上消失了——
+    /// 违反用户「不许因为传输失败就把日志吞掉」的硬要求。
+    pub fn peek(&self, max: usize) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(max)
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// 发成功后从队头移走 `n` 行；文件里不足就按实际清空（幂等）。
+    ///
+    /// 返回「队列确实改掉了」。写临时文件或改名失败时返回 `false` 且原文件
+    /// 保持不动——调用方据此继续把这批算在待补传里，宁可重发也不丢。
+    pub fn drop_front(&self, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            // 文件不存在 = 本来就没有待补传，算成功。
+            return true;
+        };
+        let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let rest: Vec<&str> = all.iter().skip(n).cloned().collect();
+        if rest.is_empty() {
+            return match std::fs::remove_file(&self.path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+        }
+        let tmp = self.path.with_extension("jsonl.tmp");
+        if std::fs::write(&tmp, rest.join("\n") + "\n").is_err() {
+            return false;
+        }
+        if std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
     /// 取最多 `max` 条并清空文件（先读后清，失败保持原样）。
     pub fn take(&self, max: usize) -> Vec<String> {
         let Ok(text) = std::fs::read_to_string(&self.path) else {

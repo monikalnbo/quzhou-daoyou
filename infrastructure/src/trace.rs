@@ -331,6 +331,11 @@ pub struct ModelCall {
     pub answer: String,
     /// reasoning / thinking。
     pub reasoning: Reasoning,
+    /// 实际发出的原始请求体（JSON 原文，密钥在上报前已打码）。
+    /// 排查「到底发的是什么」直接看这里，不用再拼字段。
+    pub raw_request: String,
+    /// 模型返回的原始响应体（JSON 原文；HTTP 报错时是错误响应体）。
+    pub raw_response: String,
 }
 
 /// 一条完整 trace（一次提问）。
@@ -1684,6 +1689,9 @@ fn redact_record(mut rec: TraceRecord) -> TraceRecord {
         c.error = rt(&c.error);
         c.base_url = rt(&c.base_url);
         c.reasoning.text = rt(&c.reasoning.text);
+        // 原始请求 / 响应也走同一套打码（密钥 / Bearer / 手机号等一律不落明文）。
+        c.raw_request = rt(&c.raw_request);
+        c.raw_response = rt(&c.raw_response);
     }
     rec
 }

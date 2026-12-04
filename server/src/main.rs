@@ -73,6 +73,10 @@ fn build_stores() -> (
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 后台是日志的**接收方**：本机日志一律不上行，免得自己喂自己。
+    // 必须在 `applog::init` 之前设好——启动头那几行也是本地日志，
+    // 设晚了它们会进「待上报」清单（虽然没人取，仍是白占内存）。
+    std::env::set_var("SANXIAOYAO_DISABLE_LOG_FORWARD", "1");
     // 日志自检（CI 用）：只落文件，不开窗口。
     if std::env::var("SANXIAOYAO_LOG_SELFTEST").as_deref() == Ok("1") {
         applog::init("server", env!("CARGO_PKG_VERSION"));
@@ -86,8 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = sanguai_infrastructure::http_server::resolve_addr();
     applog::info("启动", format!("监听地址：{addr}"));
     // 埋点（旁路）：后台自己只落本地，不做上报（默认关，保持零外呼）。
-    // 同理，后台是日志的接收方，不再把本机日志回推给自己（避免自喂环路）。
-    std::env::set_var("SANXIAOYAO_DISABLE_LOG_FORWARD", "1");
+    // 「不回推自己」的环境变量已在 main 开头设好。
     telemetry::init("server", env!("CARGO_PKG_VERSION"));
     telemetry::track(EventProps::AppStart(AppStartProps {
         site: "server".to_string(),
@@ -306,10 +309,14 @@ struct AdminApp {
     rl_app: String,
     rl_min_level: String,
     rl_q: String,
+    /// 只看某一次提问的日志（与「全链路追踪」里的 trace_id 同一个）。
+    rl_trace_id: String,
     rl_limit: usize,
     rl_rows: Vec<serde_json::Value>,
     rl_status: String,
     rl_stored_path: String,
+    /// 选中的那条日志原文（详情面板：原始请求 / 原始响应 / trace_id 都在这里）。
+    rl_selected: Option<serde_json::Value>,
 }
 
 impl AdminApp {
@@ -384,10 +391,12 @@ impl AdminApp {
             rl_app: String::new(),
             rl_min_level: "全部".to_string(),
             rl_q: String::new(),
+            rl_trace_id: String::new(),
             rl_limit: 500,
             rl_rows: Vec::new(),
             rl_status: String::new(),
             rl_stored_path: String::new(),
+            rl_selected: None,
         }
     }
 
@@ -1797,6 +1806,17 @@ impl AdminApp {
                             .color(kit::C_GREY),
                     );
                 }
+                // 原始请求 / 原始响应原文（密钥已打码）：后台直接看到实际发出去 / 收回来的 JSON。
+                if !c.raw_request.is_empty() {
+                    ui.collapsing("原始请求（JSON，密钥已打码）", |ui| {
+                        ui.label(RichText::new(&c.raw_request).size(11.5).monospace());
+                    });
+                }
+                if !c.raw_response.is_empty() {
+                    ui.collapsing("原始响应（JSON，密钥已打码）", |ui| {
+                        ui.label(RichText::new(&c.raw_response).size(11.5).monospace());
+                    });
+                }
                 if !c.ok {
                     ui.label(RichText::new(format!("调用失败：{}", c.error)).size(12.0).color(red));
                 }
@@ -1897,6 +1917,8 @@ impl AdminApp {
                         ui.selectable_value(&mut self.rl_app, a.to_string(), a);
                     }
                 });
+            kit::form_label(ui, "trace_id（只看某一次提问）");
+            kit::form_input(ui, &mut self.rl_trace_id, "留空 = 全部；可粘贴「全链路追踪」里的 trace_id", fw);
             kit::form_label(ui, "关键字（频道 / 正文）");
             kit::form_input(ui, &mut self.rl_q, "例如 超时 / 401 / 模型调用", fw);
             ui.horizontal(|ui| {
@@ -1943,19 +1965,77 @@ impl AdminApp {
                 let channel = row.get("channel").and_then(|v| v.as_str()).unwrap_or("");
                 let msg = row.get("message").and_then(|v| v.as_str()).unwrap_or("");
                 let ts = row.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                let tid = row.get("trace_id").and_then(|v| v.as_str()).unwrap_or("");
                 let color = match level {
                     "error" | "critical" | "fatal" => red,
                     "warning" | "warn" => orange,
                     _ => kit::C_GREY,
                 };
-                ui.label(
-                    RichText::new(format!("[{level}] {} · {app} · {channel}\n{msg}", ms_to_local(&ts)))
-                        .size(12.0)
-                        .color(color),
-                );
+                let head = if tid.is_empty() {
+                    format!("[{level}] {} · {app} · {channel}", ms_to_local(&ts))
+                } else {
+                    format!("[{level}] {} · {app} · {channel} · trace {tid}", ms_to_local(&ts))
+                };
+                // 点一行 → 详情面板（原始请求 / 原始响应原文，排查直接看）。
+                let selected = ui
+                    .selectable_label(false, RichText::new(format!("{head}\n{msg}")).size(12.0).color(color))
+                    .clicked();
+                if selected {
+                    self.rl_selected = Some(row.clone());
+                }
                 ui.add_space(2.0);
             }
         });
+
+        // 详情面板：这条日志的完整原文（含原始请求 / 原始响应）。
+        if let Some(sel) = self.rl_selected.clone() {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let app = sel.get("app").and_then(|v| v.as_str()).unwrap_or("?");
+                let level = sel.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+                let channel = sel.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                let ts = sel.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                ui.label(
+                    RichText::new(format!("日志详情 · [{level}] {app} · {channel} · {}", ms_to_local(&ts)))
+                        .size(15.0)
+                        .strong()
+                        .color(kit::C_TEAL),
+                );
+                let tid = sel.get("trace_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !tid.is_empty() {
+                    ui.label(RichText::new(format!("trace_id：{tid}")).size(12.0).color(kit::C_GREY));
+                    if kit::primary_button(ui, "只看这次提问的日志", kit::C_TEAL).clicked() {
+                        self.rl_trace_id = tid.to_string();
+                        self.do_run_logs_query();
+                    }
+                }
+                if let Some(m) = sel.get("message").and_then(|v| v.as_str()) {
+                    ui.add_space(4.0);
+                    ui.collapsing("日志正文", |ui| {
+                        ui.label(RichText::new(m).size(12.0));
+                    });
+                }
+                // 原始请求 / 原始响应：模型调用明细里原样留着，后台直接看。
+                for (title, field) in [("原始请求", "raw_request"), ("原始响应", "raw_response")] {
+                    if let Some(raw) = sel.get(field).and_then(|v| v.as_str()) {
+                        if !raw.trim().is_empty() {
+                            ui.collapsing(title, |ui| {
+                                ui.label(RichText::new(raw).size(12.0));
+                            });
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                ui.collapsing("完整原文（JSON）", |ui| {
+                    let pretty =
+                        serde_json::to_string_pretty(&sel).unwrap_or_else(|_| sel.to_string());
+                    ui.label(RichText::new(pretty).size(11.5).monospace());
+                });
+                if kit::primary_button(ui, "收起详情", kit::C_GREY).clicked() {
+                    self.rl_selected = None;
+                }
+            });
+        }
     }
 
     fn do_run_logs_query(&mut self) {
@@ -1968,6 +2048,7 @@ impl AdminApp {
             app: self.rl_app.clone(),
             min_level,
             q: self.rl_q.clone(),
+            trace_id: self.rl_trace_id.clone(),
             since_ms: None,
             until_ms: None,
             limit: self.rl_limit,
@@ -1986,6 +2067,8 @@ impl AdminApp {
         let count = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
         let scanned = v.get("scanned").and_then(|x| x.as_u64()).unwrap_or(0);
         self.rl_status = format!("查到 {count} 条（回看 {scanned} 行）");
+        // 上次选中的那条不在新结果里就收起详情，避免看着跟列表对不上。
+        self.rl_selected = None;
     }
 
     fn view_logs(&mut self, ui: &mut egui::Ui) {        kit::header(ui, "咨询记录", "今天每一次提问都在这里", "平台上下文");

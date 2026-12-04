@@ -33,9 +33,15 @@ fn main() {
     let token = args[2].clone();
     let wait_ms: u64 = args[3].parse().unwrap_or(15_000);
 
+    // 顺序和游客端 / 商家端 / 客服端完全一致：先 init 再写日志。
+    // （以前这里先 log_startup 后 init，所有 probe 日志只进了 stderr，
+    //   本地 .log 文件和待传队列都是空的，CI 才报 local_file_exists=false。）
+    let log_dir = {
+        let lg = sanguai_infrastructure::applog::init("log_probe", env!("CARGO_PKG_VERSION"));
+        let _ = lg;
+        sanguai_infrastructure::applog::dir()
+    };
     sanguai_infrastructure::applog::log_startup("log_probe", env!("CARGO_PKG_VERSION"));
-    // 本地文件目录（断网兜底的那一份就在这儿）。
-    let log_dir = sanguai_infrastructure::applog::dir();
     telemetry::init("log_probe", env!("CARGO_PKG_VERSION"));
     let tel = telemetry::global().expect("telemetry 初始化失败");
     // 与游客端 / 商家端 / 客服端启动时同一调用：地址非空 → 追踪 + 日志自动上传。
@@ -64,6 +70,9 @@ fn main() {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(wait_ms);
     let mut last = queue_before;
+    let mut failures = 0u32;
+    let mut attempts = 0u32;
+    let mut last_sent = tel.logs_sent_total();
     while Instant::now() < deadline {
         let now = tel.pending_logs_len();
         if now != last {
@@ -74,23 +83,78 @@ fn main() {
             break;
         }
         // 补传线程 30 秒一拍，这里主动催一次，让 CI 不用真等半分钟。
-        tel.upload_once(true);
+        // 单次发送、不在循环里指数退避重试：后台真没起来时 retries=true 会在
+        // 这里睡满 1+2+4+8 秒，把 CI 的等待窗口整个吃掉，还没法每 300ms 看队列。
+        tel.upload_once(false);
+        attempts += 1;
+        let sent = tel.logs_sent_total();
+        if sent == last_sent {
+            // 一拍没发出去：后台没起或网络不通，继续等（不慌）。
+            failures += 1;
+        } else {
+            last_sent = sent;
+        }
+        // 第一段（后台没起）只用来证明「落盘 + 留队」：本地文件和待传队列
+        // 一写就有，连试两拍、确认一条都发不出去就可以收工，不白等 2 秒。
+        if attempts >= 2 && tel.logs_sent_total() == 0 {
+            println!("give_up=backend_unreachable");
+            break;
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
+    println!("upload_failures={failures}");
+    println!("logs_sent_total={}", tel.logs_sent_total());
     let queue_after = tel.pending_logs_len();
+
+    // 本地队列文件（pending-logs.jsonl）也要在：断网时靠它补传。
+    let pending_path = sanguai_infrastructure::telemetry::pending_logs_path();
+    println!("pending_logs_file={}", pending_path.display());
+    println!("pending_logs_exists={}", pending_path.exists());
     println!("queue_after={queue_after}");
     println!("elapsed_ms={}", started.elapsed().as_millis());
 
     // 本地文件必须还在：断网时靠它兜底。
-    let local_files: Vec<_> = std::fs::read_dir(&log_dir)
-        .map(|it| {
-            it.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().map(|x| x == "log").unwrap_or(false))
-                .collect()
-        })
-        .unwrap_or_default();
+    //
+    // 不能只看 init 时记下的那一个目录：Windows 上 `%LOCALAPPDATA%` 不可写时
+    // `applog` 会退到 exe 同级的 `logs/`，再看一眼埋点目录，三个地方都找不到
+    // 才算真的没有本地文件（宁可多找，不给假阴性）。
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = sanguai_infrastructure::applog::dir_opt() {
+        candidates.push(d);
+    }
+    if let Ok(dir) = std::env::current_exe() {
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("logs"));
+        }
+    }
+    if let Some(pred) = pending_path.parent() {
+        candidates.push(pred.to_path_buf());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut local_files: Vec<std::path::PathBuf> = Vec::new();
+    let mut scanned: Vec<String> = Vec::new();
+    for dir in candidates {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let mut hits: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "log").unwrap_or(false))
+                    .collect()
+            })
+            .unwrap_or_default();
+        hits.sort();
+        scanned.push(format!(
+            "{}={}",
+            dir.display(),
+            if hits.is_empty() { "空/无".to_string() } else { format!("{} 个", hits.len()) }
+        ));
+        local_files.extend(hits);
+    }
     let local_ok = !local_files.is_empty();
+    println!("local_file_scan={}", scanned.join(" ; "));
     println!("local_file_count={}", local_files.len());
     println!("local_file_exists={local_ok}");
 
