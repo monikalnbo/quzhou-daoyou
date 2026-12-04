@@ -337,7 +337,7 @@ jobs:
 
       # 路由集合 == 契约（用户第 4 条）：运行时解析 docs/api-contract.md 第 3 节
       # 的端点表（单源），再枚举 router() 真正注册的 (路径, 方法)，缺一条或多一条
-      # 都失败。非空/数量自检：85 条路径 / 101 个方法对。
+      # 都失败。非空/数量自检：117 条路径 / 139 个方法对。
       - name: Routes == contract doc (enumerated from Router)
         timeout-minutes: 20
         shell: pwsh
@@ -350,7 +350,7 @@ jobs:
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
           if ($n -lt 1) { throw "路由契约测试只跑了 $n 个" }
-          if ($txt -notmatch [regex]::Escape("路由契约一致：101 条路径 / 122 个方法对")) {
+          if ($txt -notmatch [regex]::Escape("路由契约一致：117 条路径 / 139 个方法对")) {
             throw "路由契约日志里没看到预期的一致结论"
           }
           Write-Host "路由契约测试通过：$n 个"
