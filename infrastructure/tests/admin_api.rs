@@ -67,6 +67,7 @@ fn start(tag: &str) -> Ctx {
     drop(probe);
     let base = format!("http://127.0.0.1:{port}");
 
+    let billing_for_ctx = billing.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -83,13 +84,14 @@ fn start(tag: &str) -> Ctx {
             .await
         });
     });
-    Ctx { base, billing }
+    Ctx { base, billing: billing_for_ctx }
 }
 
 fn wait_ready(base: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(r) = ureq::get(format!("{base}/healthz"))
+        let url = format!("{base}/healthz");
+        if let Ok(r) = ureq::get(&url)
             .timeout(Duration::from_millis(400))
             .call()
         {
