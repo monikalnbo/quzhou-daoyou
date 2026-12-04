@@ -235,6 +235,17 @@ fn key_value_span(input: &str, after_key: usize) -> Option<(usize, usize)> {
         k += 1;
     }
     let end = token_value_end(input, k)?;
+    // `Authorization: Bearer xxx`：键命中的「值」其实是 Bearer 这个词，
+    // 真正的令牌在它后面。这里把 Bearer 一并抹掉，别把后面那段明文漏出去。
+    if input[k..end].eq_ignore_ascii_case("bearer") {
+        let mut k2 = end;
+        while k2 < input.len() && (input.as_bytes()[k2] as char).is_ascii_whitespace() {
+            k2 += 1;
+        }
+        if let Some(end2) = token_value_end(input, k2) {
+            return Some((k, end2));
+        }
+    }
     Some((k, end))
 }
 
