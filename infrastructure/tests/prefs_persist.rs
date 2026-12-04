@@ -52,10 +52,12 @@ fn survives_process_restart() {
     let first = run(&dir_s, &["show"]);
     assert_eq!(field(&first, "exists"), "false", "第一次不该有配置文件");
     assert_eq!(field(&first, "monster"), "dujiao");
+    assert_eq!(field(&first, "font_body"), "15.5", "默认字号应对应 15.5");
     run(&dir_s, &["set", "monster", "baibu"]);
     run(&dir_s, &["set", "volume", "0.35"]);
     run(&dir_s, &["set", "anim", "false"]);
     run(&dir_s, &["set", "guide_done", "true"]);
+    run(&dir_s, &["set", "font_body", "19.0"]);
     let path = field(&run(&dir_s, &["show"]), "path");
     assert!(PathBuf::from(&path).is_file(), "配置文件应真实落盘：{path}");
     // 配置文件应该在指定的配置目录里，而不是当前工作目录 / exe 旁边。
@@ -71,6 +73,7 @@ fn survives_process_restart() {
     assert_eq!(field(&second, "volume"), "0.350", "重启后音量应保持");
     assert_eq!(field(&second, "anim"), "false", "重启后动画开关应保持");
     assert_eq!(field(&second, "guide_done"), "true");
+    assert_eq!(field(&second, "font_body"), "19.0", "重启后字号应保持");
     assert_eq!(field(&second, "path"), path, "两次必须指向同一个文件");
 
     // 目录里只应有正式文件，没有 .tmp 残留（原子写的证据）。
@@ -109,6 +112,8 @@ fn corrupt_file_does_not_crash_and_keeps_good_fields() {
     assert_eq!(field(&out, "volume"), "0.800");
     assert_eq!(field(&out, "anim"), "false");
     assert_eq!(field(&out, "guide_done"), "true");
+    // 老配置没有 font_body 字段：回默认字号，不算错误。
+    assert_eq!(field(&out, "font_body"), "15.5");
 
     // 整份都坏掉：回默认值，但进程不崩、不写坏文件。
     std::fs::write(dir.join("visitor.json"), "{not json at all").unwrap();

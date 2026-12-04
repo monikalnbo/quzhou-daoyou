@@ -63,6 +63,13 @@ SanXiaoYao-Windows\
    - **这个窗口不要关**，关了后台就停了。
    - 第一次运行时如果弹出 Windows 防火墙提示，见第 5 步。
 2. 进 `visitor\` 文件夹，双击 `sanguai-visitor.exe` 打开游客端。
+   - **默认是全屏**打开的，桌面上只剩一只悬浮的圆形小妖头像在顶部，右上角两个小圆钮：
+     全屏开关、退出。
+   - 左上角的**三条杠圆钮**是「设置」，点开是左侧抽屉，里面只有三项：
+     换小妖、调字体大小、退出。
+   - 按 **F11** 在窗口/全屏之间切换；按 **Esc** 先关抽屉，抽屉关着时再按就会退出全屏。
+   - 点「退出」要输入**后台设定的管理员密码**（默认演示密码 `admin123`，后台可用环境变量
+     `SANGUAI_ADMIN_PASSWORD` 改），密码不对只会提示，不会退出。
 3. 进 `merchant\` 文件夹，双击 `sanguai-merchant.exe` 打开商家端。
 4. 进 `support\` 文件夹，双击 `sanguai-support.exe` 打开客服端（演示账号 `kefu` / `sanxiao123`）。
 5. 四个窗口可以同时开着；后台必须始终开着，各端才连得上。
@@ -90,7 +97,8 @@ SanXiaoYao-Windows\
 6. 选 **允许连接** → 下一步 → 三个网络都勾上或只勾「专用」→ 下一步。
 7. 名称填「三小妖后台 8642」，点 **完成**。
 8. 查本机局域网 IP：按 `Win + R` 输入 `cmd` 回车，执行 `ipconfig`，看「IPv4 地址」（一般是 `192.168.x.x`）。
-9. 在游客端 / 商家端「设置」里把后台地址填成 `http://192.168.x.x:8642`，Token 保持 `sanguai-demo`（后台总览里显示的值），点保存并测试连接。
+9. 商家端的「设置」里把后台地址填成 `http://192.168.x.x:8642`，Token 保持 `sanguai-demo`（后台总览里显示的值），点保存并测试连接。
+   （游客端界面上没有连接设置，地址写在配置文件里，见第 7 步。）
 
 ## 第 6 步：常见报错怎么办
 
@@ -129,13 +137,14 @@ SanXiaoYao-Windows\
 3. 数据文件夹建在**程序所在的那个子文件夹里**（第一次运行后才会有）：
    `server\sanguai_db`、`visitor\sanguai_visitor_db`、`merchant\sanguai_merchant_db`，
    聊天记录、店铺都在这里。
-   游客端的**界面设置**（当前小妖、音量、动画开关、是否看过首次引导）不放在 exe 旁边，
+   游客端的**界面设置**（当前小妖、字体大小、是否看过首次引导）不放在 exe 旁边，
    而是写在 Windows 用户配置目录：
    `%APPDATA%\SanXiaoYao\visitor.json`（Win + R 粘贴 `%APPDATA%\SanXiaoYao` 回车即可看到）。
    这样程序放在只读目录、U 盘里也能正常记住设置，也不会污染安装目录。
+   游客端聊天记录仍保存在 `visitor\sanguai_visitor_db` 里，只是界面上不再显示历史列表。
 4. **直接删除整个解压出来的 `SanXiaoYao-Windows` 文件夹**，四个子文件夹与聊天数据一并删干净。
    （如果当初把数据目录改到了别处，请手动删除那几个文件夹。）
-   想连「记住的小妖 / 音量」也一起清掉，再删 `%APPDATA%\SanXiaoYao\visitor.json` 即可
+   想连「记住的小妖 / 字号」也一起清掉，再删 `%APPDATA%\SanXiaoYao\visitor.json` 即可
    （删掉后下次打开会回到默认，并重新走一次「先选一只小妖」的引导）。
 5. 删除下载的 `SanXiaoYao-Windows.zip`。
 6. 如果第 5 步加过防火墙规则：按 `Win + R` 输入 `wf.msc` → 入站规则 →
@@ -169,7 +178,7 @@ SanXiaoYao-Windows\
 | --- | --- | --- |
 | 后台（`server\`） | `server\sanguai_db` | 店铺、知识库、咨询记录、Token、AI 配置全部清空（恢复出厂） |
 | 游客端（`visitor\`） | `visitor\sanguai_visitor_db` | 游客端连接设置、聊天记录清空 |
-| 游客端设置（`visitor\`） | `%APPDATA%\SanXiaoYao\visitor.json` | 当前小妖、音量、动画开关、引导标记恢复默认 |
+| 游客端设置（`visitor\`） | `%APPDATA%\SanXiaoYao\visitor.json` | 当前小妖、字号、引导标记恢复默认 |
 | 商家端（`merchant\`） | `merchant\sanguai_merchant_db` | 商家端连接设置、绑定店铺、本店聊天记录清空 |
 
 只想「恢复出厂」不想卸载：关掉程序，删掉对应数据文件夹，再打开即可。

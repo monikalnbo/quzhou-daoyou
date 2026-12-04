@@ -40,9 +40,24 @@ pub struct Prefs {
     /// 关闭时事件只写本机 JSONL，不发任何网络请求。
     #[serde(default)]
     pub telemetry_enabled: bool,
+    /// 界面字号（正文字号，pt）。设置抽屉的「字体大小」改的就是它；
+    /// 默认等于界面基准字号，界面上按 14~22 之间可调。
+    #[serde(default = "default_font_body")]
+    pub font_body: f32,
 }
 
 pub const DEFAULT_MONSTER: &str = "dujiao";
+
+/// 正文字号默认值（和 `sanguai_ui::FS_BODY` 一致；这里写常量是为了
+/// 老配置文件没有这个字段时也能反序列化出同一个值）。
+pub const DEFAULT_FONT_BODY: f32 = 15.5;
+/// 可调字号下限 / 上限（和设置抽屉里的滑块范围一致）。
+pub const FONT_BODY_MIN: f32 = 14.0;
+pub const FONT_BODY_MAX: f32 = 22.0;
+
+fn default_font_body() -> f32 {
+    DEFAULT_FONT_BODY
+}
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -53,6 +68,7 @@ impl Default for Prefs {
             anim: true,
             guide_done: false,
             telemetry_enabled: false,
+            font_body: DEFAULT_FONT_BODY,
         }
     }
 }
@@ -71,6 +87,10 @@ impl Prefs {
             self.volume = 0.0;
         }
         self.volume = self.volume.clamp(0.0, 1.0);
+        if !self.font_body.is_finite() || self.font_body <= 0.0 {
+            self.font_body = DEFAULT_FONT_BODY;
+        }
+        self.font_body = self.font_body.clamp(FONT_BODY_MIN, FONT_BODY_MAX);
     }
 }
 
@@ -178,6 +198,14 @@ pub fn parse_str(text: &str) -> (Prefs, Vec<String>) {
         None if root.get("telemetry_enabled").is_some() => {
             notes.push("telemetry_enabled 字段类型不对，用默认值（关闭）".to_string())
         }
+        None => {}
+    }
+    match read_field::<f64>(&root, "font_body") {
+        Some(v) => out.font_body = v as f32,
+        None if root.get("font_body").is_some() => {
+            notes.push("font_body 字段类型不对，用默认字号".to_string())
+        }
+        // 老配置文件没有这个字段：不算错误，直接用默认字号。
         None => {}
     }
 

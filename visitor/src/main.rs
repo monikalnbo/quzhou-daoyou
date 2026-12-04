@@ -6,11 +6,16 @@
 //! 只做界面与协议适配：聊天优先走后台 API；后台连不上时，自动用内嵌知识库
 //! 跑同一套应用层用例（离线模式，界面小字标注）。不含任何商家 / 后台功能。
 //!
-//! 首页信息架构（本轮重构）：
-//!   左：可折叠对话历史 | 顶：头像台（固定） | 中：消息流 / 空态 | 底：输入框
-//!   右下角常驻齿轮 → 右侧滑出设置抽屉（小妖 / 找小妖问问 / 通用 / 隐私与日志）。
-//! 「选择小妖」「找小妖问问」只存在于设置抽屉，首页不再出现。
+//! 首页信息架构（本版）：
+//!   顶：只有一团**悬浮圆形头像**（名字 + 状态），没有通栏 | 中：消息流 / 空态
+//!   底：胶囊形输入条 | 左上：圆形设置按钮 → **左侧**抽屉（小妖 / 字体大小 / 退出）
+//!   右上：全屏 / 退出两个圆形按钮。
+//! 对话历史仍然落盘，但界面上**不再有历史列表**（没有侧栏、没有搜索、没有删除入口）；
+//! 每次启动接着上一次那段会话继续聊。
 //! 游客端没有后台连接表单、开发者开关、日志目录路径，也没有任何商家 / 计费界面。
+//!
+//! 上下文收起：小妖答完一句后 2 分钟没有新问题，就把当前这页的对话从「正在聊」
+//! 挪到归档（见 [`CONTEXT_IDLE_RESET_SECS`] 与 `VisitorApp::archive_context`）。
 //!
 //! 自检：SANXIAOYAO_SELFTEST=1 → 走 API 问一句并把结果写 /tmp/visitor_selftest.json 后退出；
 //!       SANXIAOYAO_SELFTEST_OFFLINE=1 → 同上，但强制离线用例。
@@ -20,6 +25,7 @@ use egui::RichText;
 use sanguai_application::{ChatRequest, ChatResponse, SanGuaiServices, UnavailableAiGateway};
 use sanguai_domain::*;
 use sanguai_infrastructure::embedded::OfflineStore;
+use sanguai_infrastructure::exit_gate::{self, ExitVerdict};
 use sanguai_infrastructure::http_client::VisitorClient;
 use sanguai_infrastructure::api_contract::VisitorMessagesResponse;
 use sanguai_infrastructure::prefs::{self, Prefs};
@@ -168,10 +174,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let init_w = env_f("SANXIAOYAO_UI_WIDTH", 1180.0);
     let init_h = env_f("SANXIAOYAO_UI_HEIGHT", 800.0);
+    // 默认全屏打开：`ViewportBuilder::with_fullscreen(true)`（eframe/egui 0.29）。
+    // 截图脚本可用 `SANXIAOYAO_UI_WINDOWED=1` 改成窗口模式（只影响取证，不影响产品默认值）。
+    let start_windowed = std::env::var("SANXIAOYAO_UI_WINDOWED").as_deref() == Ok("1");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([init_w, init_h])
             .with_min_inner_size([720.0, 600.0])
+            .with_fullscreen(!start_windowed)
             .with_title("三小妖上岗 · 游客端"),
         ..Default::default()
     };
@@ -182,12 +192,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kit::setup_fonts(&cc.egui_ctx);
             kit::setup_style(&cc.egui_ctx);
             let mut app = VisitorApp::new(&cc.egui_ctx);
-            // 截图脚本用：启动即展开抽屉 / 历史浮层（不影响正常使用）。
+            // 启动就把配置文件里的字号应用到整块界面（设置里改字号走同一个函数）。
+            kit::apply_font_scale(&cc.egui_ctx, app.prefs.font_body);
+            // 截图脚本用：启动即展开设置抽屉（不影响正常使用）。
             if std::env::var("SANXIAOYAO_UI_DRAWER").as_deref() == Ok("1") {
                 app.drawer_open = true;
-            }
-            if std::env::var("SANXIAOYAO_UI_HIST").as_deref() == Ok("1") {
-                app.hist_open = true;
             }
             if std::env::var("SANXIAOYAO_UI_SEED").as_deref() == Ok("1") {
                 app.seed_demo_history();
@@ -252,18 +261,25 @@ struct VisitorApp {
     /// 抽屉**打开前**焦点所在的控件 id。关抽屉时把焦点还给它（egui 0.29 的
     /// `surrender_focus` 只清焦点不会自动回位，不记这里焦点就丢了）。
     drawer_prev_focus: Option<egui::Id>,
-    /// 窄窗口下左侧历史浮层的开合。
-    hist_open: bool,
-    /// 宽窗口下左侧历史栏的开合（Ctrl+B / 栏头按钮）。
-    side_open: bool,
-    hist_anim: f32,
-    /// 设置抽屉里的「找小妖问问」自由输入。
-    ask_input: String,
-    /// 通用设置。
+    /// 通用设置：动画开关与音量（沿用原配置项，界面只保留小妖 / 字号 / 退出）。
     anim_on: bool,
     volume: f32,
-    confirm_clear_chat: bool,
-    confirm_clear_all: bool,
+    /// 当前是否全屏（启动默认全屏；F11 / Esc 切换）。
+    fullscreen: bool,
+    /// 退出确认层（管理员密码）。
+    exit_open: bool,
+    exit_pwd: String,
+    exit_msg: String,
+    exit_busy: bool,
+    exit_tx: Sender<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
+    exit_rx: Receiver<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
+    /// 上一次真正应用过的正文字号：滑条变化时才重排界面、落盘。
+    last_font: f32,
+    /// 当前这句回答**完成**的时刻（None = 还没回答 / 已经收起）。
+    /// 计时从这里开始：2 分钟没有新问题就把这页上下文归档。
+    ctx_answered_at: Option<f64>,
+    /// 已经归档过几次（只用于日志与取证，不显示在界面上）。
+    ctx_archived: u64,
     /// 无头演示脚本（SANXIAOYAO_DEMO）；未设置时恒为 None，行为与原来一致。
     demo: Option<kit::DemoPlan>,
     demo_sent: bool,
@@ -275,23 +291,17 @@ struct VisitorApp {
     /// （不渲染连接表单，也没有 `SANXIAOYAO_DEV` 之类的开关）。
     /// token 和它一起存在配置里，由 `conn()` 直接读，不留在 UI 状态上。
     base_url: String,
-    /// 「隐私与日志」里导出结果的一行提示。
-    log_status: String,
     /// 上次落盘的偏好值，避免每帧写文件。
     last_anim_on: bool,
     last_volume: f32,
     last_telemetry: bool,
 
-    // ── 本轮新增：文件配置 / 历史列表交互 / 键盘 / 离线 / 首次引导 ──────────
-    /// 设置项（小妖 / 音量 / 动画 / 是否已完成首次引导），落本地配置文件。
+    // ── 本轮新增：文件配置 / 键盘 / 离线 / 首次引导 ─────────────────────────
+    /// 设置项（小妖 / 音量 / 动画 / 字号 / 是否已完成首次引导），落本地配置文件。
     prefs: Prefs,
     /// 配置文件真实路径（启动时打日志，验收时直接看这一行）。
     #[allow(dead_code)]
     prefs_path: PathBuf,
-    /// 历史侧栏的搜索 / 筛选 / 删除确认状态。
-    hist_ui: kit::HistoryUi,
-    /// 窄窗口下历史浮层自己的搜索状态（两个入口各自独立，避免互相串味）。
-    hist_ui_narrow: kit::HistoryUi,
     /// 首次打开（没有配置、也没有历史）→ 先选一只小妖，只出现一次。
     guide_open: bool,
     /// 后台探活：独立的快速 ping（1.5s 连接超时），结果走 channel 回主线程。
@@ -315,6 +325,13 @@ struct VisitorApp {
     /// 上次看到的剩余额度：用尽那一刻只记一次 quota_exhausted。
     last_quota_remaining: Option<u64>,
 }
+
+/// 上下文自动收起的时限（秒）：规则与纯函数都在 [`sanguai_visitor::idle`] 里，
+/// 单独成 lib 是为了让 CI 能单测（bin 在 Windows 上是 GUI 子系统，测试输出不可靠）。
+/// 这里留一个短别名，界面代码读起来短一点。
+pub use sanguai_visitor::idle::{idle_limit_secs as context_idle_reset_secs, RESET_SECS as CONTEXT_IDLE_RESET_SECS};
+
+use sanguai_visitor::idle::should_archive as context_should_archive;
 
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
@@ -437,6 +454,7 @@ impl VisitorApp {
         let (ping_tx, ping_rx) = std::sync::mpsc::channel::<bool>();
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
         let (quota_tx, quota_rx) = std::sync::mpsc::channel();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         applog::info(
             "引导",
             if first_run {
@@ -464,14 +482,19 @@ impl VisitorApp {
             drawer_focus_cycle: None,
             drawer_stops: Vec::new(),
             drawer_prev_focus: None,
-            hist_open: false,
-            side_open: true,
-            hist_anim: 0.0,
-            ask_input: String::new(),
             anim_on: pf.anim,
             volume: pf.volume,
-            confirm_clear_chat: false,
-            confirm_clear_all: false,
+            // 默认就是全屏打开（见 main() 的 `with_fullscreen(true)`）。
+            fullscreen: std::env::var("SANXIAOYAO_UI_WINDOWED").as_deref() != Ok("1"),
+            exit_open: false,
+            exit_pwd: String::new(),
+            exit_msg: String::new(),
+            exit_busy: false,
+            exit_tx,
+            exit_rx,
+            last_font: pf.font_body,
+            ctx_answered_at: None,
+            ctx_archived: 0,
             demo: kit::DemoPlan::from_env(),
             demo_sent: false,
             demo_switched: false,
@@ -479,14 +502,11 @@ impl VisitorApp {
             tx,
             rx,
             base_url: conn.base_url,
-            log_status: String::new(),
             last_anim_on: pf.anim,
             last_volume: pf.volume,
             last_telemetry: pf.telemetry_enabled,
             prefs: pf,
             prefs_path: pf_path,
-            hist_ui: kit::HistoryUi::default(),
-            hist_ui_narrow: kit::HistoryUi::default(),
             guide_open: first_run,
             online: false,
             ping_tx,
@@ -763,6 +783,8 @@ impl VisitorApp {
         }
         self.maybe_request_human(&sess, &text);
         self.thinking = true;
+        // 又提了新问题：把这句旧回答的「空闲计时」清掉，不归档。
+        self.ctx_answered_at = None;
         let conn = self.conn();
         let services = self.services.clone();
         let tx = self.tx.clone();
@@ -1007,6 +1029,11 @@ impl VisitorApp {
                 st.last_meta = Some((p.resp.topic.clone(), p.resp.session_id.clone()));
             }
             self.push_bot(&sess, p.resp.answer.clone(), Some(tag.to_string()));
+            // 计时起点 = 这句回答**完成**的时刻（不是发问时刻）。
+            // 从现在起 2 分钟没有新问题，`tick_context_idle` 就会把这页归档。
+            if sess == self.cur_sess {
+                self.ctx_answered_at = Some(now_secs());
+            }
         }
     }
 
@@ -1073,49 +1100,54 @@ impl VisitorApp {
         }
     }
 
-    /// 键盘：Ctrl+, 抽屉 / Ctrl+B 历史 / Esc 按层级关闭。
+    /// 键盘：Ctrl+, 抽屉 / F11 全屏 / Esc 按层级关闭。
     ///
     /// 修饰键组合只在「ctrl/cmd 按下」时匹配，普通字母仍照常进入输入框；
-    /// Esc 用层级栈决定关哪个（抽屉在最上、历史浮层次之），且只消化一次。
+    /// Esc 用层级栈决定关哪个，且只消化一次。
+    /// 退出确认层开着的时候，全局快捷键一律不响应（只在它自己的框里认 Esc）。
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (comma, b, esc, tab) = ctx.input(|i| {
+        let (comma, f11, esc, tab) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             (
                 cmd && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::Comma),
-                cmd && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Tab),
             )
         });
+
+        // 退出层优先：Esc 只关它，F11 / Ctrl+, 都不动。
+        if self.exit_open {
+            if esc && !self.exit_busy {
+                self.exit_open = false;
+                self.exit_pwd.clear();
+                self.exit_msg.clear();
+            }
+            return;
+        }
+
         // 抽屉打开时的 Tab：记下方向，等抽屉画完再在抽屉内部挪焦点。
-        // （egui 自己的 Tab 是按「上一帧所有控件」排序找下一个，抽屉一打开
-        //  焦点会跑到主区的控件上；这里接管，保证焦点只在抽屉里循环。）
         if tab && self.drawer_open {
             self.drawer_focus_cycle = Some(ctx.input(|i| i.modifiers.shift));
+        }
+        if f11 {
+            self.toggle_fullscreen(ctx);
         }
         if comma {
             self.toggle_drawer(ctx);
         }
-        if b {
-            // 宽窗口折叠/展开左侧历史栏；窄窗口控制左上角浮层。
-            if ctx.screen_rect().width() >= kit::WIDE_MIN {
-                self.side_open = !self.side_open;
-            } else {
-                self.hist_open = !self.hist_open;
-            }
-        }
         // ── Esc：按层级，一次只关最上面的那个；引导层必须选小妖，不响应 Esc ────
-        // 层级（上→下）：设置抽屉 > 窄窗历史浮层。
-        // 注意不要用两个独立 if：否则两层都开着时一次 Esc 全关掉，和「只关最上层」矛盾。
+        // 层级（上→下）：设置抽屉 > 退出全屏。抽屉开着时 Esc 只收抽屉；
+        // 抽屉关着时 Esc 退出全屏（窗口模式下 Esc 不关窗，免得误触把游客关在外面）。
         if esc && !self.guide_open {
             if self.drawer_open {
                 self.close_drawer(ctx);
-            } else if self.hist_open && ctx.screen_rect().width() < kit::WIDE_MIN {
-                self.hist_open = false;
+            } else if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
         }
     }
-
 
     /// 没配后台是产品默认的本地知识库模式（第 4 轮的语义），不该被当成离线锁死。
     fn input_offline(&self) -> bool {
@@ -1125,7 +1157,7 @@ impl VisitorApp {
         self.offline_now || !self.online
     }
 
-    /// 打开设置时（无论是 FAB / 快捷键）统一清掉二次确认状态。
+    /// 打开 / 收起设置抽屉（左上圆形按钮与 Ctrl+, 共用）。
     fn toggle_drawer(&mut self, ctx: &egui::Context) {
         if self.drawer_open {
             self.close_drawer(ctx);
@@ -1136,19 +1168,12 @@ impl VisitorApp {
         let prev = ctx.memory(|m| m.focused());
         self.drawer_prev_focus = prev.filter(|id| !self.drawer_stops.contains(id));
         self.drawer_open = true;
-        self.confirm_clear_chat = false;
-        self.confirm_clear_all = false;
         self.drawer_focus_cycle = None;
     }
 
-    /// 关抽屉的唯一入口：清二次确认状态，并把焦点还给打开前的控件。
-    ///
-    /// 之前 Esc / 点空白 / 点收起 / 发消息四条路径各自 `drawer_open = false`，
-    /// 焦点就留在了看不见的抽屉控件上。收敛到一个函数后行为一致。
+    /// 关抽屉的唯一入口：把焦点还给打开前的控件。
     fn close_drawer(&mut self, ctx: &egui::Context) {
         self.drawer_open = false;
-        self.confirm_clear_chat = false;
-        self.confirm_clear_all = false;
         self.drawer_focus_cycle = None;
         if let Some(id) = self.drawer_prev_focus.take() {
             ctx.memory_mut(|m| m.request_focus(id));
@@ -1235,72 +1260,121 @@ impl VisitorApp {
         }
     }
 
-    /// 会话标题：取第一条用户提问；还没问过就用小妖问候语。
-    fn sess_title(&self, id: &str) -> String {
-        let st = self.chats.get(id);
-        let first_user = st.and_then(|s| {
-            s.msgs
-                .iter()
-                .find(|m| matches!(m.role, Role::User))
-                .map(|m| m.text.clone())
-        });
-        // 只做一处粗上限（40 字），真正的按宽度截断交给 `kit::line_that_fits`，
-        // 避免「源码截 14 字 + 宽度再截一次」的双重省略号。
-        let t = first_user.unwrap_or_else(|| "新对话".to_string());
-        t.chars().take(40).collect()
-    }
-
-    /// 历史侧栏的数据投影：供 `kit::history_panel` 搜索 / 筛选 / 分组 / 删除。
-    /// `date` 取会话 id 里的创建时刻，`haystack` 是该会话所有消息正文。
-    fn history_items(&self) -> Vec<kit::HistItem> {
-        self.history
-            .iter()
-            .map(|m| {
-                let hay = self
-                    .chats
-                    .get(&m.id)
-                    .map(|s| {
-                        s.msgs
-                            .iter()
-                            .map(|msg| msg.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
-                kit::HistItem::new(
-                    m.id.clone(),
-                    self.sess_title(&m.id),
-                    monster_by_id(&m.monster).name.to_string(),
-                    kit::sess_secs(&m.id),
-                    hay,
-                )
-            })
-            .collect()
-    }
-
-    /// 删除一条历史：盘上消息、内存会话、元信息三处一起清。
-    /// 删的是当前会话时，自动落到剩余最新的一条（没有就新建一个）。
-    fn delete_session(&mut self, id: &str) {
-        if self.cur_sess == id {
-            self.track_session_end("user_clear", id);
+    /// 静默归档当前页上下文（产品要求：不在界面上展示历史，只落本地存档）。
+    ///
+    /// 存两处：
+    /// * `ctxarch:visitor:<会话>:<时间戳>` —— 整段消息的只读快照（JSON 数组）；
+    /// * `chat:visitor:<会话>` —— 当前页清成只有问候语，之后提问不会再带旧上下文。
+    /// 后台那边同一段对话用新会话 id 重新开始（见 [`Self::do_send`] 的会话映射）。
+    fn archive_context(&mut self) {
+        let sess = self.cur_sess.clone();
+        let monster = self.cur.clone();
+        let msgs = self
+            .chats
+            .get(&sess)
+            .map(|s| s.msgs.clone())
+            .unwrap_or_default();
+        let has_user = msgs.iter().any(|m| matches!(m.role, Role::User));
+        if !has_user {
+            // 只有问候语的一页没有内容可收，直接不动。
+            self.ctx_answered_at = None;
+            return;
         }
-        self.store.put(&format!("chat:visitor:{id}"), &Vec::<ChatMessage>::new());
-        self.store.put(&format!("session:visitor:{id}"), &String::new());
-        self.chats.remove(id);
-        self.history.retain(|m| m.id != id);
-        if self.cur_sess == id {
-            if let Some(first) = self.history.first() {
-                self.cur_sess = first.id.clone();
-                self.cur = first.monster.clone();
-                self.switch_t = now_secs();
-            } else {
-                let m = self.cur.clone();
-                self.new_session(m);
+        let key = format!("ctxarch:visitor:{sess}:{}", now_secs() as i64);
+        self.store.put(&key, &msgs);
+        // 当前页清空：留一条问候语，界面上与「刚打开」一致。
+        if let Some(st) = self.chats.get_mut(&sess) {
+            st.msgs = vec![ChatMessage {
+                role: Role::Bot,
+                text: PersonaService::greeting(monster.as_str(), None),
+                tag: None,
+            }];
+            st.suggestions.clear();
+            st.last_meta = None;
+        }
+        self.save_chat(&sess);
+        // 下一句提问开新的后台会话，旧上下文不会再被模型看到。
+        self.store.put(&format!("session:visitor:{sess}"), &String::new());
+        self.thinking = false;
+        self.ctx_answered_at = None;
+        self.ctx_archived += 1;
+        applog::info(
+            "上下文",
+            format!(
+                "回答结束已满 {:.0} 秒没有新问题：归档到 {key}，当前页已重置（第 {} 次）",
+                context_idle_reset_secs(),
+                self.ctx_archived
+            ),
+        );
+    }
+
+    /// 每帧检查「这句回答结束多久了」。到点就归档；
+    /// 还在回复或已经清零时什么也不做（判断本身在 [`context_should_archive`]）。
+    fn tick_context_idle(&mut self, ctx: &egui::Context) {
+        let limit = context_idle_reset_secs();
+        if context_should_archive(self.ctx_answered_at, now_secs(), limit, self.thinking, false) {
+            self.archive_context();
+        }
+        if let Some(t) = self.ctx_answered_at {
+            if !self.thinking {
+                // 只睡到「该收的那一刻」，不逐帧轮询。
+                let left = (limit - (now_secs() - t)).max(0.05);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.min(1.0)));
             }
-            self.thinking = false;
         }
-        self.persist_history();
-        applog::info("历史", format!("已删除会话 {id}"));
+    }
+
+    /// 全屏 / 窗口切换。F11 与右上角圆按钮都走这里，抽屉不受影响。
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        applog::info(
+            "窗口",
+            if self.fullscreen { "切换为全屏" } else { "切回窗口模式" },
+        );
+    }
+
+    /// 点「退出」：先起一个后台校验，不卡界面。
+    fn start_exit_check(&mut self) {
+        if self.exit_busy {
+            return;
+        }
+        self.exit_busy = true;
+        self.exit_msg.clear();
+        let pwd = self.exit_pwd.clone();
+        let conn = self.conn();
+        let tx = self.exit_tx.clone();
+        std::thread::spawn(move || {
+            let r = match VisitorClient::new(&conn).exit_check(&pwd) {
+                Ok(c) => Ok(c),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(r);
+        });
+    }
+
+    /// 收退出校验结果：正确就关窗，错误/连不上就只提示（窗不关）。
+    fn poll_exit(&mut self, ctx: &egui::Context) {
+        while let Ok(r) = self.exit_rx.try_recv() {
+            self.exit_busy = false;
+            let verdict = match r {
+                Ok(c) => exit_gate::judge(Some(&c)),
+                Err(_) => ExitVerdict::BackendUnreachable,
+            };
+            match verdict {
+                ExitVerdict::Allow => {
+                    applog::info("窗口", "退出密码通过，关闭窗口");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                other => {
+                    self.exit_msg = exit_gate::message(&other).to_string();
+                    applog::warn("窗口", format!("退出被拒：{}", self.exit_msg));
+                }
+            }
+        }
+        if self.exit_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
     }
 
     /// 首次打开引导里选定一只小妖：切过去、记下「引导已完成」并立刻落盘，
@@ -1311,15 +1385,6 @@ impl VisitorApp {
         self.prefs.guide_done = true;
         self.save_prefs();
         applog::info("引导", format!("首次引导完成，已选小妖={}", self.cur));
-    }
-
-    /// 打开一个已有会话：切当前会话 + 把头像台切到该会话的小妖。
-    fn open_session(&mut self, id: String) {
-        self.cur_sess = id.clone();
-        if let Some(meta) = self.history.iter().find(|m| m.id == id) {
-            self.cur = meta.monster.clone();
-        }
-        self.thinking = false;
     }
 
     /// 当前会话是否还没开始聊（只有小妖的问候）。
@@ -1368,12 +1433,14 @@ impl VisitorApp {
 }
 
 impl VisitorApp {
-    /// 设置抽屉内容：三组（小妖 / 找小妖问问 / 通用）。
+    /// 设置抽屉内容：只留三样 —— 小妖 / 字体大小 / 退出。
     ///
-    /// 收纳规则：整个抽屉只有 `drawer_frame` 这一级边框，组与组之间只用
-    /// SP5 留白 + 一条 hline 分隔，**不做卡片套卡片**。
-    fn drawer(&mut self, ui: &mut egui::Ui) -> Option<kit::ChatAction> {
-        let mut action = None;
+    /// 历史列表、搜索、清空、音量、动画、隐私日志这些区块**整个删掉**了，
+    /// 不是藏起来或加开关：游客端这一版只暴露这三项（字号写配置文件，
+    /// 小妖写配置文件，退出走管理员密码）。
+    /// 收纳规则：整块只有 `drawer_frame_left` 这一级边框，组与组之间只用
+    /// SP5 留白 + 一条 hline 分隔，不做卡片套卡片。
+    fn drawer(&mut self, ui: &mut egui::Ui) {
         // 每帧重建 Tab 焦点清单：顺序 = 下面的绘制顺序 = 视觉顺序（从上到下）。
         self.drawer_stops.clear();
 
@@ -1403,7 +1470,7 @@ impl VisitorApp {
             .show(ui, |ui| {
                 ui.set_width(full_w);
 
-                // ── ① 小妖：一行一只，行高 H_ROW，头像 32 ─────────────────
+                // ── ① 小妖：一行一只，点一下就换 ────────────────────────────
                 kit::setting_group(ui, "小妖", true);
                 for m in &monsters() {
                     let selected = m.id == self.cur;
@@ -1469,226 +1536,48 @@ impl VisitorApp {
                     }
                 }
 
-                // ── ② 找小妖问问：说明 + 整行快捷问 + 输入框 + 两个次操作 ────
-                //    这里也走同一个「能不能发」判断：离线 / 正回着上一条时置灰，
-                //    否则抽屉里能绕过首页输入区的置灰把话发出去。
-                kit::setting_group(ui, "找小妖问问", false);
-                let can_ask = !self.thinking && !self.input_offline();
-                ui.label(
-                    RichText::new(if self.thinking {
-                        format!("{} 正回着上一条，说完再问。", monster_by_id(&self.cur).name)
-                    } else if self.input_offline() {
-                        // 游客不该看到「后台」这种技术词。
-                        "当前连不上，这里的快捷问也发不出去。".to_string()
-                    } else {
-                        format!("问{}点什么，发送后回到对话区。", monster_by_id(&self.cur).name)
-                    })
-                    .size(kit::T_AUX)
-                    .color(if can_ask { kit::C_GREY } else { kit::C_GOLD }),
-                );
-                ui.add_space(kit::SP3);
-                let presets: Vec<String> = self
-                    .seed_visitor
-                    .iter()
-                    .take(3)
-                    .map(|qa| qa.q.clone())
-                    .collect();
-                for q in presets {
-                    // 整行快捷问：与输入框同高（H_CTRL），超宽截断成一行不换行。
-                    // 抽屉本身已经是一层卡片边框，这行不再加描边——只在悬停时铺一层
-                    // 淡底，避免「卡片里再套一格卡片」，也少一道视觉噪点。
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(full_w, kit::H_CTRL),
-                        egui::Sense::click(),
-                    );
-                    // 不能发的时候不登记 Tab 停靠点：否则焦点停在一个点了没反应的
-                    // 控件上，键盘用户会以为界面卡住。
-                    if can_ask {
-                        self.tab_stop(resp.id);
-                    }
-                    if resp.hovered() && can_ask {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(rect, kit::R_SM, kit::C_FILL_HOVER);
-                    }
-                    let label = kit::line_that_fits(
-                        ui,
-                        &q,
-                        egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
-                        rect.width() - kit::SP4 * 2.0,
-                    );
-                    ui.painter().text(
-                        egui::pos2(rect.left() + kit::SP2, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::new(kit::T_BODY, egui::FontFamily::Proportional),
-                        if can_ask { kit::C_INK } else { kit::C_GREY },
-                    );
-                    if resp.clicked() && can_ask {
-                        action = Some(kit::ChatAction::Send(q));
-                    }
-                }
-                ui.add_space(kit::SP2);
-                // 「能不能发」和首页输入区完全一致：置灰 + 提示已在上面那行说明，
-                // 这里把输入框和三个按钮一起禁用，点击不产生任何动作。
-                ui.add_enabled_ui(can_ask, |ui| {
-                    let resp = ui.add_sized(
-                        [full_w, kit::H_CTRL],
-                        egui::TextEdit::singleline(&mut self.ask_input)
-                            .hint_text("或者直接写你想问的…")
-                            .margin(egui::vec2(kit::SP3, kit::SP2)),
-                    );
-                    if can_ask {
-                        self.tab_stop(resp.id);
-                    }
-                    let mut submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.add_space(kit::SP2);
-                    let mut stop_ids = Vec::new();
-                    ui.horizontal(|ui| {
-                        let r = kit::primary_button(ui, "发送", kit::C_TEAL);
-                        stop_ids.push(r.id);
-                        if r.clicked() {
-                            submit = true;
-                        }
-                        ui.add_space(kit::SP2);
-                        let r = kit::ghost_button(ui, "讲个故事");
-                        stop_ids.push(r.id);
-                        if r.clicked() {
-                            action = Some(kit::ChatAction::Story);
-                        }
-                        let r = kit::ghost_button(ui, "打卡线");
-                        stop_ids.push(r.id);
-                        if r.clicked() {
-                            action = Some(kit::ChatAction::Route);
-                        }
-                    });
-                    if can_ask {
-                        for id in stop_ids {
-                            self.tab_stop(id);
-                        }
-                    }
-                    if submit && !self.ask_input.trim().is_empty() {
-                        action = Some(kit::ChatAction::Send(self.ask_input.trim().to_string()));
-                    }
-                });
-
-                // ── ③ 通用：音量 / 动画（游客可调的两项）─────────────────────
-                kit::setting_group(ui, "通用", false);
-                let mut vol_id = None;
-                kit::setting_row(ui, "音量", |ui| {
+                // ── ② 字体大小：14–22，拖动即时生效并当场落盘 ────────────────
+                kit::setting_group(ui, "字体大小", false);
+                let mut font_id = None;
+                let mut font = self.prefs.font_body;
+                kit::setting_row(ui, "正文字号", |ui| {
                     let r = ui.add(
-                        egui::Slider::new(&mut self.volume, 0.0..=1.0)
-                            .show_value(false)
-                            .trailing_fill(true),
+                        egui::Slider::new(
+                            &mut font,
+                            prefs::FONT_BODY_MIN..=prefs::FONT_BODY_MAX,
+                        )
+                        .step_by(0.5)
+                        .show_value(true)
+                        .trailing_fill(true),
                     );
-                    vol_id = Some(r.id);
+                    font_id = Some(r.id);
                 });
-                if let Some(id) = vol_id {
+                if let Some(id) = font_id {
                     self.tab_stop(id);
                 }
+                if (font - self.prefs.font_body).abs() > f32::EPSILON {
+                    self.prefs.font_body = font;
+                    kit::apply_font_scale(ui.ctx(), font);
+                }
                 ui.label(
-                    RichText::new("当前版本没有语音播报，音量只记录偏好。")
+                    RichText::new("调到看着舒服就行，下次打开还是这个大小。")
                         .size(kit::T_AUX)
                         .color(kit::C_GREY),
                 );
-                ui.add_space(kit::SP3);
-                let mut anim_id = None;
-                kit::setting_row(ui, "动画", |ui| {
-                    anim_id = Some(ui.checkbox(&mut self.anim_on, "").id);
-                });
-                if let Some(id) = anim_id {
-                    self.tab_stop(id);
-                }
-                ui.label(
-                    RichText::new("关掉后头像台只显示静态立绘，不再播放帧动画。")
-                        .size(kit::T_AUX)
-                        .color(kit::C_GREY),
-                );
-                // ── ④ 隐私与日志：游客可见的上报开关 / 隐私说明 / 版本信息 ───
-                //    后台地址与 token 在游客界面上没有入口：这里**不画**「后台连接」
-                //    表单，也没有任何开发者开关（不是隐藏、折叠或门控，而是代码里
-                //    根本不存在这些区块）。游客端只用配置文件里的默认连接。
-                ui.add_space(kit::SP5);
-                kit::hline(ui);
-                ui.add_space(kit::SP1);
-                kit::setting_group(ui, "隐私与日志", true);
-                let mut tel_id = None;
-                kit::setting_row(ui, "上传使用数据", |ui| {
-                    tel_id = Some(
-                        ui.checkbox(&mut self.prefs.telemetry_enabled, "")
-                            .on_hover_text("匿名使用数据，留言内容不会上传")
-                            .id,
-                    );
-                });
-                if let Some(id) = tel_id {
-                    self.tab_stop(id);
-                }
-                ui.label(
-                    RichText::new(
-                        "默认关闭。开启后只上传匿名计数（使用次数、耗时、报错类别），\
-                         不含聊天原文、手机号、身份证和精确位置。",
-                    )
-                    .size(kit::T_AUX)
-                    .color(kit::C_GREY),
-                );
-                ui.add_space(kit::SP3);
-                let mut exp_id = None;
-                kit::setting_row(ui, "事件日志", |ui| {
-                    let r = kit::mini_button(ui, "导出");
-                    exp_id = Some(r.id);
-                    if r.clicked() {
-                        self.log_status = match telemetry::export_copy() {
-                            Ok(p) => format!("已导出到 {}", p.display()),
-                            Err(e) => format!("导出失败：{e}"),
-                        };
-                        applog::info("埋点", &self.log_status);
-                    }
-                });
-                if let Some(id) = exp_id {
-                    self.tab_stop(id);
-                }
-                if !self.log_status.is_empty() {
-                    ui.label(
-                        RichText::new(&self.log_status).size(kit::T_AUX).color(kit::C_GREY),
-                    );
-                }
-                ui.add_space(kit::SP3);
-                // 版本信息：游客唯一需要知道的版本号，不带任何运维信息。
-                kit::setting_row(ui, "版本", |ui| {
-                    ui.label(
-                        RichText::new(format!("v{} · 游客端", env!("CARGO_PKG_VERSION")))
-                            .size(kit::T_AUX)
-                            .color(kit::C_GREY),
-                    );
-                });
+
+                // ── ③ 退出：要管理员密码（后台配置，前端不存明文）────────────
                 ui.add_space(kit::SP5);
                 kit::hline(ui);
                 ui.add_space(kit::SP3);
-                let mut stop_ids = Vec::new();
-                ui.horizontal(|ui| {
-                    let rb = kit::danger_button_resp(ui, "清空当前对话", self.confirm_clear_chat);
-                    stop_ids.push(rb.id);
-                    if rb.clicked() {
-                        if self.confirm_clear_chat {
-                            self.clear_current();
-                            self.confirm_clear_chat = false;
-                        } else {
-                            self.confirm_clear_chat = true;
-                        }
-                    }
-                    let rb = kit::danger_button_resp(ui, "清空全部历史", self.confirm_clear_all);
-                    stop_ids.push(rb.id);
-                    if rb.clicked() {
-                        if self.confirm_clear_all {
-                            self.clear_all();
-                            self.confirm_clear_all = false;
-                        } else {
-                            self.confirm_clear_all = true;
-                        }
-                    }
-                });
+                let r = kit::danger_button_resp(ui, "退出", false);
+                self.tab_stop(r.id);
+                if r.clicked() {
+                    self.exit_open = true;
+                    self.exit_pwd.clear();
+                    self.exit_msg.clear();
+                }
                 ui.add_space(kit::SP5);
             });
-        action
     }
 }
 
@@ -1698,10 +1587,13 @@ impl eframe::App for VisitorApp {
         self.poll_ping(ctx);
         self.poll_quota(ctx);
         self.poll_handoff(ctx);
+        self.poll_exit(ctx);
         self.run_demo(ctx);
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
+        // 回答结束 2 分钟没有新问题 → 归档当前页（见 tick_context_idle）。
+        self.tick_context_idle(ctx);
         // 抽屉滑出进度：egui 没有内置动画，用 animate_value_with_time 逐帧插值。
         let target = if self.drawer_open { 1.0 } else { 0.0 };
         self.drawer_anim = ctx.animate_value_with_time(
@@ -1709,174 +1601,62 @@ impl eframe::App for VisitorApp {
             target,
             if self.drawer_open { 0.18 } else { 0.14 },
         );
-        // 通用设置改动 → 当场写配置文件（同值不重复写）。
-        if self.anim_on != self.last_anim_on
-            || (self.volume - self.last_volume).abs() > f32::EPSILON
-            || self.prefs.telemetry_enabled != self.last_telemetry
-        {
+        // 字号变化 → 当场写配置文件（同值不重复写）。
+        if (self.prefs.font_body - self.last_font).abs() > f32::EPSILON {
             self.save_prefs();
+            self.last_font = self.prefs.font_body;
         }
 
-        // ── 快捷键：Ctrl+, 设置抽屉 / Ctrl+B 历史 / Esc 分层关闭 ──
-        // 都是带修饰键的组合或 Esc，不会和正常打字冲突（Ctrl+, 打不出逗号）。
+        // ── 快捷键：Ctrl+, 设置抽屉 / F11 全屏 / Esc 分层关闭 ──
         self.handle_shortcuts(ctx);
 
-        // 宽窄断点：< WIDE_MIN(900) 时左侧历史收起成左上角「☰ 历史」浮层，正文列吃满。
-        // 最窄 720（窗口 min_inner_size）时，历史栏完全不占宽度。
-        let wide = ctx.screen_rect().width() >= kit::WIDE_MIN;
-
-        // ① 左侧：对话历史（宽窗口常驻，可折叠；窄窗口折叠成左上角按钮）。
-        //    exact_width 固定，resizable(false)：窄窗口下不会被压缩变形。
-        if wide && self.side_open {
-            egui::SidePanel::left("visitor-history")
-                .exact_width(kit::HISTORY_W)
-                .resizable(false)
-                .frame(
-                    egui::Frame::none()
-                        .fill(kit::C_BG)
-                        .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP4)),
-                )
+        // 退出确认层打开时：底下整块不接收输入（用一层全屏交互层吃掉点击）。
+        if self.exit_open {
+            egui::Area::new(egui::Id::new("exit-block"))
+                .order(egui::Order::Middle)
+                .fixed_pos(ctx.screen_rect().min)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("对话历史").size(kit::T_BODY).strong().color(kit::C_TEAL));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // 折叠成一条窄栏：只留左上角一个按钮（Ctrl+B 同效）
-                            if kit::mini_button(ui, "‹").clicked() {
-                                self.side_open = false;
-                            }
-                            ui.add_space(kit::SP1);
-                            if kit::mini_button(ui, "＋ 新对话").clicked() {
-                                let m = self.cur.clone();
-                                self.new_session(m);
-                            }
-                        });
-                    });
-                    ui.add_space(kit::SP2);
-                    let now = now_secs();
-                    let items = self.history_items();
-                    let out = kit::history_panel(ui, &mut self.hist_ui, &items, &self.cur_sess, now);
-                    if let Some(id) = self.hist_ui.delete.take() {
-                        self.delete_session(&id);
-                    }
-                    if let Some(id) = out.picked {
-                        self.open_session(id);
-                    }
+                    let (rect, _) =
+                        ui.allocate_exact_size(ctx.screen_rect().size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(96));
                 });
         }
 
-        // ② 顶部：页眉 + 身份行（圆头像 + 名字 + 状态一行小字）。
-        let monster = monster_by_id(&self.cur);
-        let presence = self.presence();
-        egui::TopBottomPanel::top("visitor-top")
-            .frame(
-                egui::Frame::none()
-                    .fill(kit::C_BG)
-                    .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP2)),
-            )
-            .show(ctx, |ui| {
-                // 页眉与身份行走同一个限宽正文列，左边缘对齐。
-                kit::page_column(ui, |ui| {
-                    // 页眉行：窄窗口时高度固定成 H_SM，和宽窗口的纯文字标题同高，
-                    // 避免「☰ 历史」按钮把整块往下撑、通知气泡顶到顶部。
-                    ui.horizontal(|ui| {
-                        if !wide || !self.side_open {
-                            // 历史收起后的入口：左上角一个小按钮，不挤压头像行
-                            ui.add_sized(
-                                [ui.available_width().min(72.0), kit::H_SM],
-                                egui::Button::new(
-                                    RichText::new("☰ 历史").size(kit::T_AUX).color(kit::C_TEAL),
-                                )
-                                .fill(kit::C_CARD)
-                                .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                                .rounding(egui::Rounding::same(kit::R_PILL)),
-                            )
-                            .clicked()
-                            .then(|| self.hist_open = !self.hist_open);
-                            ui.add_space(kit::SP2);
-                        }
-                        ui.label(RichText::new("三小妖上岗").size(kit::T_BODY).strong().color(kit::C_TEAL));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.input_offline() {
-                                // 「后台」是技术词，游客只需要知道现在发不出去。
-                                ui.label(RichText::new("暂时连不上").size(kit::T_AUX).color(kit::C_GOLD));
-                            } else if self.offline_now {
-                                // 本轮这一句是离线回答的标注（后台请求失败、走了本地知识库）
-                                ui.label(RichText::new("离线模式").size(kit::T_AUX).color(kit::C_GREY));
-                            }
-                            // 第 22 项：剩余次数轮询展示。游客端只说「还能问几次」，
-                            // 不出现套餐名、总额度、已用计数等内部信息。
-                            if let Some(q) = &self.quota {
-                                let (txt, color) = if q.remaining == 0 {
-                                    ("今天的免费次数用完了".to_string(), kit::C_RED)
-                                } else {
-                                    (format!("今天还能问 {} 次", q.remaining), kit::C_GREY)
-                                };
-                                ui.label(RichText::new(txt).size(kit::T_AUX).color(color));
-                                ui.add_space(kit::SP2);
-                            }
-                            ui.label(RichText::new("游客端 · 导览").size(kit::T_AUX).color(kit::C_GREY));
-                        });
-                    });
-                    ui.add_space(kit::SP3);
-                    // 头像台：小圆头像 + 名字 + 状态，全部挤在同一行（高度 H_CTRL=40）。
-                    // 名字与状态并排，窄窗口不会出现「名字压在头像上」或顶部被撑高。
-                    kit::avatar_header(ui, &self.assets, &monster, presence, kit::H_CTRL);
-                    // 顶部与中部之间的分隔线：只用 1px 细线，不用色块/卡片
-                    ui.add_space(kit::SP3);
-                    kit::hline(ui);
-                });
-            });
-
-        // ③ 底部：输入框。先声明，中间区域吃剩余高度。
+        // ① 底部：胶囊输入条。先声明，中间区域吃剩余高度。
         let mut action = None;
         let sess = self.cur_sess.clone();
         egui::TopBottomPanel::bottom("visitor-compose")
             .frame(
                 egui::Frame::none()
                     .fill(kit::C_BG)
-                    // 右边多留一格「设置按钮」通道，输入行和右下角圆按钮不并排挤在一起
-                    .inner_margin(egui::Margin {
-                        left: kit::SP4,
-                        right: kit::SP4 + kit::FAB + kit::SP2,
-                        top: kit::SP2,
-                        bottom: kit::SP2,
-                    }),
+                    .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP2)),
             )
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
-                    kit::hline(ui);
                     ui.add_space(kit::SP2);
                     let offline = self.input_offline();
-                    // 「回复中」也算不可用：传小妖名进去，输入区置灰并写明是谁在回。
-                    let busy = if self.thinking { Some(monster.name) } else { None };
+                    let busy = if self.thinking { Some(monster_by_id(&self.cur).name) } else { None };
                     if let Some(st) = self.chats.get_mut(&sess) {
-                        action = kit::chat_compose(ui, st, &self.seed_visitor, true, offline, busy);
+                        // 胶囊形输入：白底 + 全圆角 + 柔和阴影（kit::compose_block，见报告）。
+                        action = kit::compose_block(ui, st, offline, busy);
                     }
                 });
             });
         match action {
             Some(kit::ChatAction::Send(t)) => {
-                // 别把焦点还回输入框：发送后正等着回复，焦点还回去反而像「还能打」。
                 self.drawer_prev_focus = None;
                 self.close_drawer(ctx);
-                self.ask_input.clear();
                 self.do_send(t);
             }
-            Some(kit::ChatAction::Story) => {
-                self.drawer_prev_focus = None;
-                self.close_drawer(ctx);
-                self.do_story()
-            }
-            Some(kit::ChatAction::Route) => {
-                self.drawer_prev_focus = None;
-                self.close_drawer(ctx);
-                self.do_route()
-            }
+            Some(kit::ChatAction::Story) => self.do_story(),
+            Some(kit::ChatAction::Route) => self.do_route(),
             None => {}
         }
 
-        // ④ 中间：消息流 / 空态。不套卡片——气泡本身就是卡片，再包一层就是
-        //    「卡片里套卡片」的视觉噪音。
+        // ② 中间：消息流 / 空态。不套卡片——气泡本身就是卡片。
+        let monster = monster_by_id(&self.cur);
+        let presence = self.presence();
         let avatar = self.assets.avatar(&self.cur).cloned();
         let empty = self.is_empty_chat();
         egui::CentralPanel::default()
@@ -1888,8 +1668,13 @@ impl eframe::App for VisitorApp {
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
                     if empty {
-                        // 空态只有一句提示，不再有「建议问题」按钮（入口统一收进设置抽屉）。
-                        let _ = kit::empty_state(ui, &self.assets, &monster, presence, &[]);
+                        let presets: Vec<String> = self
+                            .seed_visitor
+                            .iter()
+                            .take(3)
+                            .map(|qa| qa.q.clone())
+                            .collect();
+                        let _ = kit::empty_state(ui, &self.assets, &monster, presence, &presets);
                     } else if let Some(st) = self.chats.get_mut(&sess) {
                         kit::chat_history(
                             ui,
@@ -1906,156 +1691,95 @@ impl eframe::App for VisitorApp {
         let screen = ctx.screen_rect();
         let narrow = screen.width() < kit::WIDE_MIN;
 
-        // ⑤ 窄窗口：左上角按钮打开左侧浮层历史（不占正文宽度）。
-        self.hist_anim = ctx.animate_value_with_time(
-            egui::Id::new("hist-anim"),
-            if self.hist_open && narrow { 1.0 } else { 0.0 },
-            0.16,
-        );
-        if self.hist_anim > 0.001 {
-            let w = kit::HISTORY_W.min(screen.width() - kit::SP7);
-            let x = screen.left() - w + w * self.hist_anim;
-            // 浮层当前实际占的屏幕矩形：点「它外面」的空白就收起。
-            let overlay_rect = egui::Rect::from_min_size(
-                egui::pos2(x, screen.top()),
-                egui::vec2(w, screen.height()),
-            );
-            let mut picked = None;
-            let mut deleted = None;
-            let mut fresh = false;
-            let now = now_secs();
-            let items = self.history_items();
-            egui::Area::new(egui::Id::new("history-drawer"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(x, screen.top()))
-                .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .fill(kit::C_CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                        .shadow(egui::epaint::Shadow {
-                            offset: egui::vec2(kit::SP1, 0.0),
-                            blur: 24.0,
-                            spread: 0.0,
-                            color: egui::Color32::from_black_alpha(40),
-                        })
-                        .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP4))
-                        .show(ui, |ui| {
-                            ui.set_width(w - kit::SP4 * 2.0);
-                            // 浮层是 Area，不参与 panel 布局：高度按整屏减去自身内边距算，
-                            // 不能用 ui.available_height()（它已经被面板吃掉一部分）。
-                            ui.set_min_height(screen.height() - kit::SP4 * 2.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("对话历史").size(kit::T_BODY).strong().color(kit::C_TEAL),
-                                );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if kit::mini_button(ui, "＋").clicked() {
-                                        fresh = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(kit::SP2);
-                            let out = kit::history_panel(
-                                ui,
-                                &mut self.hist_ui_narrow,
-                                &items,
-                                &self.cur_sess,
-                                now,
-                            );
-                            picked = out.picked;
-                            deleted = self.hist_ui_narrow.delete.take();
-                        });
-                });
-            if fresh {
-                let m = self.cur.clone();
-                self.new_session(m);
-                self.hist_open = false;
-            }
-            if let Some(id) = deleted {
-                // 浮层里删完不自动收起：可能还要接着删下一条。
-                self.delete_session(&id);
-            }
-            if let Some(id) = picked {
-                self.open_session(id);
-                self.hist_open = false;
-            }
-            // 点浮层外面的空白处收起。点左缘（浮层还在滑出、没铺满历史栏宽度）
-            // 的时候也能关。
-            //
-            // 用「这一帧新产生的点击」而不是 `pointer.any_click()`：后者会把
-            // 鼠标按下算进来，浮层刚被 ☰ 按钮打开的那一帧会拿左上角按钮的点击
-            // 把自己立刻关掉。
-            let profile = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
-            let pos = ctx.input(|i| i.pointer.interact_pos());
-            if profile {
-                if let Some(p) = pos {
-                    let inside = overlay_rect.expand2(egui::vec2(kit::SP2, 0.0)).contains(p);
-                    let over_fab = !narrow && p.y >= screen.bottom() - kit::FAB - kit::SP6;
-                    if !inside && !over_fab {
-                        self.hist_open = false;
-                    }
-                }
-            }
-        }
-
-        // ⑥ 抽屉打开时：主区压暗（全屏 scrim，顺带吃掉误触主区的点击）。
-        //    放在抽屉之前声明，保证抽屉画在它上面（Order::Foreground > Middle）。
+        // ③ 抽屉打开时：主区压暗（全屏 scrim，顺带吃掉误触主区的点击）。
         if self.drawer_anim > 0.001 {
             if kit::scrim(ctx, self.drawer_anim) {
                 self.close_drawer(ctx);
             }
         }
 
-        // ⑦ 右下角常驻圆形设置按钮 + 右侧滑出抽屉。
-        egui::Area::new(egui::Id::new("settings-fab"))
+        // ④ 顶部浮层：左上圆形设置按钮 + 居中的圆头像（名字 + 状态）+ 右上全屏/退出。
+        //    这一层是 Foreground，浮在消息流之上，不占布局高度（不是整条顶栏）。
+        let top_d = kit::H_CTRL;
+        let top_y = screen.top() + kit::SP4;
+        // 头像直径：窄窗口缩小一点，保证左右按钮不挤到它。
+        let avatar_d = if narrow { kit::SP6 + kit::SP1 } else { kit::SP7 + kit::SP2 };
+
+        // 左上：设置（三条杠）→ 左侧抽屉
+        egui::Area::new(egui::Id::new("top-left"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(
-                screen.right() - kit::FAB - kit::SP4,
-                screen.bottom() - kit::FAB - kit::SP4,
-            ))
+            .fixed_pos(egui::pos2(screen.left() + kit::SP4, top_y))
             .show(ctx, |ui| {
-                if kit::settings_fab(ui, self.drawer_open) {
+                if kit::circle_button(ui, kit::CircleIcon::Bars, self.drawer_open, top_d)
+                    .clicked()
+                {
                     self.toggle_drawer(ctx);
                 }
             });
 
+        // 居中：圆头像窗（名字 + 状态在右侧）
+        let avatar_w = avatar_d + kit::SP3 + 110.0;
+        egui::Area::new(egui::Id::new("top-center"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                (screen.center().x - avatar_w * 0.5).max(screen.left() + kit::SP4 + top_d + kit::SP2),
+                top_y,
+            ))
+            .show(ctx, |ui| {
+                kit::floating_avatar_animated(
+                    ui,
+                    &self.assets,
+                    &monster,
+                    presence,
+                    self.thinking,
+                    self.anim_on,
+                    self.switch_t,
+                    avatar_d,
+                );
+            });
+
+        // 右上：全屏切换 + 退出
+        egui::Area::new(egui::Id::new("top-right"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                screen.right() - kit::SP4 - (top_d * 2.0 + kit::SP2),
+                top_y,
+            ))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if kit::circle_button(
+                        ui,
+                        kit::CircleIcon::Fullscreen,
+                        self.fullscreen,
+                        top_d,
+                    )
+                    .clicked()
+                    {
+                        self.toggle_fullscreen(ctx);
+                    }
+                    ui.add_space(kit::SP2);
+                    if kit::circle_button(ui, kit::CircleIcon::Exit, false, top_d).clicked() {
+                        self.exit_open = true;
+                        self.exit_pwd.clear();
+                        self.exit_msg.clear();
+                    }
+                });
+            });
+
+        // ⑤ 左侧滑出抽屉（设置从左上圆形按钮滑出）：宽度 400 上限。
         if self.drawer_anim > 0.001 {
-            // 抽屉宽度：400 上限；最窄 720 时仍是 400，内容靠 ScrollArea 纵向滚动。
             let w = kit::DRAWER_W.min(screen.width() - kit::SP5);
-            let x = screen.right() - w * self.drawer_anim;
-            let mut drawer_action = None;
+            let x = screen.left() - w + w * self.drawer_anim;
             egui::Area::new(egui::Id::new("settings-drawer"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(x, screen.top()))
                 .show(ctx, |ui| {
-                    kit::drawer_frame()
-                        .show(ui, |ui| {
-                            ui.set_width(w - kit::SP4 * 2.0);
-                            // 抽屉内容是 ScrollArea：高度按整屏减去自身内边距给，
-                            // 720px 矮窗口里也能一路滚到底，不会把「清空历史」裁掉。
-                            ui.set_min_height(screen.height() - kit::SP4 * 2.0);
-                            drawer_action = self.drawer(ui);
-                        });
+                    kit::drawer_frame_left().show(ui, |ui| {
+                        ui.set_width(w - kit::SP4 * 2.0);
+                        ui.set_min_height(screen.height() - kit::SP4 * 2.0);
+                        self.drawer(ui);
+                    });
                 });
-            match drawer_action {
-                Some(kit::ChatAction::Send(t)) => {
-                    self.drawer_prev_focus = None;
-                    self.close_drawer(ctx);
-                    self.ask_input.clear();
-                    self.do_send(t);
-                }
-                Some(kit::ChatAction::Story) => {
-                    self.drawer_prev_focus = None;
-                    self.close_drawer(ctx);
-                    self.do_story()
-                }
-                Some(kit::ChatAction::Route) => {
-                    self.drawer_prev_focus = None;
-                    self.close_drawer(ctx);
-                    self.do_route()
-                }
-                None => {}
-            }
         }
         // 抽屉画完了：Tab 的焦点在这里结算（只能在抽屉内循环）。
         if self.drawer_open {
@@ -2064,14 +1788,103 @@ impl eframe::App for VisitorApp {
             self.release_drawer_focus(ctx);
         }
 
-        // ⑧ 首次打开引导：没有配置也没有历史时，直接用一层选小妖。
-        //    选完写 guide_done=true，之后不再出现（只出现一次）。
+        // ⑥ 退出确认层：要管理员密码（后台配置），输错只提示、窗不关。
+        if self.exit_open {
+            self.exit_modal(ctx);
+        }
+
+        // ⑦ 首次打开引导：没有配置也没有历史时，直接用一层选小妖。
         if self.guide_open {
             self.guide(ctx);
         }
     }
 }
 
+impl VisitorApp {
+    /// 退出确认层：一个居中小卡，输入管理员密码 → 后台核对 → 通过才关窗。
+    fn exit_modal(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let mut submit = false;
+        egui::Area::new(egui::Id::new("exit-modal"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                let card_w = (screen.width() - kit::SP6 * 2.0).min(420.0);
+                let area =
+                    egui::Rect::from_center_size(screen.center(), egui::vec2(card_w, 220.0));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(area)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                egui::Frame::none()
+                    .fill(kit::C_CARD)
+                    .rounding(egui::Rounding::same(kit::R_MD))
+                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, kit::SP1),
+                        blur: 32.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(70),
+                    })
+                    .inner_margin(egui::Margin::symmetric(kit::SP5, kit::SP5))
+                    .show(&mut child, |ui| {
+                        ui.set_width(card_w - kit::SP5 * 2.0);
+                        ui.label(
+                            RichText::new("退出要管理员密码")
+                                .size(kit::T_TITLE)
+                                .strong()
+                                .color(kit::C_TEAL),
+                        );
+                        ui.add_space(kit::SP2);
+                        ui.label(
+                            RichText::new("密码由管理员在后台设置，问一下店里的人即可。")
+                                .size(kit::T_AUX)
+                                .color(kit::C_GREY),
+                        );
+                        ui.add_space(kit::SP3);
+                        let resp = ui.add_enabled(
+                            !self.exit_busy,
+                            egui::TextEdit::singleline(&mut self.exit_pwd)
+                                .password(true)
+                                .hint_text("管理员密码")
+                                .margin(egui::vec2(kit::SP3, kit::SP2)),
+                        );
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !self.exit_busy
+                        {
+                            submit = true;
+                        }
+                        if !self.exit_msg.is_empty() {
+                            ui.add_space(kit::SP2);
+                            ui.label(
+                                RichText::new(&self.exit_msg)
+                                    .size(kit::T_AUX)
+                                    .color(kit::C_RED),
+                            );
+                        }
+                        ui.add_space(kit::SP3);
+                        ui.horizontal(|ui| {
+                            let r = kit::primary_button(ui, "确定退出", kit::C_TEAL);
+                            if r.clicked() && !self.exit_busy {
+                                submit = true;
+                            }
+                            ui.add_space(kit::SP2);
+                            if kit::ghost_button(ui, "取消").clicked() {
+                                self.exit_open = false;
+                                self.exit_pwd.clear();
+                                self.exit_msg.clear();
+                            }
+                        });
+                    });
+            });
+        if submit {
+            self.start_exit_check();
+        }
+    }
+}
 impl VisitorApp {
     /// 首次打开引导：居中一层，三只小妖各一张卡，点哪只就用哪只开始。
     /// 这一层没有「跳过」——产品要求是「直接引导到选小妖」。
@@ -2183,3 +1996,4 @@ impl VisitorApp {
         }
     }
 }
+

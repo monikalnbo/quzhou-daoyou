@@ -8,6 +8,7 @@ pub mod api_contract;
 pub mod applog;
 pub mod data_keys;
 pub mod embedded;
+pub mod exit_gate;
 pub mod http_client;
 #[cfg(feature = "http-server")]
 pub mod admin_api;

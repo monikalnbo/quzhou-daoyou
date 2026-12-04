@@ -331,8 +331,68 @@ fn store_status(err: sanguai_domain::StoreError) -> (StatusCode, String) {
     (code, err.message)
 }
 
-async fn ping() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true, "service": "sanguai-server"}))
+/// `/v1/ping` 的查询参数。普通探活不带任何字段；游客端点「退出」时多带
+/// `exit_check=1&pwd=…`，走同一条路由做管理员密码旁路校验（不新增路由）。
+#[derive(serde::Deserialize, Default)]
+struct PingQuery {
+    #[serde(default)]
+    exit_check: Option<String>,
+    #[serde(default)]
+    pwd: Option<String>,
+}
+
+async fn ping(
+    State(st): State<ServerState>,
+    Query(q): Query<PingQuery>,
+) -> Json<serde_json::Value> {
+    let mut body = serde_json::json!({"ok": true, "service": "sanguai-server"});
+    // 退出校验是**旁路字段**：不带 exit_check 时回包和以前一模一样（老客户端不受影响）。
+    let asked = q
+        .exit_check
+        .as_deref()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if asked {
+        // 两个密码来源都算「后台定义的密码」：后台管理员密码（管理员可改），
+        // 以及部署方在后台配置库里手工写的 exit_password_hash。
+        let mut hashes: Vec<String> = Vec::new();
+        if let Some(h) = st.admin.password_hash() {
+            hashes.push(h);
+        }
+        let cfg_db = st.admin.db();
+        let cfg_hash = cfg_db
+            .as_ref()
+            .and_then(|db| crate::exit_gate::read_config(db, crate::exit_gate::EXIT_PASSWORD_FIELD));
+        if let Some(h) = cfg_hash.clone() {
+            hashes.push(h);
+        }
+        let require_raw = cfg_db
+            .as_ref()
+            .and_then(|db| crate::exit_gate::read_config(db, crate::exit_gate::EXIT_REQUIRE_FIELD));
+        let check = crate::exit_gate::verify_any(
+            &hashes,
+            require_raw.as_deref(),
+            q.pwd.as_deref().unwrap_or(""),
+        );
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("exit_ok".to_string(), serde_json::json!(check.exit_ok));
+            obj.insert("exit_set".to_string(), serde_json::json!(check.exit_set));
+            obj.insert(
+                "exit_require".to_string(),
+                serde_json::json!(check.exit_require),
+            );
+        }
+        // 审计：只记「谁在什么时候试退出、结果」，不记用户输入的明文口令。
+        crate::applog::info(
+            "窗口",
+            format!(
+                "退出密码校验 结果={} 已设密码={}",
+                if check.exit_ok { "通过" } else { "未通过" },
+                check.exit_set
+            ),
+        );
+    }
+    Json(body)
 }
 
 async fn chat(

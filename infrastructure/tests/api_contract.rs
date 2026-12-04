@@ -196,6 +196,53 @@ fn not_found_uses_central_code() {
     assert!(v["message"].as_str().unwrap_or("").contains("不存在"), "{v}");
 }
 
+/// 游客端「退出要管理员密码」：走 `/v1/ping?exit_check=1&pwd=…` 旁路校验。
+///
+/// * 不带 `exit_check`：回包只有 `ok/service`，老客户端 / 普通探活不受影响；
+/// * 带 `exit_check`：多回 `exit_ok/exit_set/exit_require` 三个字段；
+/// * 对错口令只回 `exit_ok=false`，**不**把明文口令或密码哈希写回响应。
+#[test]
+fn ping_exit_check_uses_admin_password_without_leaking_it() {
+    // 演示后台的管理员密码默认是 admin123（`SANGUAI_ADMIN_PASSWORD` 未设时）。
+    let expected = sanguai_infrastructure::platform_admin::demo_password();
+    let srv = start_server("exit-gate");
+
+    // 1) 普通探活：不带退出字段。
+    let (s, v, _) = get(&srv.addr, "/v1/ping");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["ok"], true, "{v}");
+    assert!(
+        v["data"].get("exit_ok").is_none(),
+        "没带 exit_check 不该多回退出字段：{v}"
+    );
+
+    // 2) 正确口令 → 放行。
+    let ok_path = format!(
+        "/v1/ping?exit_check=1&pwd={}",
+        sanguai_infrastructure::exit_gate::encode_query(&expected)
+    );
+    let (s, ok, _) = get(&srv.addr, &ok_path);
+    assert_eq!(s, 200, "{ok}");
+    assert_eq!(ok["data"]["exit_ok"], true, "管理员密码应能通过：{ok}");
+    assert_eq!(ok["data"]["exit_set"], true, "后台应标记「已设密码」：{ok}");
+    // 回包里不能出现明文口令 / 哈希。
+    let raw = ok.to_string();
+    assert!(!raw.contains(&expected), "回包泄露了明文密码：{raw}");
+    assert!(!raw.contains("pbkdf2"), "回包泄露了密码哈希：{raw}");
+
+    // 3) 错口令 → 不放行，但仍是正常 200（普通探活语义不变）。
+    let (s, bad, _) = get(&srv.addr, "/v1/ping?exit_check=1&pwd=definitely-wrong");
+    assert_eq!(s, 200, "{bad}");
+    assert_eq!(bad["data"]["exit_ok"], false, "错口令不该放行：{bad}");
+    assert_eq!(bad["data"]["exit_set"], true, "{bad}");
+    assert_eq!(bad["data"]["exit_require"], false, "{bad}");
+
+    // 4) 漏了口令（只带 exit_check）→ 按空口令处理，不放行。
+    let (s, empty, _) = get(&srv.addr, "/v1/ping?exit_check=1");
+    assert_eq!(s, 200, "{empty}");
+    assert_eq!(empty["data"]["exit_ok"], false, "{empty}");
+}
+
 #[test]
 fn handoff_roundtrip_and_events_ingest() {
     let srv = start_server("handoff");

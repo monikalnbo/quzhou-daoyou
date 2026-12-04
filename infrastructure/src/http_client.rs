@@ -453,6 +453,32 @@ impl VisitorClient {
         HttpBackendClient::decode(v)
     }
 
+    /// 退出前问后台：这个口令能不能关窗（后台管理员密码 / 配置项 `exit_password_hash`）。
+    ///
+    /// 走已白名单的 `/v1/ping`，只是多带 `exit_check=1&pwd=…`；后台有外包装时
+    /// [`crate::exit_gate::parse_reply`] 会先剥壳。网络不通返回 `Err`，调用方按
+    /// 「后台连不上」处理（见 `exit_gate::judge`），**不能**当成口令正确。
+    pub fn exit_check(&self, pwd: &str) -> Result<crate::exit_gate::ExitCheck, String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(2500))
+            .timeout(Duration::from_secs(6))
+            .build();
+        let url = format!(
+            "{}/v1/ping?exit_check=1&pwd={}",
+            self.base,
+            crate::exit_gate::encode_query(pwd)
+        );
+        let v: serde_json::Value = agent
+            .get(&url)
+            .set("X-App-Token", &self.token)
+            .call()
+            .map_err(HttpBackendClient::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        let v = HttpBackendClient::decode::<serde_json::Value>(v)?;
+        crate::exit_gate::parse_reply(&v)
+    }
+
     /// 在线指示灯：走鉴权过的 `/v1/ping`（连接超时 1.5 秒、整体 2 秒），
     /// 不再碰 `/healthz` —— 健康检查端点对游客端关闭。
     pub fn quick_ping(&self) -> Result<(), String> {

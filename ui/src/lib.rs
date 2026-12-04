@@ -136,22 +136,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
 
 pub fn setup_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
-    style.text_styles.insert(
-        egui::TextStyle::Heading,
-        egui::FontId::new(26.0, egui::FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Body,
-        egui::FontId::new(FS_BODY, egui::FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Button,
-        egui::FontId::new(15.0, egui::FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
-    );
+    set_text_styles(&mut style, FS_BODY);
     style.text_styles.insert(
         egui::TextStyle::Monospace,
         egui::FontId::new(14.0, egui::FontFamily::Monospace),
@@ -200,6 +185,50 @@ pub fn setup_style(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, C_LINE);
     v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, C_INK);
     ctx.set_style(style);
+}
+
+/// 正文字号可选范围（游客端「设置 → 字体大小」）。
+pub const FONT_BODY_MIN: f32 = 14.0;
+pub const FONT_BODY_MAX: f32 = 22.0;
+
+/// 走 `TextStyle::Body` 的字号记忆（`ctx.style().text_styles`），
+/// 和 `RichText::new(x).size(T_BODY)` 这类显式写死的不一样：换字号后自动跟着变。
+fn set_text_styles(style: &mut egui::Style, body: f32) {
+    // 其它字号跟正文按同一比例缩放，避免「正文变大、标题反而小」。
+    let k = body / FS_BODY;
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(26.0 * k, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(body, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(15.0 * k, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(FS_SUB * k, egui::FontFamily::Proportional),
+    );
+}
+
+/// 设置里的「字体大小」：把走 `TextStyle` 的全局字号改成 `body`，并把界面整体
+/// 缩放到基准值（基准 = 默认正文 15.5 / 当前正文 15.5 → 1.0，即不缩放）。
+///
+/// 为什么还要 `set_zoom_factor`：界面里大量文字是 `RichText::size(T_BODY)` 写死的，
+/// 只改 `TextStyle` 它们不跟着变。整体缩放在这里等价于「按比例放大界面」，
+/// 同时和 egui 自己的 Ctrl +/- 缩放走同一套，行为可预期。
+///
+/// 传进来的 `body` 会先钳到 [`FONT_BODY_MIN`, `FONT_BODY_MAX`]。
+pub fn apply_font_scale(ctx: &egui::Context, body: f32) {
+    let body = if body.is_finite() { body } else { FS_BODY };
+    let body = body.clamp(FONT_BODY_MIN, FONT_BODY_MAX);
+    let mut style = (*ctx.style()).clone();
+    set_text_styles(&mut style, body);
+    ctx.set_style(style);
+    ctx.set_zoom_factor((body / FS_BODY).clamp(0.9, 1.45));
 }
 
 // ---------------- 图片资源 ----------------
@@ -1596,6 +1625,337 @@ fn input_row(ui: &mut egui::Ui, state: &mut ChatState, action: &mut Option<ChatA
     if submit && !state.input.trim().is_empty() {
         *action = Some(ChatAction::Send(state.input.clone()));
     }
+}
+
+// ---------------- 游客端新首页：悬浮头像 / 胶囊输入 / 圆形按钮 ----------------
+
+/// 底部输入区：**胶囊形**外框（左右全圆）+ 一圈柔和阴影，右侧圆形的黛青发送键。
+///
+/// 阴影用的是 `egui::epaint::Shadow`（eframe/egui 0.29 没有 CSS 那种 box-shadow，
+/// 阴影是 `Frame::shadow` 交给 `epaint` 在图形后端画的一层模糊圆角矩形）。
+/// 置灰逻辑与 [`chat_compose`] 一致：离线 / 正在回复时整条不可用，并在下方给出原因。
+pub fn compose_block(
+    ui: &mut egui::Ui,
+    state: &mut ChatState,
+    offline: bool,
+    busy: Option<&str>,
+) -> Option<ChatAction> {
+    let enabled = !offline && busy.is_none();
+    let mut action = None;
+    let mut submit = false;
+    let pill_h = H_CTRL + SP3; // 52：胶囊高度
+    // 胶囊：白底 + 1px 细线 + 往下 2px 的 10px 模糊淡影（浮在米色背景上）。
+    let frame = egui::Frame::none()
+        .fill(if enabled { C_CARD } else { Color32::from_rgb(0xF2, 0xEE, 0xE4) })
+        .stroke(egui::Stroke::new(1.0_f32, if enabled { C_LINE } else { C_LINE }))
+        .rounding(egui::Rounding::same((pill_h * 0.5) as u8))
+        .shadow(egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 2.0),
+            blur: 10.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(if enabled { 26 } else { 10 }),
+        })
+        .inner_margin(egui::Margin::symmetric(SP4, SP1));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let send_d = pill_h - SP1; // 48：圆形发送键直径
+            let w = (ui.available_width() - send_d - SP2).max(80.0);
+            let resp = ui.add_enabled_ui(enabled, |ui| {
+                ui.add_sized(
+                    [w, pill_h - SP1],
+                    egui::TextEdit::singleline(&mut state.input)
+                        .hint_text(if enabled { "输入你的问题…" } else { "现在发不出去" })
+                        .frame(false)
+                        .margin(egui::vec2(0.0, 0.0))
+                        .font(egui::TextStyle::Body),
+                )
+            });
+            let te = resp.inner;
+            if enabled && te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if send_circle(ui, enabled, send_d).clicked() && enabled {
+                submit = true;
+            }
+        });
+    });
+    if submit && !state.input.trim().is_empty() {
+        action = Some(ChatAction::Send(state.input.trim().to_string()));
+    }
+    if !enabled {
+        ui.add_space(SP1);
+        let hint = if offline {
+            "当前连不上，这句话发不出去。检查一下网络，恢复后会自动继续。".to_string()
+        } else {
+            format!(
+                "{} 正回着上一条，等它说完再问下一句。",
+                busy.unwrap_or("小妖")
+            )
+        };
+        ui.label(RichText::new(hint).size(T_AUX).color(C_GOLD));
+    }
+    action
+}
+
+/// 圆形发送键：黛青实心圆 + 白色上箭头；不可用时整颗变浅灰。
+fn send_circle(ui: &mut egui::Ui, enabled: bool, d: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::click());
+    let fill = if enabled { C_TEAL } else { Color32::from_rgb(0xDD, 0xD8, 0xCB) };
+    let ink = if enabled { Color32::WHITE } else { C_GREY };
+    ui.painter().circle_filled(rect.center(), d * 0.5, fill);
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .circle_stroke(rect.center(), d * 0.5, egui::Stroke::new(2.0_f32, C_TEAL_SOFT));
+    }
+    // 上箭头（两条线 + 箭头），不依赖字体里有没有箭头字符。
+    let c = rect.center();
+    let s = d * 0.22;
+    let stroke = egui::Stroke::new(2.0_f32, ink);
+    ui.painter().line_segment([egui::pos2(c.x, c.y + s), egui::pos2(c.x, c.y - s)], stroke);
+    ui.painter().line_segment(
+        [egui::pos2(c.x - s * 0.7, c.y - s * 0.3), egui::pos2(c.x, c.y - s)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x + s * 0.7, c.y - s * 0.3), egui::pos2(c.x, c.y - s)],
+        stroke,
+    );
+    resp
+}
+
+/// 圆形小按钮的种类（左上设置 / 右上退出全屏）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CircleIcon {
+    /// 三道横杠（设置）
+    Bars,
+    /// 四角箭头（全屏 / 退出全屏）
+    Fullscreen,
+    /// 门 + 箭头（退出）
+    Exit,
+}
+
+/// 圆形小按钮：白底圆 + 细线 + 淡影，悬停/激活时填黛青。返回是否被点。
+pub fn circle_button(ui: &mut egui::Ui, kind: CircleIcon, active: bool, d: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::click());
+    let hovered = resp.hovered();
+    let on = active || hovered;
+    let fill = if on { C_TEAL } else { C_CARD };
+    let ink = if on { Color32::WHITE } else { C_TEAL };
+    let r = d * 0.5;
+    // 阴影：圆形按钮下面一层很淡的圆，做「浮起来」的视觉。
+    ui.painter()
+        .circle_filled(rect.center() + egui::vec2(0.0, 1.5), r, Color32::from_black_alpha(18));
+    ui.painter()
+        .circle(rect.center(), r, fill, egui::Stroke::new(1.0_f32, C_LINE));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.6_f32, ink);
+    match kind {
+        CircleIcon::Bars => {
+            for k in 0..3 {
+                let y = c.y - SP2 * 0.6 + k as f32 * SP2 * 0.6;
+                ui.painter()
+                    .line_segment([egui::pos2(c.x - SP3 * 0.5, y), egui::pos2(c.x + SP3 * 0.5, y)], stroke);
+            }
+        }
+        CircleIcon::Fullscreen => {
+            let s = SP3 * 0.55;
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = egui::pos2(c.x + sx * s, c.y + sy * s);
+                ui.painter().line_segment(
+                    [corner, egui::pos2(corner.x - sx * s * 0.7, corner.y)],
+                    stroke,
+                );
+                ui.painter().line_segment(
+                    [corner, egui::pos2(corner.x, corner.y - sy * s * 0.7)],
+                    stroke,
+                );
+            }
+        }
+        CircleIcon::Exit => {
+            // 门框（左侧竖线 + 上下短横）+ 向外的箭头。
+            let x0 = c.x - SP3 * 0.6;
+            ui.painter()
+                .line_segment([egui::pos2(x0, c.y - SP3 * 0.7), egui::pos2(x0, c.y + SP3 * 0.7)], stroke);
+            ui.painter().line_segment(
+                [egui::pos2(x0, c.y - SP3 * 0.7), egui::pos2(x0 + SP2 * 0.6, c.y - SP3 * 0.7)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(x0, c.y + SP3 * 0.7), egui::pos2(x0 + SP2 * 0.6, c.y + SP3 * 0.7)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(x0 + SP1, c.y), egui::pos2(c.x + SP3 * 0.7, c.y)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(c.x + SP3 * 0.7 - SP1, c.y - SP1), egui::pos2(c.x + SP3 * 0.7, c.y)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(c.x + SP3 * 0.7 - SP1, c.y + SP1), egui::pos2(c.x + SP3 * 0.7, c.y)],
+                stroke,
+            );
+        }
+    }
+    resp
+}
+
+/// 顶部悬浮的圆形头像（Muse 那种「一小团浮在页面上」的头像窗口），
+/// 右侧跟名字 + 状态小字。返回这一团的宽度。
+///
+/// 和 [`avatar_header`] 的区别：那个是通栏身份行（占满宽度、左对齐、底下一道线）；
+/// 这个是**一块浮起来的圆**，宽高各自固定，外面用 `Area` 摆在屏幕顶部中间，
+/// 不占正文宽度、也不是一条「栏」。
+pub fn floating_avatar(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    presence: Presence,
+    d: f32,
+) -> f32 {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::hover());
+    let c = rect.center();
+    let r = d * 0.5;
+    // 浮起来的影子：头像下面再画一个略大的半透明圆。
+    ui.painter()
+        .circle_filled(c + egui::vec2(0.0, 2.0), r + 1.0, Color32::from_black_alpha(20));
+    ui.painter().circle_filled(c, r, C_IMG_BG);
+    if let Some(t) = assets.avatar(monster.id) {
+        circle_image(ui.painter(), t, c, r - 1.0);
+    } else {
+        ui.painter().text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            monster.name.chars().next().unwrap_or('妖'),
+            egui::FontId::new(d * 0.45, egui::FontFamily::Proportional),
+            C_TEAL,
+        );
+    }
+    ui.painter().circle_stroke(
+        c,
+        r,
+        egui::Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 190)),
+    );
+
+    // 名字 + 状态紧贴头像右侧，整体垂直居中。
+    let text_x = rect.right() + SP3;
+    let name_font = egui::FontId::new(T_BODY, egui::FontFamily::Proportional);
+    let name = line_that_fits(ui, &monster.name, name_font.clone(), 200.0);
+    let name_w = ui
+        .ctx()
+        .fonts(|f| f.layout_no_wrap(name.clone(), name_font.clone(), C_TEAL).size().x);
+    ui.painter()
+        .text(egui::pos2(text_x, c.y - SP3 * 0.45), egui::Align2::LEFT_CENTER, name, name_font, C_TEAL);
+    let status_font = egui::FontId::new(T_AUX, egui::FontFamily::Proportional);
+    ui.painter().text(
+        egui::pos2(text_x, c.y + SP3 * 0.85),
+        egui::Align2::LEFT_CENTER,
+        presence.text(),
+        status_font,
+        presence.color(),
+    );
+    d + SP3 + name_w.max(48.0)
+}
+
+/// 顶栏悬浮头像的**动画版**：和 [`floating_avatar`] 同一块圆形位置，
+/// 但「回复中且开了动画」或「刚切换小妖」时铺动画帧，否则铺静态立绘。
+///
+/// 与 [`avatar_stage2`] 的区别：那个是占满正文宽度的头像台（圆径固定 76、
+/// 下方还有名字/状态/角标），这个是顶部的**一小团浮窗**（圆径由调用方给，
+/// 名字与状态在右边）。动画帧同样走圆形网格裁切，不会出现方角。
+pub fn floating_avatar_animated(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    presence: Presence,
+    busy: bool,
+    anim_on: bool,
+    switch_t: f64,
+    d: f32,
+) -> f32 {
+    let time = ui.input(|i| i.time);
+    let switching = switch_t >= 0.0 && time - switch_t < 0.45;
+    let animating = (busy && anim_on) || switching;
+    // 动画 60ms 一帧；待机时只做轻微浮动，90ms 足够。
+    ui.ctx()
+        .request_repaint_after(Duration::from_millis(if animating { 60 } else { 90 }));
+    let tex = if animating {
+        assets.frame(monster.id, time, ANIM_FPS)
+    } else {
+        assets.avatar(monster.id)
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::hover());
+    let c = rect.center();
+    let r = d * 0.5;
+    // 浮起来的影子 + 圆底 + 圆形裁切的立绘/动画帧 + 金色描边。
+    ui.painter()
+        .circle_filled(c + egui::vec2(0.0, 2.0), r + 1.0, Color32::from_black_alpha(20));
+    ui.painter().circle_filled(c, r, C_IMG_BG);
+    let fade = if switching {
+        ((time - switch_t) / 0.45).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let tint = Color32::from_white_alpha((fade * 255.0) as u8);
+    match tex {
+        Some(t) => {
+            // 画面按圆径的 1.6 倍铺（与 avatar_stage2 同一口径），人物不会被圆切掉。
+            let art = r * 2.0 * 1.6;
+            let img_rect = egui::Rect::from_center_size(c, egui::vec2(art, art));
+            avatar_in_circle(ui.painter(), t.id(), img_rect, c, r - 0.5, tint);
+        }
+        None => {
+            ui.painter().text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                monster.name.chars().next().unwrap_or('妖'),
+                egui::FontId::new(d * 0.45, egui::FontFamily::Proportional),
+                C_TEAL,
+            );
+        }
+    }
+    ui.painter().circle_stroke(
+        c,
+        r,
+        egui::Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(C_GOLD.r(), C_GOLD.g(), C_GOLD.b(), 190)),
+    );
+
+    let text_x = rect.right() + SP3;
+    let name_font = egui::FontId::new(T_BODY, egui::FontFamily::Proportional);
+    let name = line_that_fits(ui, &monster.name, name_font.clone(), 200.0);
+    let name_w = ui
+        .ctx()
+        .fonts(|f| f.layout_no_wrap(name.clone(), name_font.clone(), C_TEAL).size().x);
+    ui.painter()
+        .text(egui::pos2(text_x, c.y - SP3 * 0.45), egui::Align2::LEFT_CENTER, name, name_font, C_TEAL);
+    ui.painter().text(
+        egui::pos2(text_x, c.y + SP3 * 0.85),
+        egui::Align2::LEFT_CENTER,
+        presence.text(),
+        egui::FontId::new(T_AUX, egui::FontFamily::Proportional),
+        presence.color(),
+    );
+    d + SP3 + name_w.max(48.0)
+}
+
+/// 左侧抽屉的外框（设置从左上圆形按钮滑出）：白底 + 右侧投影。
+pub fn drawer_frame_left() -> egui::Frame {
+    egui::Frame::none()
+        .fill(C_CARD)
+        .stroke(egui::Stroke::new(1.0_f32, C_LINE))
+        .shadow(egui::epaint::Shadow {
+            offset: egui::vec2(SP1, 0.0),
+            blur: 24.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(40),
+        })
+        .inner_margin(egui::Margin::symmetric(SP4, SP4))
 }
 
 // ---------------- 首页信息架构（访客端重构） ----------------

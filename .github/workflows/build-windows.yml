@@ -145,6 +145,29 @@ jobs:
       - name: Unit tests (drawer tab focus ring)
         run: cargo test -p sanguai-ui --lib tab_tests
 
+      # 游客端「答完 2 分钟没有新问题就归档上下文」的纯函数单测：
+      # 计时从回答完成那刻起算；119 秒不收、120 秒收；回复中 / 又提问 / 没答过都不收。
+      # 规则在 `visitor/src/idle.rs`（新加的 [lib] target，名字 sanguai_visitor）：
+      # 主程序 exe 在 Windows 上是 GUI 子系统，测试框架没有控制台输出，所以纯逻辑
+      # 单独放 lib 里测，用 `--lib` 跑。
+      # 额外断言「真的跑了且数量够」，防止过滤器写错时 0 个测试也算绿。
+      - name: Unit tests (visitor context idle reset)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --lib idle -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "游客端上下文归档单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 2) { throw "游客端上下文归档测试只跑了 $n 个，少于预期的 2 个" }
+          foreach ($need in @("context_archives_two_minutes_after_answer", "idle_limit_is_configurable_for_acceptance")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "游客端上下文归档单测通过：$n 个"
+
       # 埋点：事件字典（11 个事件名齐全 / snake_case / 字段完整 / 匿名 id 形状）、
       # 有界队列满丢弃计数、写盘失败静默降级、默认关闭只落本地、上传前脱敏规则。
       # 用 pwsh 额外断言「真的跑了且数量够」，防止过滤器写错时 0 个测试也算绿。
@@ -209,9 +232,12 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          # 现在文件里共 7 个用例（本轮新增「关键：上报正向路径（开关打开 → 真发 → 服务端落盘 → 同 request_id 可查）」）。
-          if ($n -lt 7) { throw "契约测试只跑了 $n 个，少于预期的 7 个" }
-          Write-Host "API 契约集成测试通过：$n 个"
+          # 现在文件里共 8 个用例（本轮新增「游客端退出密码走 /v1/ping 旁路校验，不回显明文」）。
+          if ($n -lt 8) { throw "契约测试只跑了 $n 个，少于预期的 8 个" }
+          if ($txt -notmatch "ping_exit_check_uses_admin_password_without_leaking_it") {
+            throw "退出密码旁路校验用例没出现在输出里"
+          }
+          Write-Host "API 契约集成测试通过：$n 个（含退出密码校验）"
 
       # 客服 / 计费集成测试（第 16~30 项）：真起服务覆盖客服登录鉴权、抢单互斥、
       # 非法状态迁移被拒、mock 支付幂等（连打三次只入账一次）、额度用尽错误码、
@@ -817,7 +843,9 @@ jobs:
                 printf '   界面上没有地址 / token 的填写入口，也没有开发者开关。\n'
                 printf '   窗口默认**全屏**打开；按 F11 切回窗口 / 再按 F11 回全屏，Esc 也能退出全屏。\n'
                 printf '   左上三条杠打开设置抽屉（换小妖 / 调字号 / 退出），再按 Esc 或点空白处收起。\n'
-                printf '   点右上角「退出」要输管理员密码（由后台设置，前台不存密码）；输错只会提示，不会关窗。\n\n'
+                printf '   点右上角「退出」要输管理员密码（由后台设置，前台不存密码）；输错只会提示，不会关窗。\n'
+                printf '   界面上不显示历史对话列表；聊天记录仍在本机保存（visitor\\sanguai_visitor_db），只是不展示。\n'
+                printf '   一句回答结束 2 分钟没追问，当前这页上下文会自动归档，再从新问题聊起。\n\n'
               else
                 printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
               fi
