@@ -344,7 +344,7 @@ async fn admin_quota_put(State(st): State<ServerState>, req: Request<axum::body:
     if let Some(plan_id) = &body.plan_id {
         if body.quota_total.is_none() {
             match st.billing.change_plan(plan_id) {
-                Ok(()) => detail.push(format!("当前套餐改为 {plan_id}")),
+                Ok(view) => detail.push(format!("当前套餐改为 {}", view.plan_id)),
                 Err(e) => return api_err(e),
             }
         }

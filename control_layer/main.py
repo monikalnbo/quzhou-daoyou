@@ -37,6 +37,15 @@ DEFAULT_PORT = 8650
 DEFAULT_RUST = "http://127.0.0.1:8642"
 DEFAULT_APP_TOKEN = "sanguai-demo"
 
+# Windows 控制台默认代码页（cp1252 / cp936）编码不了中文日志，会把「自检通过」变成
+# UnicodeEncodeError 直接退出。这里把标准输出切到 UTF-8 且不因编码失败中断；
+# 老版本 Python / 被重定向时 reconfigure 不存在也无妨。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 

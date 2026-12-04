@@ -936,7 +936,7 @@ impl BillingStore {
             .iter_mut()
             .find(|p| p.plan_id == plan_id)
             .ok_or_else(|| ApiError::bad_request(code::PLAN_UNKNOWN, format!("套餐不存在：{plan_id}")))?;
-        p.quota_total = quota_total;
+        p.quota_total = quota_total as u64;
         Ok(())
     }
 

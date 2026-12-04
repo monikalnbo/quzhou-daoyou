@@ -378,7 +378,7 @@ impl PlatformAdmin {
             .as_ref()
             .and_then(|d| d.get("admin_config").ok().flatten())
             .and_then(|v| serde_json::from_slice::<AdminConfig>(&v).ok())
-            .unwrap_or_else(|| Self::seed_with_password(seed_password.unwrap_or_else(demo_password)));
+            .unwrap_or_else(|| Self::seed_with_password(seed_password.clone().unwrap_or_else(demo_password)));
         if cfg.password_hash.is_empty() {
             cfg.password_hash = hash_password(&seed_password.unwrap_or_else(demo_password));
         }
