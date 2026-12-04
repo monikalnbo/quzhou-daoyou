@@ -1641,7 +1641,6 @@ pub async fn serve(
     serve_with_shutdown_hook(services, addr, Arc::new(NoopShutdown)).await
 }
 
-/// 端口被占用等绑定失败时，返回一句人能看懂的中文错误（而不是 panic / 裸 io 错误）。
 /// 调用方自带 router 的版本：界面 / 测试要在同一进程里共享计费、后台配置和
 /// 商家存储实例，不能再让函数内部 `router(services)` 重新造一份。
 pub async fn serve_with_shutdown_hook_router(
@@ -1665,6 +1664,7 @@ pub async fn serve_with_shutdown_hook_router(
     Ok(())
 }
 
+/// 端口被占用等绑定失败时，返回一句人能看懂的中文错误（而不是 panic / 裸 io 错误）。
 pub fn bind_error_text(addr: &str, err: &std::io::Error) -> String {
     use std::io::ErrorKind;
     match err.kind() {
