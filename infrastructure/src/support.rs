@@ -856,14 +856,15 @@ impl Order {
 
 /// 计费上下文存储（内存；额度在服务端，已用次数只增不减）。
 pub struct BillingStore {
-    plans: Vec<Plan>,
+    /// 套餐表（后台可改总量 / 名称，用锁保护）。
+    plans: Mutex<Vec<Plan>>,
     inner: Mutex<BillingInner>,
 }
 
 impl BillingStore {
     pub fn new(plans: Vec<Plan>) -> Self {
         Self {
-            plans,
+            plans: Mutex::new(plans),
             inner: Mutex::new(BillingInner {
                 plan_id: "free".to_string(),
                 quota_used: 0,
@@ -883,18 +884,81 @@ impl BillingStore {
             .map_err(|_| ApiError::internal("计费存储锁失败"))
     }
 
-    pub fn plan(&self, plan_id: &str) -> Option<&Plan> {
-        self.plans.iter().find(|p| p.plan_id == plan_id)
+    fn plans_guard(&self) -> Result<std::sync::MutexGuard<'_, Vec<Plan>>, ApiError> {
+        self.plans
+            .lock()
+            .map_err(|_| ApiError::internal("套餐表锁失败"))
     }
 
-    pub fn plans(&self) -> &[Plan] {
-        &self.plans
-    }
-
-    fn current_plan(&self, inner: &BillingInner) -> Plan {
-        self.plan(&inner.plan_id)
+    pub fn plan(&self, plan_id: &str) -> Option<Plan> {
+        self.plans
+            .lock()
+            .ok()?
+            .iter()
+            .find(|p| p.plan_id == plan_id)
             .cloned()
-            .unwrap_or_else(|| self.plans[0].clone())
+    }
+
+    pub fn plans(&self) -> Vec<Plan> {
+        self.plans_guard().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// 当前套餐（套餐表里找不到时退回第一条）。
+    fn current_plan(&self, inner: &BillingInner) -> Plan {
+        let g = self.plans_guard();
+        match g {
+            Ok(g) => g
+                .iter()
+                .find(|p| p.plan_id == inner.plan_id)
+                .cloned()
+                .or_else(|| g.first().cloned())
+                .unwrap_or_else(|| {
+                    Plan {
+                        plan_id: "free".to_string(),
+                        name: "免费版".to_string(),
+                        quota_total: 0,
+                        price_cents: 0,
+                    }
+                }),
+            Err(_) => Plan {
+                plan_id: "free".to_string(),
+                name: "免费版".to_string(),
+                quota_total: 0,
+                price_cents: 0,
+            },
+        }
+    }
+
+    /// 后台改套餐总量（商家下次轮询 `/merchant/quota` 就能拉到新值）。
+    pub fn set_plan_quota(&self, plan_id: &str, quota_total: u32) -> Result<(), ApiError> {
+        let mut g = self.plans_guard()?;
+        let p = g
+            .iter_mut()
+            .find(|p| p.plan_id == plan_id)
+            .ok_or_else(|| ApiError::bad_request(code::PLAN_UNKNOWN, format!("套餐不存在：{plan_id}")))?;
+        p.quota_total = quota_total;
+        Ok(())
+    }
+
+    /// 后台改套餐名 / 价格（总量走 [`Self::set_plan_quota`]）。
+    pub fn set_plan_meta(&self, plan_id: &str, name: Option<String>, price_cents: Option<i64>) -> Result<(), ApiError> {
+        let mut g = self.plans_guard()?;
+        let p = g
+            .iter_mut()
+            .find(|p| p.plan_id == plan_id)
+            .ok_or_else(|| ApiError::bad_request(code::PLAN_UNKNOWN, format!("套餐不存在：{plan_id}")))?;
+        if let Some(n) = name {
+            if !n.trim().is_empty() {
+                p.name = n;
+            }
+        }
+        if let Some(v) = price_cents {
+            if v < 0 {
+                return Err(ApiError::bad_request(code::ORDER_AMOUNT_INVALID, "价格不能为负数"));
+            }
+            p.price_cents = v;
+        }
+        Ok(())
     }
 
     /// 当前套餐 + 额度。
@@ -928,7 +992,11 @@ impl BillingStore {
             Err(_) => return Vec::new(),
         };
         let used = g.quota_used;
-        self.plans
+        let plans = match self.plans_guard() {
+            Ok(g) => g.clone(),
+            Err(_) => Vec::new(),
+        };
+        plans
             .iter()
             .map(|p| PlanView {
                 plan_id: p.plan_id.clone(),

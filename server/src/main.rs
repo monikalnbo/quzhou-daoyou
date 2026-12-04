@@ -15,17 +15,35 @@ use egui::RichText;
 use sanguai_application::SanGuaiServices;
 use sanguai_domain::*;
 use sanguai_infrastructure::openai::{call_chat_completion, OpenAiGateway};
+use sanguai_infrastructure::platform_admin::{
+    AdminAuditEntry, EndpointConfig, ModelSource, PersonaConfig, PlatformAdmin, RoutingConfig,
+};
 use sanguai_infrastructure::sled_store::SledPlatformStore;
+use sanguai_infrastructure::support::{BillingStore, MerchantStore, SupportStore};
 use sanguai_infrastructure::telemetry;
 use sanguai_infrastructure::telemetry::event::*;
 use sanguai_infrastructure::{applog, db_path};
 use sanguai_ui as kit;
 use std::sync::Arc;
 
-fn build_services() -> (Arc<SanGuaiServices>, Arc<SledPlatformStore>) {
+fn build_services() -> (
+    Arc<SanGuaiServices>,
+    Arc<SledPlatformStore>,
+    Arc<sanguai_infrastructure::platform_admin::PlatformAdmin>,
+) {
     let store = SledPlatformStore::open(db_path("sanguai_db"));
     let config: Arc<dyn ConfigRepository> = store.clone();
-    let ai = OpenAiGateway::new(config.clone());
+    // 后台配置独立一个库：与业务库分开，坏了一个不影响另一个。
+    let admin = sanguai_infrastructure::platform_admin::PlatformAdmin::open(
+        db_path("sanguai_admin_db"),
+        None,
+    );
+    // 旁路挂接：应用层仍然只认 AiGateway::complete，这里在调用时实时读后台配置
+    // （模型来源 / 路由 / 人格 / 密钥），所以改完下一次请求即生效，不用重启。
+    let ai = sanguai_infrastructure::openai::AdminRoutingGateway::new(
+        admin.clone(),
+        OpenAiGateway::new(config.clone()),
+    );
     let services = Arc::new(SanGuaiServices::new(
         store.clone(),
         store.clone(),
@@ -37,7 +55,20 @@ fn build_services() -> (Arc<SanGuaiServices>, Arc<SledPlatformStore>) {
         store.clone(),
         store.clone(),
     ));
-    (services, store)
+    (services, store, admin)
+}
+
+/// 计费 / 客服 / 商家上下文：界面与 HTTP 用**同一份**（后台改额度，商家下一次轮询就能拉到）。
+fn build_stores() -> (
+    Arc<SupportStore>,
+    Arc<BillingStore>,
+    Arc<MerchantStore>,
+) {
+    (
+        Arc::new(SupportStore::demo()),
+        Arc::new(BillingStore::demo()),
+        Arc::new(MerchantStore::demo()),
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -58,7 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     telemetry::track(EventProps::AppStart(AppStartProps {
         site: "server".to_string(),
     }));
-    let (services, store) = build_services();
+    let (services, store, admin) = build_services();
+    let (support, billing, merchant) = build_stores();
 
     let headless = std::env::args().any(|a| a == "--headless")
         || std::env::var("SANGUAI_HEADLESS").map(|v| v == "1").unwrap_or(false);
@@ -67,8 +99,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if headless {
         applog::info("启动", "无窗口模式（--headless / SANGUAI_HEADLESS=1）：只跑 API");
         let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook(
-            services,
+        rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook_router(
+            sanguai_infrastructure::http_server::router_with_stores_and_admin(
+                services, support, billing, merchant, admin,
+            ),
             &addr,
             shutdown_hook,
         ))?;
@@ -83,14 +117,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(std::sync::Mutex::new(None));
     {
         let services = services.clone();
+        let admin = admin.clone();
+        let support = support.clone();
+        let billing = billing.clone();
+        let merchant = merchant.clone();
         applog::info("启动", "API 服务在后台线程启动，管理窗口在主线程");
         let api_addr = addr.clone();
         let api_err_thread = api_err.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
             if let Err(e) = rt.block_on(
-                sanguai_infrastructure::http_server::serve_with_shutdown_hook(
-                    services,
+                sanguai_infrastructure::http_server::serve_with_shutdown_hook_router(
+                    sanguai_infrastructure::http_server::router_with_stores_and_admin(
+                        services, support, billing, merchant, admin,
+                    ),
                     &api_addr,
                     shutdown_hook,
                 ),
@@ -112,6 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let app_services = services.clone();
+    let admin_for_ui = admin.clone();
+    let billing_for_ui = billing.clone();
     let result = eframe::run_native(
         "三小妖上岗 · 后台",
         options,
@@ -122,6 +164,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cc.egui_ctx,
                 app_services,
                 store,
+                admin_for_ui,
+                billing_for_ui,
                 api_err,
             )))
         }),
@@ -143,6 +187,12 @@ enum View {
     Shops,
     Weekly,
     Logs,
+    Account,
+    Models,
+    Personas,
+    Quota,
+    Endpoints,
+    Audit,
 }
 
 struct AdminApp {
@@ -163,16 +213,52 @@ struct AdminApp {
     api_addr: String,
     /// API 服务启动失败原因（端口被占用等）；`Some` 时概览页标红。
     api_err: Arc<std::sync::Mutex<Option<String>>>,
+    // ---- 后台总控制端 ----
+    admin: Arc<PlatformAdmin>,
+    billing: Arc<BillingStore>,
+    /// 管理员登录表单
+    admin_user: String,
+    admin_pwd: String,
+    /// 管理员 token（None = 未登录；界面上改配置前必须先登录）
+    admin_token: Option<String>,
+    /// 本机 API 连不上时，配置页仍可用（直接改本机存储）；下面这个开关让用户自己选
+    direct_local: bool,
+    /// 模型来源草稿（整批编辑后一次保存）
+    sources: Vec<ModelSource>,
+    routing: RoutingConfig,
+    personas: Vec<PersonaConfig>,
+    endpoints: EndpointConfig,
+    /// 各页自己的输入框
+    import_json: String,
+    new_source_id: String,
+    quota_used_input: String,
+    quota_total_input: String,
+    quota_plan_input: String,
+    old_pwd: String,
+    new_pwd: String,
+    admin_status: String,
 }
 
 impl AdminApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &egui::Context,
         services: Arc<SanGuaiServices>,
         store: Arc<SledPlatformStore>,
+        admin: Arc<PlatformAdmin>,
+        billing: Arc<BillingStore>,
         api_err: Arc<std::sync::Mutex<Option<String>>>,
     ) -> Self {
         let settings = store.ai_settings();
+        // 界面一打开就把后台配置读出来当草稿（还没登录也能看，改才需要登录）。
+        let sources = admin.sources_masked();
+        let routing = admin.routing();
+        let personas = admin.personas();
+        let endpoints = admin.endpoints();
+        let (quota_used, quota_total, quota_plan) = match billing.quota() {
+            Ok(q) => (q.quota_used, q.quota_total, q.plan_id),
+            Err(_) => (0, 0, String::new()),
+        };
         Self {
             advertise_addr: store.advertise_addr(),
             token: store.app_token(),
@@ -187,6 +273,229 @@ impl AdminApp {
             status: String::new(),
             api_addr: sanguai_infrastructure::http_server::resolve_addr(),
             api_err,
+            admin,
+            billing,
+            admin_user: "admin".to_string(),
+            admin_pwd: String::new(),
+            admin_token: None,
+            direct_local: true,
+            sources,
+            routing,
+            personas,
+            endpoints,
+            import_json: String::new(),
+            new_source_id: String::new(),
+            quota_used_input: quota_used.to_string(),
+            quota_total_input: quota_total.to_string(),
+            quota_plan_input: quota_plan,
+            old_pwd: String::new(),
+            new_pwd: String::new(),
+            admin_status: String::new(),
+        }
+    }
+
+    // ---------------- 后台控制端：动作 ----------------
+
+    fn load_admin_state(&mut self) {
+        self.sources = self.admin.sources_masked();
+        self.routing = self.admin.routing();
+        self.personas = self.admin.personas();
+        self.endpoints = self.admin.endpoints();
+        if let Ok(q) = self.billing.quota() {
+            self.quota_used_input = q.quota_used.to_string();
+            self.quota_total_input = q.quota_total.to_string();
+            self.quota_plan_input = q.plan_id;
+        }
+    }
+
+    /// 本地直连：直接改本机存储（管理员必须已登录后台，避免谁都改额度）。
+    fn require_login(&mut self) -> bool {
+        if self.admin_token.is_some() {
+            true
+        } else {
+            self.admin_status = "请先在「管理员账号」页登录（默认账号 admin，密码见启动日志 / 配置）。".to_string();
+            self.view = View::Account;
+            false
+        }
+    }
+
+    fn do_admin_login(&mut self) {
+        let pw = self.admin_pwd.trim().to_string();
+        if pw.is_empty() {
+            self.admin_status = "请先输入管理员密码。".to_string();
+            return;
+        }
+        match self.admin.login(self.admin_user.trim(), &pw) {
+            Ok((token, _)) => {
+                self.admin_token = Some(token);
+                self.admin_pwd.clear();
+                self.admin_status = "登录成功：现在可以改模型、人格、额度、端点、密码。".to_string();
+                self.load_admin_state();
+            }
+            Err(e) => self.admin_status = format!("登录失败：{}", e.message),
+        }
+    }
+
+    fn do_save_sources(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self.admin.save_sources(&actor, self.sources.clone()) {
+            Ok(list) => {
+                self.sources = list;
+                self.admin_status = "模型来源已保存：下一次提问即生效（不用重启）。".to_string();
+            }
+            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+        }
+    }
+
+    fn do_save_routing(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self.admin.set_routing(&actor, self.routing.clone()) {
+            Ok(r) => {
+                self.routing = r;
+                self.admin_status = "路由已保存：全局默认 + 每只小妖单独指定已生效。".to_string();
+            }
+            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+        }
+    }
+
+    fn do_save_personas(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self.admin.set_personas(&actor, self.personas.clone()) {
+            Ok(p) => {
+                self.personas = p;
+                self.admin_status = "小妖人设已保存：名字 / 提示词 / 可用模型已生效。".to_string();
+            }
+            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+        }
+    }
+
+    fn do_save_endpoints(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self.admin.set_endpoints(&actor, self.endpoints.clone()) {
+            Ok(ep) => {
+                self.endpoints = ep;
+                self.admin_status = "端点配置已保存（客户端下次重启读取新地址）。".to_string();
+            }
+            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+        }
+    }
+
+    fn do_save_quota(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        let plan = self.quota_plan_input.trim().to_string();
+        let used = self.quota_used_input.trim().parse::<u64>();
+        let total = self.quota_total_input.trim().parse::<u32>();
+        if let Ok(u) = used {
+            if let Err(e) = self.billing.set_quota_used(u) {
+                self.admin_status = format!("改已用失败：{}", e.message);
+                return;
+            }
+            self.admin.audit(&actor, "quota.update", "billing", format!("已用改为 {u}"));
+        }
+        if let Ok(t) = total {
+            match self.billing.set_plan_quota(&plan, t) {
+                Ok(()) => self
+                    .admin
+                    .audit(&actor, "quota.update", &plan, format!("套餐总量改为 {t}")),
+                Err(e) => {
+                    self.admin_status = format!("改套餐总量失败：{}", e.message);
+                    return;
+                }
+            }
+        }
+        if let Err(e) = self.billing.change_plan(&plan) {
+            self.admin_status = format!("改套餐失败：{}", e.message);
+            return;
+        }
+        self.admin_status =
+            "额度/套餐已保存：商家端 15 秒内轮询 /merchant/quota 就能拉到新值。".to_string();
+    }
+
+    fn do_change_password(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self
+            .admin
+            .change_password(&actor, self.old_pwd.trim(), self.new_pwd.trim())
+        {
+            Ok(()) => {
+                self.old_pwd.clear();
+                self.new_pwd.clear();
+                self.admin_token = None; // 改密后旧 token 全部失效
+                self.admin_status = "密码已修改，已自动登出，请用新密码重新登录。".to_string();
+            }
+            Err(e) => self.admin_status = format!("改密失败：{}", e.message),
+        }
+    }
+
+    fn do_import_json(&mut self) {
+        if !self.require_login() {
+            return;
+        }
+        let actor = self.actor_name();
+        match self.admin.import_json(&actor, &self.import_json) {
+            Ok(list) => {
+                self.sources = list;
+                self.admin_status = "导入成功，已生效。".to_string();
+            }
+            Err(e) => self.admin_status = format!("导入失败（线上配置未改动）：{}", e.message),
+        }
+    }
+
+    fn do_export_json(&mut self) {
+        self.import_json = self.admin.export_json();
+        self.admin_status = "已导出到下方文本框（Key 已打码，可直接贴给别人）。".to_string();
+    }
+
+    fn do_test_source(&mut self, idx: usize) {
+        let Some(src) = self.sources.get(idx).cloned() else {
+            return;
+        };
+        // 测试用真实 key：界面只有打码值，这里从存储里取原值
+        let real = self
+            .admin
+            .sources()
+            .into_iter()
+            .find(|s| s.id == src.id)
+            .map(|s| s.api_key)
+            .unwrap_or_default();
+        let settings = AiSettings {
+            base_url: src.base_url.clone(),
+            api_key: real,
+            model: src.model.clone(),
+            ai_enabled: true,
+        };
+        match call_chat_completion(&settings, "你是一个连通性测试助手。", "请只回复：连接成功") {
+            Ok(text) => {
+                let brief: String = text.chars().take(60).collect();
+                self.admin_status = format!("来源 {} 测试成功，模型回复：{brief}", src.id);
+            }
+            Err(e) => self.admin_status = format!("来源 {} 测试失败：{e}", src.id),
+        }
+    }
+
+    fn actor_name(&self) -> String {
+        if self.admin_token.is_some() {
+            "admin".to_string()
+        } else {
+            "local-ui".to_string()
         }
     }
 
@@ -253,7 +562,13 @@ impl eframe::App for AdminApp {
                 ui.add_space(24.0);
                 for (view, label) in [
                     (View::Overview, "总览"),
-                    (View::Ai, "AI 配置"),
+                    (View::Account, "管理员账号"),
+                    (View::Models, "模型与路由"),
+                    (View::Personas, "小妖人设"),
+                    (View::Quota, "额度与套餐"),
+                    (View::Endpoints, "集中端点"),
+                    (View::Audit, "审计日志"),
+                    (View::Ai, "AI 兜底配置"),
                     (View::Shops, "店铺列表"),
                     (View::Weekly, "小妖周报"),
                     (View::Logs, "咨询记录"),
@@ -288,6 +603,12 @@ impl eframe::App for AdminApp {
                 ui.set_width(ui.available_width());
                 match self.view {
                     View::Overview => self.view_overview(ui),
+                    View::Account => self.view_account(ui),
+                    View::Models => self.view_models(ui),
+                    View::Personas => self.view_personas(ui),
+                    View::Quota => self.view_quota(ui),
+                    View::Endpoints => self.view_endpoints(ui),
+                    View::Audit => self.view_audit(ui),
                     View::Ai => self.view_ai(ui),
                     View::Shops => self.view_shops(ui),
                     View::Weekly => self.view_weekly(ui),
@@ -299,6 +620,439 @@ impl eframe::App for AdminApp {
 }
 
 impl AdminApp {
+
+    // ================= 后台总控制端各页 =================
+
+    fn view_account(&mut self, ui: &mut egui::Ui) {
+        kit::header(ui, "管理员账号", "后台改配置前先登录：账号密码都在配置里，不写死", "平台上下文");
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (state, color) = if self.admin_token.is_some() {
+                ("● 已登录（管理员）".to_string(), kit::C_TEAL)
+            } else {
+                ("○ 未登录：可以查看，改配置前请先登录".to_string(), kit::C_GREY)
+            };
+            ui.label(RichText::new(state).strong().color(color));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "第一次启动时密码按顺序取：环境变量 SANGUAI_ADMIN_PASSWORD → 安装目录密码文件 → 演示默认 admin123。\n                     演示默认值只用于本机试用，正式使用请在下面改成自己的密码。",
+                )
+                .size(13.0)
+                .color(kit::C_GREY),
+            );
+            ui.add_space(12.0);
+            let fw = ui.available_width().min(420.0);
+            if self.admin_token.is_none() {
+                kit::form_label(ui, "管理员账号");
+                kit::form_input(ui, &mut self.admin_user, "admin", fw);
+                kit::form_label(ui, "密码");
+                ui.add_sized(
+                    [fw, 40.0],
+                    egui::TextEdit::singleline(&mut self.admin_pwd).password(true).hint_text("••••••"),
+                );
+                ui.add_space(8.0);
+                if kit::primary_button(ui, "登录", kit::C_TEAL).clicked() {
+                    self.do_admin_login();
+                }
+            } else {
+                if kit::ghost_button(ui, "退出登录").clicked() {
+                    self.admin_token = None;
+                    self.admin_status = "已退出登录。".to_string();
+                }
+            }
+            ui.add_space(16.0);
+            kit::hline(ui);
+            ui.add_space(12.0);
+            ui.label(RichText::new("修改密码").size(16.0).strong().color(kit::C_TEAL));
+            ui.label(
+                RichText::new("改密后所有已登录的管理员 token 立刻失效，需要重新登录；游客端「退出密码」也跟着变。")
+                    .size(12.5)
+                    .color(kit::C_GREY),
+            );
+            ui.add_space(8.0);
+            kit::form_label(ui, "原密码");
+            ui.add_sized(
+                [fw, 40.0],
+                egui::TextEdit::singleline(&mut self.old_pwd).password(true).hint_text("••••••"),
+            );
+            kit::form_label(ui, "新密码（至少 6 位）");
+            ui.add_sized(
+                [fw, 40.0],
+                egui::TextEdit::singleline(&mut self.new_pwd).password(true).hint_text("••••••"),
+            );
+            ui.add_space(8.0);
+            if kit::primary_button(ui, "修改密码", kit::C_RED).clicked() {
+                self.do_change_password();
+            }
+            if !self.admin_status.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&self.admin_status).size(13.0).color(kit::C_GOLD));
+            }
+        });
+    }
+
+    fn view_models(&mut self, ui: &mut egui::Ui) {
+        kit::header(ui, "模型与路由", "每只小妖可以单独选模型；改完下次提问即生效，不用重启", "平台上下文");
+        if let Some(src) = self.admin.resolve_source("") {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("当前实际生效").size(16.0).strong().color(kit::C_TEAL));
+                ui.label(format!("全局默认 → {}（{} / {}）", src.name, src.model, src.alias));
+            });
+        }
+        ui.add_space(12.0);
+        // 先拷一份草稿：界面里改的是草稿，点「保存」才写回生效配置。
+        let mut draft: Vec<ModelSource> = self.sources.clone();
+        let mut remove: Option<usize> = None;
+        let mut test: Option<usize> = None;
+        let source_count = draft.len();
+        for (i, src) in draft.iter_mut().enumerate() {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut src.enabled, "启用");
+                    ui.label(
+                        RichText::new(format!("来源 {}", src.id))
+                            .size(15.0)
+                            .strong()
+                            .color(kit::C_TEAL),
+                    );
+                });
+                let fw = ui.available_width().min(520.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        kit::form_label(ui, "展示名");
+                        kit::form_input(ui, &mut src.name, "例如 豆包-主力", fw / 2.0 - 8.0);
+                        kit::form_label(ui, "接口地址 base_url");
+                        kit::form_input(ui, &mut src.base_url, "https://…/v1", fw / 2.0 - 8.0);
+                        kit::form_label(ui, "模型名");
+                        kit::form_input(ui, &mut src.model, "gpt-4o-mini", fw / 2.0 - 8.0);
+                    });
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        kit::form_label(ui, "API Key（只显示打码值；留空/保留 **** 即不修改）");
+                        kit::form_input(ui, &mut src.api_key, "****", fw / 2.0 - 8.0);
+                        kit::form_label(ui, "模型别名（运营看的名）");
+                        kit::form_input(ui, &mut src.alias, "可选", fw / 2.0 - 8.0);
+                        kit::form_label(ui, "倍率 / 并发 / 超时(ms)");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut src.multiplier).speed(0.1));
+                            ui.add(egui::DragValue::new(&mut src.concurrency).range(1..=128));
+                            ui.add(egui::DragValue::new(&mut src.timeout_ms).range(1000..=300000));
+                        });
+                        kit::form_label(ui, "重试 / 失败冷却(ms) / 排队上限");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut src.retries).range(0..=10));
+                            ui.add(egui::DragValue::new(&mut src.cooldown_ms).range(0..=600000));
+                            ui.add(egui::DragValue::new(&mut src.queue_limit).range(0..=64));
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if kit::ghost_button(ui, "测试连接").clicked() {
+                        test = Some(i);
+                    }
+                    if source_count > 1 && kit::ghost_button(ui, "删除这个来源").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+        self.sources = draft;
+        if let Some(i) = test {
+            self.do_test_source(i);
+        }
+        if let Some(i) = remove {
+            let gone = self.sources.remove(i);
+            self.admin_status = format!("已从草稿移除 {}，点「保存全部来源」后生效。", gone.id);
+        }
+        ui.horizontal(|ui| {
+            kit::form_input(ui, &mut self.new_source_id, "新来源 id（英文，如 night）", 220.0);
+            if kit::ghost_button(ui, "加一个来源").clicked() {
+                let id = sanguai_infrastructure::platform_admin::normalize_id(&self.new_source_id);
+                if id.is_empty() || self.sources.iter().any(|s| s.id == id) {
+                    self.admin_status = "来源 id 为空或已存在。".to_string();
+                } else {
+                    self.sources.push(ModelSource {
+                        id,
+                        name: "新来源".to_string(),
+                        base_url: "https://api.openai.com/v1".to_string(),
+                        api_key: String::new(),
+                        model: "gpt-4o-mini".to_string(),
+                        alias: String::new(),
+                        multiplier: 1.0,
+                        concurrency: 4,
+                        queue_limit: 8,
+                        timeout_ms: 25_000,
+                        retries: 1,
+                        cooldown_ms: 30_000,
+                        enabled: true,
+                    });
+                    self.new_source_id.clear();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        if kit::primary_button(ui, "保存全部来源", kit::C_TEAL).clicked() {
+            self.do_save_sources();
+        }
+        ui.add_space(16.0);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("路由：全局默认 + 每只小妖").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(6.0);
+            self.routing_default_row(ui);
+            let names: Vec<(String, String)> = self
+                .personas
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
+            for (id, name) in names {
+                self.routing_monster_row(ui, &id, &name);
+            }
+            if kit::primary_button(ui, "保存路由", kit::C_TEAL).clicked() {
+                self.do_save_routing();
+            }
+        });
+        ui.add_space(16.0);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("JSON 导入 / 导出").size(16.0).strong().color(kit::C_TEAL));
+            ui.label(
+                RichText::new("非法 JSON 或字段不合法时会整批拒绝，线上配置不会变化。导出的 Key 已打码。")
+                    .size(12.5)
+                    .color(kit::C_GREY),
+            );
+            ui.add_space(6.0);
+            ui.add_sized(
+                [ui.available_width().min(560.0), 120.0],
+                egui::TextEdit::multiline(&mut self.import_json)
+                    .hint_text("{\"sources\": [...]}"),
+            );
+            ui.horizontal(|ui| {
+                if kit::ghost_button(ui, "导出当前配置").clicked() {
+                    self.do_export_json();
+                }
+                if kit::primary_button(ui, "导入", kit::C_TEAL).clicked() {
+                    self.do_import_json();
+                }
+            });
+        });
+        if !self.admin_status.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(&self.admin_status).size(13.0).color(kit::C_GOLD));
+        }
+    }
+
+    /// 可选项：当前已启用的来源（id + 模型名）。
+    fn source_choices(&self) -> Vec<(String, String)> {
+        self.sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| (s.id.clone(), format!("{}（{}）", s.id, s.model)))
+            .collect()
+    }
+
+    fn routing_default_row(&mut self, ui: &mut egui::Ui) {
+        let choices = self.source_choices();
+        let mut cur = self.routing.default_source.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("全局默认").size(13.0).color(kit::C_GREY));
+            egui::ComboBox::from_id_source("admin-routing-default")
+                .selected_text(cur.clone())
+                .show_ui(ui, |ui| {
+                    for (id, label) in &choices {
+                        ui.selectable_value(&mut cur, id.clone(), label);
+                    }
+                });
+            if let Some(src) = self.admin.resolve_source("") {
+                ui.label(
+                    RichText::new(format!("实际生效：{} / {}", src.model, src.alias))
+                        .size(12.5)
+                        .color(kit::C_TEAL),
+                );
+            }
+        });
+        self.routing.default_source = cur;
+    }
+
+    fn routing_monster_row(&mut self, ui: &mut egui::Ui, mid: &str, name: &str) {
+        let choices = self.source_choices();
+        let mut cur = self.routing.monsters.get(mid).cloned().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).size(13.0).color(kit::C_GREY));
+            let combo_id = format!("admin-routing-{mid}");
+            egui::ComboBox::from_id_source(combo_id)
+                .selected_text(if cur.is_empty() {
+                    "跟随默认".to_string()
+                } else {
+                    cur.clone()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut cur, String::new(), "跟随默认");
+                    for (id, label) in &choices {
+                        ui.selectable_value(&mut cur, id.clone(), label);
+                    }
+                });
+            if let Some(src) = self.admin.resolve_source(mid) {
+                ui.label(
+                    RichText::new(format!("实际生效：{} / {}", src.model, src.alias))
+                        .size(12.5)
+                        .color(kit::C_TEAL),
+                );
+            }
+        });
+        if cur.is_empty() {
+            self.routing.monsters.remove(mid);
+        } else {
+            self.routing.monsters.insert(mid.to_string(), cur);
+        }
+    }
+
+    fn view_personas(&mut self, ui: &mut egui::Ui) {
+        kit::header(ui, "小妖人设", "名字、提示词、可用模型；改完下次提问即生效", "平台上下文");
+        let source_ids: Vec<String> = self.sources.iter().map(|s| s.id.clone()).collect();
+        for p in self.personas.iter_mut() {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut p.enabled, "启用");
+                    kit::form_input(ui, &mut p.name, "小妖名字", 220.0);
+                });
+                let fw = ui.available_width().min(560.0);
+                kit::form_label(ui, "提示词（人设 / 回答约束）");
+                ui.add_sized(
+                    [fw, 96.0],
+                    egui::TextEdit::multiline(&mut p.prompt),
+                );
+                kit::form_label(ui, "可选模型（不勾 = 全部已启用来源都可以）");
+                ui.horizontal_wrapped(|ui| {
+                    for sid in &source_ids {
+                        let mut on = p.source_ids.contains(sid);
+                        if ui.checkbox(&mut on, sid).changed() {
+                            if on {
+                                p.source_ids.push(sid.clone());
+                            } else {
+                                p.source_ids.retain(|x| x != sid);
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+        if kit::primary_button(ui, "保存人设", kit::C_TEAL).clicked() {
+            self.do_save_personas();
+        }
+        if !self.admin_status.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(&self.admin_status).size(13.0).color(kit::C_GOLD));
+        }
+    }
+
+    fn view_quota(&mut self, ui: &mut egui::Ui) {
+        kit::header(ui, "额度与套餐", "后台改了，商家端下一次轮询就能拉到", "平台上下文");
+        let plans = self.billing.all_plans();
+        let quota = self.billing.quota().ok();
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(q) = &quota {
+                ui.label(format!(
+                    "当前套餐：{} · 已用 {} / 共 {} · 剩余 {}",
+                    q.plan_id, q.quota_used, q.quota_total, q.quota_remaining
+                ));
+            }
+            ui.add_space(10.0);
+            let fw = ui.available_width().min(420.0);
+            kit::form_label(ui, "当前套餐 id");
+            kit::form_input(ui, &mut self.quota_plan_input, "free / pro", fw);
+            kit::form_label(ui, "已用次数");
+            kit::form_input(ui, &mut self.quota_used_input, "0", fw);
+            kit::form_label(ui, "该套餐总量");
+            kit::form_input(ui, &mut self.quota_total_input, "20", fw);
+            if kit::primary_button(ui, "保存额度与套餐", kit::C_TEAL).clicked() {
+                self.do_save_quota();
+            }
+        });
+        ui.add_space(12.0);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("套餐表").size(16.0).strong().color(kit::C_TEAL));
+            for p in &plans {
+                ui.label(format!(
+                    "· {}（{}）：总量 {} · 价格 {} 分",
+                    p.plan_id, p.name, p.quota_total, p.price_cents
+                ));
+            }
+        });
+        if !self.admin_status.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(&self.admin_status).size(13.0).color(kit::C_GOLD));
+        }
+    }
+
+    fn view_endpoints(&mut self, ui: &mut egui::Ui) {
+        kit::header(ui, "集中端点", "三端 + 控制层地址集中在这里改", "平台上下文");
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let fw = ui.available_width().min(520.0);
+            let ep = &mut self.endpoints;
+            kit::form_label(ui, "后台 API 地址");
+            kit::form_input(ui, &mut ep.api_base, "http://127.0.0.1:8642", fw);
+            kit::form_label(ui, "客服端地址");
+            kit::form_input(ui, &mut ep.support_base, "http://127.0.0.1:8642", fw);
+            kit::form_label(ui, "商家端地址");
+            kit::form_input(ui, &mut ep.merchant_base, "http://127.0.0.1:8642", fw);
+            kit::form_label(ui, "游客端地址");
+            kit::form_input(ui, &mut ep.visitor_base, "http://127.0.0.1:8642", fw);
+            ui.add_space(8.0);
+            ui.checkbox(&mut ep.control_layer_enabled, "启用 Python 控制层（模型调用 / 限流 / 统计交给它）");
+            ui.checkbox(&mut ep.control_layer_autostart, "启动时自动拉起控制层进程");
+            kit::form_label(ui, "控制层地址");
+            kit::form_input(ui, &mut ep.control_layer_base, "http://127.0.0.1:8650", fw);
+            if kit::primary_button(ui, "保存端点", kit::C_TEAL).clicked() {
+                self.do_save_endpoints();
+            }
+        });
+        ui.add_space(12.0);
+        let c = self.admin.control_status();
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("控制层状态").size(16.0).strong().color(kit::C_TEAL));
+            ui.label(format!("启用：{} · 自动拉起：{} · 地址：{}", c.enabled, c.autostart, if c.base_url.is_empty() { "未填" } else { &c.base_url }));
+            ui.label(format!("最近探测：{} {}", c.state, c.detail));
+        });
+        if !self.admin_status.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(&self.admin_status).size(13.0).color(kit::C_GOLD));
+        }
+    }
+
+    fn view_audit(&mut self, ui: &mut egui::Ui) {
+        kit::header(ui, "审计日志", "谁 / 改了什么 / 什么时候；不含密钥与密码", "平台上下文");
+        let entries: Vec<AdminAuditEntry> = self.admin.audit_tail(100);
+        if entries.is_empty() {
+            ui.label(RichText::new("还没有写操作记录。").color(kit::C_GREY));
+            return;
+        }
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for e in entries.iter().rev() {
+                ui.label(
+                    RichText::new(format!("#{} · 操作者 {} · {}", e.seq, e.actor, e.action))
+                        .size(13.5)
+                        .strong()
+                        .color(kit::C_TEAL),
+                );
+                ui.label(RichText::new(format!("对象：{} · {}", e.target, e.detail)).size(12.5).color(kit::C_GREY));
+                ui.add_space(8.0);
+            }
+        });
+    }
+
     fn view_overview(&mut self, ui: &mut egui::Ui) {
         kit::header(ui, "后台总览", "数据都在这一台机器上", "平台上下文");
         let stats = self.services.today_stats(None);

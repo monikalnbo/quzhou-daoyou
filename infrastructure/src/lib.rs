@@ -10,9 +10,12 @@ pub mod data_keys;
 pub mod embedded;
 pub mod http_client;
 #[cfg(feature = "http-server")]
+pub mod admin_api;
+#[cfg(feature = "http-server")]
 pub mod http_server;
 pub mod metrics;
 pub mod openai;
+pub mod platform_admin;
 pub mod prefs;
 pub mod sled_store;
 pub mod support;

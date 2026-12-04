@@ -143,6 +143,23 @@
 | POST | `/billing/orders/{id}/mock-fail` | **需客服 token，仅演示用**：模拟支付失败 | `OrderView` |
 | POST | `/billing/orders/{id}/cancel` | **需客服 token**：取消订单 | `OrderView` |
 
+| POST | `/admin/login` | 管理员登录（账号 + 密码，密码来自配置不写死） | `{token, username, expires_ms}` |
+| GET | `/admin/session` | **需管理员/客服 token**：当前会话与配置摘要 | `{username, sources, personas, control}` |
+| POST | `/admin/logout` | **需管理员 token**：注销当前 token | `{logged_out}` |
+| POST | `/admin/password` | **需管理员 token**：改管理员密码（≥6 位，旧 token 全部失效） | `{ok}` |
+| GET / PUT | `/admin/models` | **需管理员 token**：模型来源列表（Key 打码）/ 整批保存 | `[ModelSource]` |
+| GET | `/admin/models/export` | **需管理员 token**：导出配置 JSON（Key 打码） | `{json}` |
+| POST | `/admin/models/import` | **需管理员 token**：导入 JSON（非法整批拒绝、线上不变） | `[ModelSource]` |
+| GET / PUT | `/admin/routing` | **需管理员 token**：全局默认 + 每只小妖路由 | `RoutingConfig` |
+| GET / PUT | `/admin/personas` | **需管理员 token**：小妖人设（名字 / 提示词 / 可用模型） | `[PersonaConfig]` |
+| GET / PUT | `/admin/endpoints` | **需管理员 token**：三端 + 控制层集中端点 | `EndpointConfig` |
+| GET / PUT | `/admin/quota` | **需管理员 token / 客服 token**：读 / 改额度与套餐 | `{current, quota, plans}` |
+| GET | `/admin/plans` | **需管理员/客服 token**：套餐列表 | `[PlanView]` |
+| GET | `/admin/audit` | **需管理员 token**：审计日志（不含密钥 / 密码） | `[AuditEntry]` |
+| GET | `/admin/stats` | **需管理员 token**：调用统计（成功 / 失败 / 回退 / 按来源） | `CallStats` |
+| GET | `/admin/control` | **需管理员 token**：Python 控制层状态 | `ControlLayerStatus` |
+| GET | `/admin/effective/{monster_id}` | **需管理员 token**：某只小妖实际生效模型（打码） | `{source, persona}` |
+
 ### 转人工（handoff）
 
 `POST /v1/handoffs`

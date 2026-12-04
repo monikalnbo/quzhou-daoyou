@@ -751,6 +751,34 @@ pub struct AdminQuotaRequest {
     pub quota_total: Option<u32>,
 }
 
+/// 与 [`MonsterOption`] 同构；商家接口历史上用的名字是 `MonsterOption`，
+/// 这里保留别名便于后台 / 控制层复用同一份视图。
+pub type MerchantOption = MonsterOption;
+
+/// 审计日志条目（对外视图，与存储结构一致；不含密钥 / 密码）。
+pub use crate::platform_admin::AuditEntry as AdminAuditEntry;
+
+/// 路由配置（全局默认 + 每只小妖）。
+pub use crate::platform_admin::RoutingConfig as AdminRoutingView;
+
+/// 模型来源（对外快照：`api_key` 已打码）。
+pub use crate::platform_admin::ModelSource as AdminModelSource;
+
+/// 小妖人格配置。
+pub use crate::platform_admin::PersonaConfig as AdminPersona;
+
+/// 集中端点配置。
+pub use crate::platform_admin::EndpointConfig as AdminEndpoints;
+
+/// 一次调用的观测记录。
+pub use crate::platform_admin::CallRecord as AdminCallRecord;
+
+/// 调用统计。
+pub use crate::platform_admin::CallStats as AdminCallStats;
+
+/// 控制层状态。
+pub use crate::platform_admin::ControlLayerStatus as AdminControlStatus;
+
 
 #[cfg(test)]
 mod tests {

@@ -12,6 +12,54 @@ permissions:
   contents: write
 
 jobs:
+  # Python 控制层：纯标准库，不需要 Rust；在 Actions 上跑自检 + PyInstaller 打包 +
+  # 对打好的 exe 再跑一次自检，产物单独上传。用户要求「Python 在 Actions 构建」。
+  control-layer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Syntax + selftest (source)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m py_compile control_layer/main.py
+          python control_layer/main.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "控制层自检失败" }
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build onefile exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pyinstaller --onefile --name sanguai-control --distpath control_layer/dist --workpath control_layer/build --specpath control_layer control_layer/main.py
+          if (-not (Test-Path control_layer/dist/sanguai-control.exe)) { throw "没生成 exe" }
+          Get-Item control_layer/dist/sanguai-control.exe | Format-List Name,Length
+
+      - name: Selftest (packaged exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & control_layer/dist/sanguai-control.exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "打包后的控制层自检失败" }
+
+      - name: Upload control layer
+        uses: actions/upload-artifact@v4
+        with:
+          name: SanXiaoYao-ControlLayer
+          path: |
+            control_layer/dist/sanguai-control.exe
+            control_layer/README.md
+          if-no-files-found: error
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -94,7 +142,6 @@ jobs:
           cargo test -p sanguai-infrastructure --lib prefs
           cargo test -p sanguai-infrastructure --test prefs_persist
 
-      # 抽屉的 Tab 焦点循环：纯函数单测（正向/反向/回绕/外来焦点进环/空环）。
       - name: Unit tests (drawer tab focus ring)
         run: cargo test -p sanguai-ui --lib tab_tests
 
@@ -149,7 +196,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --test admin_api --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -277,10 +324,26 @@ jobs:
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
           if ($n -lt 1) { throw "路由契约测试只跑了 $n 个" }
-          if ($txt -notmatch [regex]::Escape("路由契约一致：85 条路径 / 101 个方法对")) {
+          if ($txt -notmatch [regex]::Escape("路由契约一致：101 条路径 / 122 个方法对")) {
             throw "路由契约日志里没看到预期的一致结论"
           }
           Write-Host "路由契约测试通过：$n 个"
+
+      # 后台管理面集成测试（真起服务）：登录 / 改密 / 模型来源增删改（密钥打码不回落）、
+      # 非法 JSON 导入不改生效值、额度改了商家能拉到、小妖改名商家可见、审计不含明文密钥。
+      - name: Integration tests (admin console, real HTTP server)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test admin_api --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "后台管理面集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 6) { throw "后台管理面测试只跑了 $n 个，少于预期的 6 个" }
+          Write-Host "后台管理面集成测试通过：$n 个"
 
       # 端口三条断言（用户第 6 条）：默认 8642 生效、SANGUAI_PORT 覆盖生效
       # （含非法值回退）、端口被占用给中文可读错误且不 panic（先占住端口确定性构造）。
@@ -729,7 +792,7 @@ jobs:
           cp scripts/extract_frames.sh scripts/gen_resource_manifest.sh dist/scripts/
           # 契约与隐私说明随包（README 里指向这两个文件）
           mkdir -p dist/docs
-          cp docs/api-contract.md docs/telemetry.md dist/docs/
+          cp docs/api-contract.md docs/telemetry.md docs/admin-console.md dist/docs/
           cp README.md dist/
           # 小白安装说明随包（阶段 3 验收要求：Windows 包里必须带这份文件）
           cp "README-WINDOWS-快速开始.md" dist/
@@ -751,7 +814,10 @@ jobs:
               printf '3. 首次运行若被 SmartScreen 拦截，点「更多信息 -> 仍要运行」。\n'
               if [ "$dir" = visitor ]; then
                 printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置。\n'
-                printf '   界面上没有地址 / token 的填写入口，也没有开发者开关。\n\n'
+                printf '   界面上没有地址 / token 的填写入口，也没有开发者开关。\n'
+                printf '   窗口默认**全屏**打开；按 F11 切回窗口 / 再按 F11 回全屏，Esc 也能退出全屏。\n'
+                printf '   左上三条杠打开设置抽屉（换小妖 / 调字号 / 退出），再按 Esc 或点空白处收起。\n'
+                printf '   点右上角「退出」要输管理员密码（由后台设置，前台不存密码）；输错只会提示，不会关窗。\n\n'
               else
                 printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
               fi
@@ -764,8 +830,8 @@ jobs:
               printf '6. 隐私：程序会在 %%APPDATA%%\\SanXiaoYao\\logs\\events-YYYYMMDD.jsonl 记匿名事件日志\n'
               printf '   （不含聊天原文 / 手机号 / 身份证 / 位置）。默认只存本地、不上报。\n'
               if [ "$dir" = visitor ]; then
-                printf '   设置抽屉「隐私与日志」里可关上报、可导出事件日志；\n'
-                printf '   游客界面上不显示日志目录路径。详见 docs/telemetry.md。\n\n'
+                printf '   游客界面上不显示日志目录路径，也没有上报开关；\n'
+                printf '   事件日志只存本机、不上报。详见 docs/telemetry.md。\n\n'
               else
                 printf '   设置页「隐私与日志」可关上报、可导出日志。详见 docs/telemetry.md。\n\n'
               fi

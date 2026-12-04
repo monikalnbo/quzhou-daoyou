@@ -1,0 +1,95 @@
+# 后台管理控制台使用说明
+
+这份文档对应三件事：**怎么启动、文件在哪、出问题怎么查**。所有端口都是本机回环，
+不对外开放。
+
+## 1. 启动
+
+### 后台（Rust，必装）
+
+1. 解压 `SanXiaoYao-Windows.zip`，进 `server/` 文件夹；
+2. 双击 `sanguai-server.exe`（或命令行运行）。Windows 会问防火墙，选「允许」；
+3. 打开浏览器访问 <http://127.0.0.1:8642/healthz>，看到 `{"status":"ok"...}` 就是起来了；
+4. 界面里点「后台管理」，用管理员账号登录。
+
+管理员账号固定 `admin`；密码按这个顺序取：
+
+1. 环境变量 `SANGUAI_ADMIN_PASSWORD`（≥ 6 位）；
+2. 程序同目录（或当前目录）的 `admin_password.txt`，第一行非空内容；
+3. 都没有就用演示默认 `admin123`——**正式使用请在「账号」页改掉**。
+
+密码写进代码里的情况不存在；演示默认值只是让你第一次能进得去。
+
+### Python 控制层（可选，但推荐）
+
+1. 解压 `SanXiaoYao-ControlLayer`，得到 `sanguai-control.exe`；
+2. 双击 `sanguai-control.exe`（或命令行运行）。第一次会在同目录生成 `config.json`，
+   并打印管理 token；
+3. 访问 <http://127.0.0.1:8650/healthz>，`status: ok` 即为启动成功；
+4. 回后台「集中端点」页，确认「启用 Python 控制层」已勾选、地址是
+   `http://127.0.0.1:8650`，保存。
+
+之后模型调用就由控制层负责路由 / 限流 / 重试 / 统计；控制层没起来时后台自动回退到
+内置路由，聊天不会中断（「集中端点」页会显示控制层状态）。
+
+## 2. 端口与文件位置
+
+| 东西 | 默认位置 |
+| --- | --- |
+| Rust 后台端口 | `8642`，环境变量 `SANGUAI_PORT` 可改 |
+| Python 控制层端口 | `8650`，`--port` 或 `config.json` 的 `port` |
+| 后台配置库（模型来源 / 路由 / 人设 / 端点 / 审计） | 后台可执行文件旁的 `sanguai_admin_db/` |
+| 业务数据（额度 / 套餐 / 转人工） | 后台同目录的 sled 数据目录 |
+| 控制层配置 | `sanguai-control.exe` 同目录的 `config.json` |
+| 管理员密码文件（可选） | 后台 exe 同目录或当前目录的 `admin_password.txt` |
+| 日志 | 控制台输出；Rust 后台同时写运行日志文件 |
+
+模型地址、模型名、API Key、倍率、并发、超时、重试、冷却、排队上限**全部在「模型来源」
+页改**，支持逗号外的 JSON 导入导出；填错的 JSON 会当场报错，线上生效值不动。
+
+## 3. 三个常见故障
+
+### 3.1 浏览器打不开后台
+
+- 地址是不是 `http://127.0.0.1:8642`（不是 `https`，没有 `www`）；
+- 命令行窗口还开着吗？关掉窗口进程就退了；
+- 先访问 `/healthz`：能返回 JSON 说明只是页面问题，返回不了说明进程没起来；
+- 换过 `SANGUAI_PORT` 的话，端口就不是 8642 了。
+
+### 3.2 端口被占（启动报「端口 8642 已被占用」）
+
+- Windows：`netstat -ano | findstr :8642` 找到 PID，再到任务管理器结束；
+- 或者换个端口：`set SANGUAI_PORT=8652` 后重新启动；
+- 控制层同理：`sanguai-control.exe --port 8651`，并在后台「集中端点」里把地址一起改掉。
+- 后台遇到端口占用会给中文提示并正常退出，不会闪退报错栈。
+
+### 3.3 Python 控制层没起来
+
+- 后台「集中端点」页的控制层状态会显示 `unreachable`，此时模型调用走内置路由，
+  不影响用户聊天；
+- 检查 `sanguai-control.exe` 那个窗口是否还在；单独访问
+  <http://127.0.0.1:8650/healthz>；
+- 常见原因：端口被占（见上）、`config.json` 被改坏（改名后重启会重新生成）、
+  安全软件拦了 exe（加白名单）；
+- 暂时不想用它：把「启用 Python 控制层」取消勾选并保存即可。
+
+## 4. 验收接口（可复现）
+
+```bash
+# 登录拿 token
+curl -s -X POST http://127.0.0.1:8642/v1/admin/login \
+  -H "X-App-Token: sanguai-demo" -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"admin123"}'
+
+# 看模型来源（密钥一定是打码的）
+curl -s http://127.0.0.1:8642/v1/admin/models \
+  -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <上一步的 token>"
+
+# 改额度后，商家端拉到的就是新值
+curl -s -X PUT http://127.0.0.1:8642/v1/admin/quota \
+  -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>" \
+  -H "Content-Type: application/json" -d '{"quota_used":3,"quota_total":9}'
+curl -s http://127.0.0.1:8642/v1/merchant/quota -H "X-App-Token: sanguai-demo"
+```
+
+完整接口清单见 `docs/api-contract.md` 第 3 节（`/admin/*` 段）。

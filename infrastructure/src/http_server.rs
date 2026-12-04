@@ -51,6 +51,10 @@ pub struct ServerState {
     pub billing: Arc<BillingStore>,
     /// 商家上下文（旁路）：本店选中的小妖 + 本店转人工会话键。
     pub merchant: Arc<MerchantStore>,
+    /// 后台总控制端配置（模型来源 / 路由 / 人设 / 端点 / 审计）。
+    ///
+    /// 界面与 HTTP 共用同一个实例：后台改了，商家端下一次请求就能拉到。
+    pub admin: Arc<crate::platform_admin::PlatformAdmin>,
 }
 
 /// 停机收尾钩子：HTTP 服务优雅停机（停止接新请求、等在途请求处理完）之后调用。
@@ -695,7 +699,8 @@ async fn storage_info(
 // ================= 客服上下文（16~21 项） =================
 
 /// 统一把 [`ApiError`] 转成「HTTP 状态 + 统一外壳」的响应。
-fn api_err(e: ApiError) -> Response {
+/// 后台管理路由（`admin_api`）在同一个 crate 里复用。
+pub(crate) fn api_err(e: ApiError) -> Response {
     let rid = new_request_id();
     let status =
         StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -704,7 +709,7 @@ fn api_err(e: ApiError) -> Response {
 }
 
 /// 客服 token 取法：`X-Support-Token` 优先，其次 `Authorization: Bearer <token>`。
-fn support_token(req: &Request<axum::body::Body>) -> String {
+pub(crate) fn support_token(req: &Request<axum::body::Body>) -> String {
     if let Some(v) = req
         .headers()
         .get("x-support-token")
@@ -1126,6 +1131,8 @@ fn business_routes() -> Router<ServerState> {
         .route("/events", post(ingest_events))
         // ---- 客服（16~21 项）：登录 / 游客转人工 / 游客轮询 ----
         .route("/support/login", post(support_login))
+        // ---- 后台总控制端登录（同吃 X-App-Token；换管理员 token 后再调 /admin/*） ----
+        .route("/admin/login", post(crate::admin_api::admin_login))
         .route("/support/request", post(support_request_handler))
         .route("/visitor/messages", get(visitor_messages))
         // ---- 额度（22 项）：游客端 / 商家端都走这一条，按调用身份返回不同视图 ----
@@ -1237,6 +1244,36 @@ async fn merchant_quota(State(st): State<ServerState>) -> Response {
     }
 }
 
+/// 后台改了人格名字时，小妖 id 不变，显示名要跟着变。
+fn monster_display(st: &ServerState, id: &str) -> String {
+    st.admin
+        .persona(id)
+        .map(|p| p.name)
+        .unwrap_or_else(|| sanguai_domain::monster_by_id(id).name.to_string())
+}
+
+/// 小妖候选：后台人格表为真源（id + 名字），没有配置时退回内置三只。
+fn monster_options(st: &ServerState) -> Vec<crate::api_contract::MerchantOption> {
+    let personas = st.admin.personas();
+    if personas.is_empty() {
+        return sanguai_domain::monsters()
+            .into_iter()
+            .map(|m| crate::api_contract::MerchantOption {
+                id: m.id.to_string(),
+                name: m.name.to_string(),
+            })
+            .collect();
+    }
+    personas
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| crate::api_contract::MerchantOption {
+            id: p.id,
+            name: p.name,
+        })
+        .collect()
+}
+
 /// 本店小妖配置：读回当前值班小妖 + 全量候选。
 async fn merchant_monster_get(
     State(st): State<ServerState>,
@@ -1248,14 +1285,8 @@ async fn merchant_monster_get(
                 .merchant
                 .monster_of(&shop_id)
                 .unwrap_or_else(|| shop.monster.clone());
-            let name = sanguai_domain::monster_by_id(&current).name.to_string();
-            let options = sanguai_domain::monsters()
-                .into_iter()
-                .map(|m| crate::api_contract::MonsterOption {
-                    id: m.id.to_string(),
-                    name: m.name.to_string(),
-                })
-                .collect();
+            let name = monster_display(&st, &current);
+            let options = monster_options(&st);
             Json(crate::api_contract::MerchantMonsterView {
                 shop_id,
                 monster: current,
@@ -1453,6 +1484,25 @@ pub fn router(services: Arc<SanGuaiServices>) -> Router {
         support: Arc::new(SupportStore::demo()),
         billing: Arc::new(BillingStore::demo()),
         merchant: Arc::new(MerchantStore::demo()),
+        admin: crate::platform_admin::PlatformAdmin::demo(),
+    })
+}
+
+/// 真实部署：存储全部由调用方持有（界面也要读写同一个计费 / 后台配置实例）。
+pub fn router_with_stores_and_admin(
+    services: Arc<SanGuaiServices>,
+    support: Arc<SupportStore>,
+    billing: Arc<BillingStore>,
+    merchant: Arc<MerchantStore>,
+    admin: Arc<crate::platform_admin::PlatformAdmin>,
+) -> Router {
+    router_with_state(ServerState {
+        services,
+        handoffs: Arc::new(Mutex::new(Vec::new())),
+        support,
+        billing,
+        merchant,
+        admin,
     })
 }
 
@@ -1468,6 +1518,7 @@ pub fn router_with_stores(
         support,
         billing,
         merchant: Arc::new(MerchantStore::demo()),
+        admin: crate::platform_admin::PlatformAdmin::demo(),
     })
 }
 
@@ -1478,10 +1529,19 @@ pub fn router_with_state(state: ServerState) -> Router {
         .nest("/v1", support_admin_routes())
         .nest("/api", support_admin_routes())
         .layer(middleware::from_fn_with_state(state.clone(), support_auth));
+    // 后台管理路由：管理员 token 或客服 token 均可。
+    let admin_protected = Router::new()
+        .nest("/v1", crate::admin_api::admin_routes())
+        .nest("/api", crate::admin_api::admin_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::admin_api::admin_or_support_auth,
+        ));
     let protected = Router::new()
         .nest("/v1", business_routes())
         .nest("/api", business_routes())
         .merge(support_protected)
+        .merge(admin_protected)
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/healthz", get(healthz))
