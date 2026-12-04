@@ -471,33 +471,6 @@ impl VisitorClient {
         HttpBackendClient::decode::<serde_json::Value>(v).map(|_| ())
     }
 
-    /// 退出校验：把用户输入的口令交给**后台**核对（`GET /v1/ping?exit_check=1&pwd=…`）。
-    ///
-    /// 走 ping 是刻意的：路由表被契约测试钉死（75 条路径 / 87 个方法对），
-    /// 多一条路由要同步改文档、测试和工作流三处；而 ping 本就开放，
-    /// 后台在带 `exit_check=1` 时多回三个布尔字段，旧客户端完全不受影响。
-    /// 后台连不上 / 回包缺字段 → `Err`，由调用方按「核对不了」处理。
-    pub fn exit_check(&self, pwd: &str) -> Result<crate::exit_gate::ExitCheck, String> {
-        let path = format!(
-            "/v1/ping?exit_check=1&pwd={}",
-            crate::exit_gate::encode_query(pwd)
-        );
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(2500))
-            .timeout(Duration::from_secs(6))
-            .build();
-        let url = format!("{}{}", self.base, path);
-        let v: serde_json::Value = agent
-            .get(&url)
-            .set("X-App-Token", &self.token)
-            .call()
-            .map_err(HttpBackendClient::err_text)?
-            .into_json()
-            .map_err(|e| format!("响应解析失败：{e}"))?;
-        let body = HttpBackendClient::decode::<serde_json::Value>(v)?;
-        crate::exit_gate::parse_reply(&body)
-    }
-
     /// 问小妖（唯一的内容接口，服务端在其中完成额度扣减）。
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, String> {
         self.post("/v1/chat", req)
