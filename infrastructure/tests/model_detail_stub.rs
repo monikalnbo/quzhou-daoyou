@@ -87,6 +87,9 @@ fn start_stub() -> (String, Arc<AtomicUsize>) {
                 let mut body = vec![0u8; content_length];
                 let _ = std::io::Read::read_exact(&mut reader, &mut body);
             }
+            // 固定延迟：本机桩通常毫秒级以内就返回，耗时会被记成 0。
+            // 睡一下让「耗时必须有记录」这条断言在 CI 上也确定成立。
+            std::thread::sleep(Duration::from_millis(15));
             let body = serde_json::json!({
                 "id": "stub-1",
                 "object": "chat.completion",
