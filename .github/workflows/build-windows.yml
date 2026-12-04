@@ -281,7 +281,7 @@ jobs:
       # 端口占用不 panic。feature = http-server。
       - name: Compile integration tests (fail fast)
         timeout-minutes: 20
-        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --test admin_api --features http-server --no-run
+        run: cargo test -p sanguai-infrastructure --test api_contract --test support_billing --test funnel_order --test funnel_metrics --test redact_counter --test routes_contract --test port_config --test three_process_chain --test admin_api --test traces --features http-server --no-run
 
       - name: Integration tests (API contract, real HTTP server)
         timeout-minutes: 15
@@ -432,6 +432,31 @@ jobs:
           $n = [int]$Matches[1]
           if ($n -lt 6) { throw "后台管理面测试只跑了 $n 个，少于预期的 6 个" }
           Write-Host "后台管理面集成测试通过：$n 个"
+
+      # 全链路追踪 HTTP 闭环（阶段二）：真起服务、真提问，
+      # 断言 trace 落盘 / 后台按 trace_id / 会话 / 失败筛选 / 导出 / 配置读写即时生效，
+      # 以及「追踪目录不可写时对话仍成功、只累计写失败计数」。
+      - name: Integration tests (trace roundtrip, real HTTP server)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-infrastructure --test traces --features http-server -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "追踪集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 4) { throw "追踪集成测试只跑了 $n 个，少于预期的 4 个" }
+          foreach ($case in @(
+            "chat_writes_trace_and_backend_can_query_it",
+            "retries_do_not_duplicate_and_failed_filter_works",
+            "trace_config_roundtrip_and_disable_takes_effect",
+            "unwritable_trace_dir_does_not_break_chat"
+          )) {
+            if ($txt -notmatch [regex]::Escape($case)) { throw "追踪集成用例没出现在输出里：$case" }
+          }
+          Write-Host "追踪集成测试通过：$n 个（落盘 / 筛选 / 导出 / 配置 / 写失败不拖垮对话）"
 
       # 端口三条断言（用户第 6 条）：默认 8642 生效、SANGUAI_PORT 覆盖生效
       # （含非法值回退）、端口被占用给中文可读错误且不 panic（先占住端口确定性构造）。

@@ -44,6 +44,8 @@ pub struct TraceCtx {
     pub monster_name: String,
     pub question: String,
     pub question_ms: i64,
+    /// 本次是否脱敏（构建记录时按当时的后台配置决定）。
+    pub redact: bool,
 }
 
 thread_local! {
@@ -108,7 +110,7 @@ pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source:
         context: ctx.context.clone(),
         monster: ctx.monster.clone(),
         monster_name: ctx.monster_name.clone(),
-        question: ctx.question.clone(),
+        question: redact_text(&ctx.question, ctx.redact),
         question_ms: ctx.question_ms,
         received_ms: chrono::Utc::now().timestamp_millis(),
         timings: TraceTimings {
@@ -116,11 +118,20 @@ pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source:
             server_ms: 0,
         },
         answer_source: source.to_string(),
-        answer: answer.to_string(),
+        answer: redact_text(answer, ctx.redact),
         failed,
-        error,
+        error: redact_text(&error, ctx.redact),
         model_calls: calls,
         notes: Vec::new(),
+    }
+}
+
+/// 按开关决定是否脱敏（`off` = 原样返回，后台可调）。
+fn redact_text(text: &str, on: bool) -> String {
+    if on {
+        crate::telemetry::redact::redact_text(text)
+    } else {
+        text.to_string()
     }
 }
 
@@ -270,6 +281,9 @@ pub struct TraceRecord {
     pub model_calls: Vec<ModelCall>,
     /// 自由附注（各端可追加关键节点）。
     pub notes: Vec<String>,
+    /// 写入时是否要脱敏（构建时按当时配置决定；手工构造的记录可自行设置）。
+    #[serde(default)]
+    pub redact: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -466,8 +480,13 @@ impl TraceStore {
             return Ok(());
         }
         // 脱敏：用户问题 / 模型返回 / 提示词里可能带手机号、身份证等，
-        // 按配置打码后落盘（开关后台可调）。
-        let rec = if cfg.redact { redact_record(rec) } else { rec };
+        // 按配置打码后落盘（开关后台可调）。serve 时 [`build_record`] 已按
+        // 当时的开关处理过提问 / 回答，这里补问模型调用的明细与附注。
+        let rec = if cfg.redact || rec.redact {
+            redact_record(rec)
+        } else {
+            rec
+        };
         let line = serde_json::to_string(&rec).map_err(|e| format!("追踪序列化失败：{e}"))?;
         let dir = self.dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -729,7 +748,7 @@ impl TraceStore {
         None
     }
 
-    /// 按配置对一条 trace 里的自由文本做脱敏（复用埋点那套规则，口径一致）。
+/// 按配置对一条 trace 里的自由文本做脱敏（复用埋点那套规则，口径一致）。
 fn redact_record(mut rec: TraceRecord) -> TraceRecord {
     let rt = crate::telemetry::redact::redact_text;
     rec.question = rt(&rec.question);
@@ -747,18 +766,18 @@ fn redact_record(mut rec: TraceRecord) -> TraceRecord {
 }
 
 /// 最新的一条（后台「最近一条」/ 自检用）。
-    pub fn newest(&self) -> Option<TraceRecord> {
-        let dir = self.dir();
-        for (path, span) in self.spans_newest_first(&dir, 1) {
-            if let Some(r) = self.read_at(&path, span) {
-                return Some(r);
-            }
+pub fn newest(&self) -> Option<TraceRecord> {
+    let dir = self.dir();
+    for (path, span) in self.spans_newest_first(&dir, 1) {
+        if let Some(r) = self.read_at(&path, span) {
+            return Some(r);
         }
-        None
     }
+    None
+}
 
-    /// 导出当前筛选结果为 JSONL 文本（后台「导出」按钮）。
-    pub fn export_jsonl(&self, q: &TraceQuery) -> String {
+/// 导出当前筛选结果为 JSONL 文本（后台「导出」按钮）。
+pub fn export_jsonl(&self, q: &TraceQuery) -> String {
         let mut out = String::new();
         for r in self.query(q) {
             if let Ok(s) = serde_json::to_string(&r) {

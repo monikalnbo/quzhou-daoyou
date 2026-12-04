@@ -451,6 +451,7 @@ async fn chat(
     if message.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "message 不能为空".to_string()));
     }
+    let traces = st.traces.clone();
     // 额度旁路（22 项）：每次提问消耗一次额度；用尽返回确定错误码（402），
     // UI 可直接把 message 弹给用户。额度判断与自增在计费存储的同一把锁里完成。
     if let Err(e) = st.billing.consume_one() {
@@ -472,6 +473,7 @@ async fn chat(
             rec.question_ms = now_ms();
             rec.received_ms = now_ms();
             rec.answer_source = "quota_exhausted".to_string();
+            rec.redact = st.traces.config().redact;
             rec.failed = true;
             rec.error = "今天的免费次数用完了".to_string();
             if let Err(e) = traces.append_if_new(rec) {
@@ -487,7 +489,6 @@ async fn chat(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
     }
     let services = st.services.clone();
-    let traces = st.traces.clone();
     // 服务端也记一条：上下文 / 角色 / 字数 / 原话（不记设备 id 等标识）。
     crate::applog::info(
         "对话",
@@ -510,6 +511,7 @@ async fn chat(
         monster_name: String::new(),
         question: message.clone(),
         question_ms: now_ms(),
+        redact: st.traces.config().redact,
     };
     let t0 = std::time::Instant::now();
     let resp = tokio::task::spawn_blocking(move || -> Result<ChatResponse, (StatusCode, String)> {
