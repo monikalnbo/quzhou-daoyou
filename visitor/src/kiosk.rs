@@ -237,7 +237,17 @@ mod tests {
         all.push(' ');
         all.sort_unstable();
         all.dedup();
-        assert_eq!(all.len(), 95, "可打印 ASCII 应为 95 个");
+        // 大写字母不单独占键，由「大写」开关在 `apply` 里转；所以按键集合本身是
+        // 95 个可打印 ASCII 去掉 26 个大写字母 = 69 个。再验证「集合 + 大写开关」
+        // 确实能覆盖全部 95 个。
+        assert_eq!(all.len(), 69, "按键集合应为 69 个（大写由开关生成）");
+        let reachable: std::collections::HashSet<char> = all
+            .iter()
+            .flat_map(|&c| [c, c.to_ascii_uppercase()])
+            .collect();
+        for c in (32u8..=126).map(char::from) {
+            assert!(reachable.contains(&c), "点不出来：{c:?}");
+        }
     }
 
     #[test]
