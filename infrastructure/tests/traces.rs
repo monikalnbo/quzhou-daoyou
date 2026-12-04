@@ -233,7 +233,7 @@ fn chat_writes_trace_and_backend_can_query_it() {
         None,
     );
     assert_eq!(code, 200, "详情接口失败：{v}");
-    let d = data(v);
+    let d = data(&v);
     assert!(d.get("question").is_some());
     assert!(d.get("answer").is_some());
     assert!(d.get("timings").is_some());
@@ -248,8 +248,8 @@ fn chat_writes_trace_and_backend_can_query_it() {
         None,
     );
     assert_eq!(code, 200, "导出接口失败：{v}");
-    assert_eq!(data(v)["count"].as_u64().unwrap_or(0), 1);
-    let jsonl = data(v)["jsonl"].as_str().unwrap_or("").to_string();
+    assert_eq!(data(&v)["count"].as_u64().unwrap_or(0), 1);
+    let jsonl = data(&v)["jsonl"].as_str().unwrap_or("").to_string();
     assert_eq!(jsonl.lines().filter(|l| !l.trim().is_empty()).count(), 1);
     assert!(jsonl.contains("t-round-1"), "导出内容要含这条 trace");
 
@@ -299,10 +299,10 @@ fn trace_config_roundtrip_and_disable_takes_effect() {
         None,
     );
     assert_eq!(code, 200, "读配置失败：{v}");
-    assert!(data(v)["config"].get("retention_days").is_some());
+    assert!(data(&v)["config"].get("retention_days").is_some());
 
     // 改成保留 3 天 + 关脱敏，保存后读回来必须一致。
-    let mut cfg = data(v)["config"].clone();
+    let mut cfg = data(&v)["config"].clone();
     cfg["retention_days"] = serde_json::json!(3);
     cfg["redact"] = serde_json::json!(false);
     let (code, v) = req(
@@ -312,10 +312,10 @@ fn trace_config_roundtrip_and_disable_takes_effect() {
         Some(cfg),
     );
     assert_eq!(code, 200, "保存配置失败：{v}");
-    assert_eq!(data(v)["config"]["retention_days"], 3);
+    assert_eq!(data(&v)["config"]["retention_days"], 3);
 
     // 关掉追踪后不再写新 trace（已有记录保留）。
-    let mut off = data(v)["config"].clone();
+    let mut off = data(&v)["config"].clone();
     off["enabled"] = serde_json::json!(false);
     let (code, v) = req(
         "PUT",
