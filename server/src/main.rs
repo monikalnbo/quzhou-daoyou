@@ -2027,16 +2027,16 @@ impl AdminApp {
                         ui.label(RichText::new(m).size(12.0));
                     });
                 }
-                // 原始请求 / 原始响应：模型调用明细里原样留着，后台直接看。
-                for (title, field) in [("原始请求", "raw_request"), ("原始响应", "raw_response")] {
-                    if let Some(raw) = sel.get(field).and_then(|v| v.as_str()) {
-                        if !raw.trim().is_empty() {
-                            ui.collapsing(title, |ui| {
-                                ui.label(RichText::new(raw).size(12.0));
-                            });
-                        }
-                    }
-                }
+                // 日志行里没有原始请求 / 响应（那是模型调用的字段，不在这条日志里）。
+                // 不摆假的折叠框，直接告诉排查人去哪看。
+                ui.label(
+                    RichText::new(
+                        "这条日志对应的原始请求 / 原始响应，在「全链路追踪」里按 trace_id 打开那条记录、\
+                         展开模型调用即可看到（密钥已打码）。",
+                    )
+                    .size(11.5)
+                    .color(kit::C_GREY),
+                );
                 ui.add_space(4.0);
                 ui.collapsing("完整原文（JSON）", |ui| {
                     let pretty =
