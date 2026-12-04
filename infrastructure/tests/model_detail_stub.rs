@@ -155,6 +155,7 @@ fn wire(tag: &str) -> (String, Arc<TraceStore>, Arc<PlatformAdmin>) {
     drop(probe);
     let base = format!("http://127.0.0.1:{port}");
     let traces_for_ctx = traces.clone();
+    let admin_for_srv = admin.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -165,7 +166,14 @@ fn wire(tag: &str) -> (String, Arc<TraceStore>, Arc<PlatformAdmin>) {
             let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
             axum::serve(
                 listener,
-                router_with_stores_admin_traces(services, support, billing, merchant, admin, traces)
+                router_with_stores_admin_traces(
+                    services,
+                    support,
+                    billing,
+                    merchant,
+                    admin_for_srv,
+                    traces,
+                )
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await

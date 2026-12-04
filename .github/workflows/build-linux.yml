@@ -59,9 +59,15 @@ jobs:
       - name: Integration test (model call detail via local stub)
         timeout-minutes: 25
         run: |
-          set -euo pipefail
-          out="$(cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1)"
-          printf '%s\n' "$out"
+          set -uo pipefail
+          # 不能用 $(…) 包：失败时只会看到「Process completed with exit code 101」，
+          # 拿不到断言原文。直接跑 + tee，原文进日志，再用 PIPESTATUS 判真实退出码。
+          set +e
+          cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1 | tee /tmp/model_detail_stub.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "桩模型调用明细测试失败（退出码 $code），原文见上" >&2; exit 1; fi
+          out="$(cat /tmp/model_detail_stub.log)"
           grep -q 'stub_model_source_produces_full_model_call_detail' <<<"$out"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
 
@@ -69,9 +75,13 @@ jobs:
       - name: "Unit tests (fault segments / classify_fault)"
         timeout-minutes: 25
         run: |
-          set -euo pipefail
-          out="$(cargo test -p sanguai-infrastructure --lib trace::tests -- --test-threads=1 --nocapture 2>&1)"
-          printf '%s\n' "$out"
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-infrastructure --lib trace::tests -- --test-threads=1 --nocapture 2>&1 | tee /tmp/fault_tests.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "故障分段单测失败（退出码 $code），原文见上" >&2; exit 1; fi
+          out="$(cat /tmp/fault_tests.log)"
           for case in classify_ok_when_nothing_failed classify_client_send_for_timeout_and_unreachable \
             classify_control_route classify_model_key_variants classify_model_limit \
             classify_model_timeout classify_model_error_for_other_status \
