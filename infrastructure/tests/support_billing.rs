@@ -628,7 +628,7 @@ fn merchant_endpoints_write_back_to_backend() {
         "/v1/shops",
         serde_json::json!({
             "name": "商家对接测试铺",
-            "typ": "特产零售",
+            "type": "特产零售",
             "monster": "baibu",
             "phone": "0570-1234567",
             "questions": ["几点开门", "能寄快递吗"]
