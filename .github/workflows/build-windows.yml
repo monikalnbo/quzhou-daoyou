@@ -2,7 +2,12 @@ name: Build Windows
 
 on:
   push:
+    tags:
+      - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -832,3 +837,24 @@ jobs:
           name: SanXiaoYao-Windows
           path: dist/**
           if-no-files-found: error
+
+      # 只有打 tag 时才打包并挂到 GitHub Release；普通 push 只产出 Actions 临时产物
+      - name: Package release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Copy-Item LICENSE dist/
+          if (Test-Path README-WINDOWS-快速开始.md) { Copy-Item README-WINDOWS-快速开始.md dist/ }
+          Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-${{ github.ref_name }}.zip"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SanXiaoYao-Windows-${{ github.ref_name }}.zip
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
+          name: 三小妖上岗 ${{ github.ref_name }}
+          body: |
+            三小妖上岗（衢州文旅/商家双客服）Windows 三端分发包：游客端 / 商家端 / 总端 / 支持端，解压后任选一端文件夹即可运行（exe 与 dll 必须同目录）。
+
+            授权：个人非商业使用免费；禁止修改与再分发；商业使用须事先书面授权并支付授权费。详见仓库 LICENSE，授权联系：2725854295@qq.com。

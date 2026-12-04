@@ -246,3 +246,15 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
   小妖周报十件事、今日咨询记录。
 - **问答逻辑**：本地关键词匹配（关键词强信号 + 通用片段停用词兜底）→ 人设语气包装
   （事实与语气分离）→ 可选 AI 增强（只拿命中知识作上下文，不许编造）→ 失败回退本地。
+
+## 下载
+
+正式分发包在 [GitHub Releases](https://github.com/monikalnbo/quzhou-daoyou/releases) 下载：解压后任选一端文件夹（visitor / merchant / server / support）拷走即可运行，exe 与同目录 dll 不可拆开。
+
+## 授权
+
+本项目采用商业许可协议（全文见 [LICENSE](LICENSE)）：
+
+- 个人非商业使用：免费
+- 禁止修改、改编与再分发（未经授权）
+- 商业使用：须事先取得书面授权并支付授权费，联系邮箱 2725854295@qq.com
