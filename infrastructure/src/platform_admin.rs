@@ -263,6 +263,10 @@ pub struct CallStats {
 
 // ================= 审计 =================
 
+/// 后台审计条目。`AdminAuditEntry` 是给接口层 / 后台窗口用的别名
+/// （`api_contract::AdminAuditEntry` 也 re-export 同一个类型）。
+pub type AdminAuditEntry = AuditEntry;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
