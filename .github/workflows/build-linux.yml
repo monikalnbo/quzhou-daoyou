@@ -132,11 +132,18 @@ jobs:
 
           # ===== 第一段：后台还没起（断网 / 后台挂了），日志必须落盘不丢 =====
           echo "==== 第一段：后台未起，probe 仍要落盘不丢（应退出码 2） ===="
+          # 直接重定向到文件 + 硬超时（90 秒）：probe 万一下不来，也能先看到它
+          # 打到哪一步再报超时，而不是整步 10 分钟被 run 级超时掐掉、一行原文都没有。
           set +e
-          out_down="$("$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "2000" 2>&1)"
+          timeout -k 5 90 "$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "2000" >"$work/probe1.out" 2>&1
           code_down=$?
           set -e
+          out_down="$(cat "$work/probe1.out")"
           printf '%s\n' "$out_down"
+          if [ "$code_down" -eq 124 ] || [ "$code_down" -eq 137 ]; then
+            echo "probe 第一段 90 秒没退出（卡住了），上面是它退出前已经打出来的进度" >&2
+            exit 1
+          fi
           if ! grep -q 'local_file_exists=true' <<<"$out_down"; then echo "后台没起时本地 .log 兜底文件没了" >&2; exit 1; fi
           if ! grep -q 'pending_logs_exists=true' <<<"$out_down"; then echo "后台没起时 pending-logs.jsonl 没落盘" >&2; exit 1; fi
           if ! grep -Eq 'queue_after=[1-9]' <<<"$out_down"; then echo "后台没起时待传队列是空的（日志被吞了？）" >&2; exit 1; fi
@@ -157,8 +164,17 @@ jobs:
           done
           if [ "$ready" -ne 1 ]; then echo "server 30 秒内没起来（端口 $port）" >&2; cat "$work/server.out" >&2; exit 1; fi
 
-          out_up="$("$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "15000" 2>&1)"
+          # 同样硬超时：wait_ms 15 秒 + 收尾，给 60 秒足够；卡住就当场把已有输出交出来。
+          set +e
+          timeout -k 5 60 "$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "15000" >"$work/probe2.out" 2>&1
+          code_up=$?
+          set -e
+          out_up="$(cat "$work/probe2.out")"
           printf '%s\n' "$out_up"
+          if [ "$code_up" -eq 124 ] || [ "$code_up" -eq 137 ]; then
+            echo "probe 第二段 60 秒没退出（卡住了），上面是它退出前已经打出来的进度" >&2
+            exit 1
+          fi
           if ! grep -q 'queue_after=0' <<<"$out_up"; then echo "待传队列没清空" >&2; exit 1; fi
           if ! grep -q 'local_file_exists=true' <<<"$out_up"; then echo "本地 .log 兜底文件不见了" >&2; exit 1; fi
           if [ -f "$pending" ] && grep -q '[^[:space:]]' "$pending"; then
@@ -237,6 +253,7 @@ jobs:
           src=rec.get("answer_source")
           calls=rec.get("model_calls")
           assert src=="local", f"没配模型源时 answer_source 应为 local，实际 {src}"
+          # 空数组必须真的序列化成 `[]`，不能被省略成缺失字段。
           assert isinstance(calls,list) and len(calls)==0, f"没配模型源时 model_calls 应为空数组，实际 {calls}"
           print("==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组 ====")
           PY
