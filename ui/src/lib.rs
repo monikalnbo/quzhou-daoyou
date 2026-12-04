@@ -1648,7 +1648,7 @@ pub fn compose_block(
     let frame = egui::Frame::none()
         .fill(if enabled { C_CARD } else { Color32::from_rgb(0xF2, 0xEE, 0xE4) })
         .stroke(egui::Stroke::new(1.0_f32, if enabled { C_LINE } else { C_LINE }))
-        .rounding(egui::Rounding::same((pill_h * 0.5) as u8))
+        .rounding(egui::Rounding::same(pill_h * 0.5))
         .shadow(egui::epaint::Shadow {
             offset: egui::vec2(0.0, 2.0),
             blur: 10.0,
