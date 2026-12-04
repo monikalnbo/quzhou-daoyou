@@ -127,6 +127,27 @@ impl HttpBackendClient {
         self.post("/v1/chat", req)
     }
 
+    /// 问小妖，并带上客户端生成的 `x-trace-id`（客户端全链路追踪用）。
+    ///
+    /// 后台会用同一个值回传，因此商家端记的追踪与服务端记的是同一个 id。
+    pub fn chat_with_trace(
+        &self,
+        req: &ChatRequest,
+        trace_id: &str,
+    ) -> Result<ChatResponse, String> {
+        let url = format!("{}/v1/chat", self.base);
+        let v: serde_json::Value = self
+            .agent()
+            .post(&url)
+            .set("X-App-Token", &self.token)
+            .set("X-Trace-Id", trace_id)
+            .send_json(serde_json::to_value(req).map_err(|e| e.to_string())?)
+            .map_err(Self::err_text)?
+            .into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))?;
+        Self::decode(v)
+    }
+
     /// 店铺公开列表（只有 id / 店名 / 类型 / 值班小妖）
     pub fn shops(&self) -> Result<Vec<ShopSummary>, String> {
         self.get("/v1/shops")
