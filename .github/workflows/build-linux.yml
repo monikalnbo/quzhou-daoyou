@@ -1,0 +1,77 @@
+name: Build Linux
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system deps (egui/winit build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libssl-dev
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # 与 Windows 同一套构建方式：workspace 整体构建，prefer-dynamic + rpath $ORIGIN
+      # 由仓库 .cargo/config.toml 统一设置，三层 DDD 库产出 .so 与四个可执行文件配套。
+      - name: Build release (workspace)
+        run: cargo build --release --workspace
+
+      - name: Stage distribution files (four folders)
+        run: |
+          set -euo pipefail
+          for d in visitor merchant server support; do mkdir -p "dist-linux/$d"; done
+          cp target/release/sanguai-visitor  dist-linux/visitor/
+          cp target/release/sanguai-merchant dist-linux/merchant/
+          cp target/release/sanguai-server   dist-linux/server/
+          cp target/release/sanguai-support  dist-linux/support/
+          LIBDIR=$(rustc --print target-libdir)
+          STD_SO=$(ls "$LIBDIR"/libstd-*.so | head -n1)
+          echo "std so: $STD_SO"
+          for d in visitor merchant server support; do
+            cp target/release/*.so "dist-linux/$d/"
+            cp "$STD_SO" "dist-linux/$d/"
+          done
+          find dist-linux -maxdepth 2 -type f | sort
+
+      - name: Upload binaries + shared libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: SanXiaoYao-Linux
+          path: dist-linux/**
+          if-no-files-found: error
+
+      # 只有打 tag 时才打包并挂到 GitHub Release
+      - name: Package release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cp LICENSE dist-linux/
+          if [ -f README-WINDOWS-快速开始.md ]; then cp README-WINDOWS-快速开始.md dist-linux/; fi
+          cd dist-linux && zip -r "../SanXiaoYao-Linux-${{ github.ref_name }}.zip" . && cd ..
+
+      - name: Publish GitHub Release (Linux asset)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SanXiaoYao-Linux-${{ github.ref_name }}.zip
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
+          name: 三小妖上岗 ${{ github.ref_name }}
