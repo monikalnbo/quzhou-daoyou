@@ -859,6 +859,39 @@ jobs:
           if (-not $errRow) { throw "没查到 error 那条日志" }
           if ($errRow.message -notmatch "模型调用失败") { throw "error 日志正文不对：$($errRow.message)" }
 
+          # 同一条链路里的「模型思考轨迹」：真发一次提问，用同一个 trace_id 串起来，
+          # 把后台详情接口的完整响应原文打出来（这就是验收要的那条 trace 样例）。
+          $tid = "e2e-log-chain-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          $chatBody = @{
+            context = "visitor"; monster = "dujiao"
+            message = "胡柚怎么保存更久？"; session_id = "e2e-log-session"
+          } | ConvertTo-Json
+          $chat = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v1/chat" -Method Post `
+            -Headers @{ "X-App-Token" = "sanguai-demo"; "X-Trace-Id" = $tid; "X-Client" = "visitor" } `
+            -Body $chatBody -ContentType "application/json" -UseBasicParsing
+          $echo = [string]$chat.Headers["x-trace-id"]
+          Write-Host "==== 提问响应头 X-Trace-Id=$echo ===="
+          if ($echo -ne $tid) { throw "响应头没回传客户端 trace_id：$echo" }
+
+          $detail = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/admin/traces/$tid" `
+            -Headers @{ "X-App-Token" = "sanguai-demo"; "X-Admin-Token" = $adminToken }
+          Write-Host "==== /v1/admin/traces/$tid 完整响应原文 ===="
+          $detail | ConvertTo-Json -Depth 12 | Write-Host
+          if ($detail.code -ne 0) { throw "追踪详情接口 code 非 0：$($detail | ConvertTo-Json -Compress)" }
+          $rec = $detail.data.trace
+          if (-not $rec) { $rec = $detail.data }
+          if ($rec.trace_id -ne $tid) { throw "详情里的 trace_id 不对：$($rec.trace_id)" }
+          if (-not $rec.question) { throw "详情里没有用户问题原文" }
+          if ($rec.client -ne "visitor") { throw "详情里的端标识不对：$($rec.client)" }
+          if (-not $rec.fault_stage) { throw "详情里没有故障分段（fault_stage）" }
+          if (-not $rec.model_calls -or $rec.model_calls.Count -lt 1) { throw "详情里没有模型调用明细" }
+          $mc = $rec.model_calls[0]
+          foreach ($k in @("at_ms", "total_ms", "ok", "system_prompt", "user_prompt")) {
+            if ($null -eq $mc.$k) { throw "模型调用明细缺字段 $k" }
+          }
+          if ($mc.user_prompt -notmatch "胡柚怎么保存") { throw "模型调用明细里丢了用户问题原文" }
+          Write-Host "==== 追踪详情通过：分段=$($rec.fault_stage) 模型调用 $($rec.model_calls.Count) 次 系统提示词 $($mc.system_prompt.Length) 字 ===="
+
           try { $srv.Kill() } catch {}
           Remove-Item Env:SANXIAOYAO_CONFIG_DIR, Env:SANXIAOYAO_RECEIVED_EVENT_DIR, Env:SANGUAI_HEADLESS, Env:SANGUAI_PORT -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $recv, $cfgid, $probedir -ErrorAction SilentlyContinue
