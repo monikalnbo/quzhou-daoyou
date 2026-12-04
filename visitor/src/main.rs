@@ -9,7 +9,10 @@
 //! 首页信息架构（本版）：
 //!   顶：只有一团**悬浮圆形头像**（名字 + 状态），没有通栏 | 中：消息流 / 空态
 //!   底：胶囊形输入条 | 左上：圆形设置按钮 → **左侧**抽屉（小妖 / 字体大小 / 退出）
-//!   右上：全屏 / 退出两个圆形按钮。
+//!   右上：全屏切换。**退出入口在抽屉里**（不显眼），点了先要管理员密码。
+//!
+//! 景区公用机（kiosk）：默认全屏无标题栏、没有键盘。**ESC 免密直接退出**（现场应急）；
+//! 鼠标点「退出」会弹密码卡，配一个屏幕虚拟键盘（点着输、掩码显示），连错 5 次锁 30 秒。
 //! 对话历史仍然落盘，但界面上**不再有历史列表**（没有侧栏、没有搜索、没有删除入口）；
 //! 每次启动接着上一次那段会话继续聊。
 //! 游客端没有后台连接表单、开发者开关、日志目录路径，也没有任何商家 / 计费界面。
@@ -182,6 +185,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_inner_size([init_w, init_h])
             .with_min_inner_size([720.0, 600.0])
             .with_fullscreen(!start_windowed)
+            // 产品形态是全屏 kiosk：全屏时不画标题栏；只有截图用的窗口模式才带边框。
+            .with_decorations(start_windowed)
             .with_title("三小妖上岗 · 游客端"),
         ..Default::default()
     };
@@ -271,6 +276,10 @@ struct VisitorApp {
     exit_pwd: String,
     exit_msg: String,
     exit_busy: bool,
+    /// 鼠标退出密码门：连续错误计数与 30 秒冷却（纯规则在 `sanguai_visitor::kiosk`）。
+    exit_gate: Gate,
+    /// 虚拟键盘的大小写开关（公用机没有 Shift，靠屏幕上的「大写」键）。
+    vk_shift: bool,
     exit_tx: Sender<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     exit_rx: Receiver<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     /// 上一次真正应用过的正文字号：滑条变化时才重排界面、落盘。
@@ -332,6 +341,7 @@ struct VisitorApp {
 pub use sanguai_visitor::idle::{idle_limit_secs as context_idle_reset_secs, RESET_SECS as CONTEXT_IDLE_RESET_SECS};
 
 use sanguai_visitor::idle::should_archive as context_should_archive;
+use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
 
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
@@ -490,6 +500,8 @@ impl VisitorApp {
             exit_pwd: String::new(),
             exit_msg: String::new(),
             exit_busy: false,
+            exit_gate: Gate::new(),
+            vk_shift: false,
             exit_tx,
             exit_rx,
             last_font: pf.font_body,
@@ -1116,13 +1128,11 @@ impl VisitorApp {
             )
         });
 
-        // 退出层优先：Esc 只关它，F11 / Ctrl+, 都不动。
-        if self.exit_open {
-            if esc && !self.exit_busy {
-                self.exit_open = false;
-                self.exit_pwd.clear();
-                self.exit_msg.clear();
-            }
+        // ── ESC：现场应急退出（景区公用机没有键盘，工作人员一按 ESC 就回桌面）──
+        // 免密码、不弹确认；游戏引导层没结束时先不动（游客还在选小妖，不是工作人员）。
+        // 引导层结束后任何时刻（含密码弹窗 / 抽屉打开）都直接退出，不漏给下层。
+        if esc && !self.guide_open {
+            self.force_exit(ctx, "ESC 免密退出");
             return;
         }
 
@@ -1136,17 +1146,8 @@ impl VisitorApp {
         if comma {
             self.toggle_drawer(ctx);
         }
-        // ── Esc：按层级，一次只关最上面的那个；引导层必须选小妖，不响应 Esc ────
-        // 层级（上→下）：设置抽屉 > 退出全屏。抽屉开着时 Esc 只收抽屉；
-        // 抽屉关着时 Esc 退出全屏（窗口模式下 Esc 不关窗，免得误触把游客关在外面）。
-        if esc && !self.guide_open {
-            if self.drawer_open {
-                self.close_drawer(ctx);
-            } else if self.fullscreen {
-                self.fullscreen = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-        }
+        // 抽屉 / 全屏的关闭都走鼠标：右上圆按钮、抽屉里的「收起」、左侧 scrim。
+        // Esc 只做一件事——退出程序（上面已处理），不再兼职关抽屉 / 退全屏。
     }
 
     /// 没配后台是产品默认的本地知识库模式（第 4 轮的语义），不该被当成离线锁死。
@@ -1324,6 +1325,28 @@ impl VisitorApp {
         }
     }
 
+    /// 应急退出：先清会话状态，再走 eframe 的正常关窗路径（不是 `process::exit`）。
+    ///
+    /// 清什么：正在等回答的标记、退出弹窗里已输入的密码；再把当前这页对话落盘
+    /// （`save_chat` + `persist_history` 都是 sled 的原子写，退出中途断电也不会
+    /// 留下半条记录）。程序自己不在 exe 旁边写锁文件，所以关窗即可重新打开。
+    fn force_exit(&mut self, ctx: &egui::Context, why: &str) {
+        let sess = self.cur_sess.clone();
+        self.track_session_end("app_exit", &sess);
+        self.thinking = false;
+        self.exit_pwd.clear();
+        self.exit_msg.clear();
+        self.exit_open = false;
+        self.save_chat(&sess);
+        self.persist_history();
+        applog::info("窗口", format!("退出程序（{why}）：会话已落盘，走正常关窗路径"));
+        telemetry::track(EventProps::AppExit(AppExitProps {
+            site: "visitor".to_string(),
+            uptime_ms: telemetry::global().map(|t| t.uptime_ms()).unwrap_or(0),
+        }));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// 全屏 / 窗口切换。F11 与右上角圆按钮都走这里，抽屉不受影响。
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
@@ -1337,6 +1360,15 @@ impl VisitorApp {
     /// 点「退出」：先起一个后台校验，不卡界面。
     fn start_exit_check(&mut self) {
         if self.exit_busy {
+            return;
+        }
+        // 连续输错进入冷却：冷却期间「确定」直接不干活（界面上也是灰的）。
+        let left = self.exit_gate.locked_left(now_secs());
+        if left > 0.0 {
+            self.exit_msg = format!(
+                "错误次数太多，请等 {} 秒再试，或按 ESC 由工作人员退出。",
+                left.ceil() as i64
+            );
             return;
         }
         self.exit_busy = true;
@@ -1364,16 +1396,38 @@ impl VisitorApp {
             match verdict {
                 ExitVerdict::Allow => {
                     applog::info("窗口", "退出密码通过，关闭窗口");
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.force_exit(ctx, "管理员密码通过");
                 }
                 other => {
-                    self.exit_msg = exit_gate::message(&other).to_string();
+                    // 输错 → 记一次；连错 5 次锁 30 秒（规则在 sanguai_visitor::kiosk）。
+                    let now = now_secs();
+                    let just_locked = self.exit_gate.fail(now);
+                    self.exit_pwd.clear();
+                    self.exit_msg = if just_locked {
+                        format!(
+                            "密码错误，连续错 {} 次已锁定 {} 秒。也可以按 ESC 由工作人员退出。",
+                            kiosk::MAX_TRIES,
+                            kiosk::COOLDOWN_SECS as i64
+                        )
+                    } else {
+                        format!(
+                            "{}（还可试 {} 次）",
+                            exit_gate::message(&other),
+                            self.exit_gate.tries_left()
+                        )
+                    };
                     applog::warn("窗口", format!("退出被拒：{}", self.exit_msg));
                 }
             }
         }
         if self.exit_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        } else if self.exit_open {
+            // 冷却倒计时要在界面上走下去。
+            let left = self.exit_gate.locked_left(now_secs());
+            if left > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
         }
     }
 
@@ -1575,6 +1629,7 @@ impl VisitorApp {
                     self.exit_open = true;
                     self.exit_pwd.clear();
                     self.exit_msg.clear();
+                    self.vk_shift = false;
                 }
                 ui.add_space(kit::SP5);
             });
@@ -1738,32 +1793,16 @@ impl eframe::App for VisitorApp {
                 );
             });
 
-        // 右上：全屏切换 + 退出
+        // 右上：只留全屏切换。退出入口收进设置抽屉（不显眼），鼠标退出必须过密码。
         egui::Area::new(egui::Id::new("top-right"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(
-                screen.right() - kit::SP4 - (top_d * 2.0 + kit::SP2),
-                top_y,
-            ))
+            .fixed_pos(egui::pos2(screen.right() - kit::SP4 - top_d, top_y))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if kit::circle_button(
-                        ui,
-                        kit::CircleIcon::Fullscreen,
-                        self.fullscreen,
-                        top_d,
-                    )
+                if kit::circle_button(ui, kit::CircleIcon::Fullscreen, self.fullscreen, top_d)
                     .clicked()
-                    {
-                        self.toggle_fullscreen(ctx);
-                    }
-                    ui.add_space(kit::SP2);
-                    if kit::circle_button(ui, kit::CircleIcon::Exit, false, top_d).clicked() {
-                        self.exit_open = true;
-                        self.exit_pwd.clear();
-                        self.exit_msg.clear();
-                    }
-                });
+                {
+                    self.toggle_fullscreen(ctx);
+                }
             });
 
         // ⑤ 左侧滑出抽屉（设置从左上圆形按钮滑出）：宽度 400 上限。
@@ -1800,19 +1839,39 @@ impl eframe::App for VisitorApp {
     }
 }
 
+/// 虚拟键盘上的一个方键：返回 true 表示被点了。
+fn vkey(ui: &mut egui::Ui, label: &str, disabled: bool, w: f32) -> bool {
+    ui.add_enabled(
+        !disabled,
+        egui::Button::new(RichText::new(label).size(kit::T_BODY).color(kit::C_TEAL))
+            .min_size(egui::vec2(w.max(kit::H_CTRL * 0.9), kit::H_CTRL * 0.9))
+            .fill(kit::C_CARD)
+            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+            .rounding(egui::Rounding::same(kit::R_XS)),
+    )
+    .clicked()
+}
+
 impl VisitorApp {
     /// 退出确认层：一个居中小卡，输入管理员密码 → 后台核对 → 通过才关窗。
     fn exit_modal(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
+        let now = now_secs();
+        let locked_left = self.exit_gate.locked_left(now);
         let mut submit = false;
+        let mut cancel = false;
+        let mut press: Option<VKey> = None;
         egui::Area::new(egui::Id::new("exit-modal"))
             .order(egui::Order::Tooltip)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                let card_w = (screen.width() - kit::SP6 * 2.0).min(420.0);
-                let area =
-                    egui::Rect::from_center_size(screen.center(), egui::vec2(card_w, 220.0));
+                let card_w = (screen.width() - kit::SP6 * 2.0).min(440.0);
+                // 高度按内容给足：标题 + 提示 + 掩码框 + 4 行字母 + 功能行 + 两个按钮。
+                let area = egui::Rect::from_center_size(
+                    screen.center(),
+                    egui::vec2(card_w, (screen.height() - kit::SP6 * 2.0).min(560.0)),
+                );
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(area)
@@ -1828,7 +1887,7 @@ impl VisitorApp {
                         spread: 0.0,
                         color: egui::Color32::from_black_alpha(70),
                     })
-                    .inner_margin(egui::Margin::symmetric(kit::SP5, kit::SP5))
+                    .inner_margin(egui::Margin::symmetric(kit::SP5, kit::SP4))
                     .show(&mut child, |ui| {
                         ui.set_width(card_w - kit::SP5 * 2.0);
                         ui.label(
@@ -1837,51 +1896,125 @@ impl VisitorApp {
                                 .strong()
                                 .color(kit::C_TEAL),
                         );
-                        ui.add_space(kit::SP2);
+                        ui.add_space(kit::SP1);
                         ui.label(
-                            RichText::new("密码由管理员在后台设置，问一下店里的人即可。")
+                            RichText::new("密码由管理员在后台设置，问一下店里的人即可。现场没有键盘，下面点着输。")
                                 .size(kit::T_AUX)
                                 .color(kit::C_GREY),
                         );
-                        ui.add_space(kit::SP3);
-                        let resp = ui.add_enabled(
-                            !self.exit_busy,
-                            egui::TextEdit::singleline(&mut self.exit_pwd)
-                                .password(true)
-                                .hint_text("管理员密码")
-                                .margin(egui::vec2(kit::SP3, kit::SP2)),
-                        );
-                        if resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            && !self.exit_busy
-                        {
-                            submit = true;
+                        ui.add_space(kit::SP2);
+
+                        // ── 掩码显示：只出圆点，不回显明文 ──────────────────
+                        let shown = if self.exit_pwd.is_empty() {
+                            "点下面的键盘输入".to_string()
+                        } else {
+                            let mut m = kiosk::mask(&self.exit_pwd);
+                            m.push_str(&format!("  （{} 位）", self.exit_pwd.chars().count()));
+                            m
+                        };
+                        egui::Frame::none()
+                            .fill(kit::C_BG)
+                            .rounding(egui::Rounding::same(kit::R_SM))
+                            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                            .inner_margin(egui::Margin::symmetric(kit::SP3, kit::SP2))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(shown)
+                                        .size(kit::T_BODY + 2.0)
+                                        .color(if self.exit_pwd.is_empty() {
+                                            kit::C_GREY
+                                        } else {
+                                            kit::C_TEAL
+                                        }),
+                                );
+                            });
+
+                        // ── 虚拟键盘：0-9 / 字母 / 退格 / 清空 / 取消 ───────
+                        ui.add_space(kit::SP2);
+                        let disabled = self.exit_busy || locked_left > 0.0;
+                        let key_w = (ui.available_width() - kit::SP1 * 9.0) / 10.0;
+                        for row in kiosk::char_rows() {
+                            ui.horizontal(|ui| {
+                                for k in row {
+                                    if let VKey::Char(c0) = k {
+                                        let label = if self.vk_shift {
+                                            c0.to_ascii_uppercase()
+                                        } else {
+                                            c0
+                                        };
+                                        if vkey(ui, &label.to_string(), disabled, key_w) {
+                                            press = Some(k);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(kit::SP1);
                         }
-                        if !self.exit_msg.is_empty() {
-                            ui.add_space(kit::SP2);
+                        ui.horizontal(|ui| {
+                            let wfun = (ui.available_width() - kit::SP1 * 3.0) / 4.0;
+                            if vkey(ui, if self.vk_shift { "小写" } else { "大写" }, disabled, wfun) {
+                                press = Some(VKey::Shift);
+                            }
+                            if vkey(ui, "退格", disabled, wfun) {
+                                press = Some(VKey::Back);
+                            }
+                            if vkey(ui, "清空", disabled, wfun) {
+                                press = Some(VKey::Clear);
+                            }
+                            if vkey(ui, "取消", false, wfun) {
+                                cancel = true;
+                            }
+                        });
+
+                        // ── 状态行：错误提示 / 冷却倒计时 / 已试次数 ────────
+                        ui.add_space(kit::SP2);
+                        if locked_left > 0.0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "错误次数过多，已锁定，{} 秒后可再试。",
+                                    locked_left.ceil() as i64
+                                ))
+                                .size(kit::T_AUX)
+                                .color(kit::C_RED),
+                            );
+                        } else if !self.exit_msg.is_empty() {
                             ui.label(
                                 RichText::new(&self.exit_msg)
                                     .size(kit::T_AUX)
                                     .color(kit::C_RED),
                             );
+                        } else {
+                            ui.label(
+                                RichText::new("输错 5 次会锁 30 秒；按 ESC 可由工作人员直接退出。")
+                                    .size(kit::T_AUX)
+                                    .color(kit::C_GREY),
+                            );
                         }
-                        ui.add_space(kit::SP3);
+
+                        ui.add_space(kit::SP2);
                         ui.horizontal(|ui| {
-                            let r = kit::primary_button(ui, "确定退出", kit::C_TEAL);
-                            if r.clicked() && !self.exit_busy {
+                            let ok = self.exit_pwd.chars().count() >= 4;
+                            let can = !self.exit_busy && locked_left <= 0.0 && ok;
+                            let txt = if self.exit_busy { "核对中…" } else { "确定退出" };
+                            if kit::primary_button(ui, txt, kit::C_TEAL).clicked() && can {
                                 submit = true;
-                            }
-                            ui.add_space(kit::SP2);
-                            if kit::ghost_button(ui, "取消").clicked() {
-                                self.exit_open = false;
-                                self.exit_pwd.clear();
-                                self.exit_msg.clear();
                             }
                         });
                     });
             });
+        if let Some(k) = press {
+            if kiosk::apply(&mut self.exit_pwd, k, &mut self.vk_shift) {
+                self.exit_msg.clear();
+            }
+        }
         if submit {
             self.start_exit_check();
+        }
+        if cancel {
+            self.exit_open = false;
+            self.exit_pwd.clear();
+            self.exit_msg.clear();
         }
     }
 }

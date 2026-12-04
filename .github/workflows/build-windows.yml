@@ -168,6 +168,43 @@ jobs:
           }
           Write-Host "游客端上下文归档单测通过：$n 个"
 
+      # 景区公用机（kiosk）退出：密码门 5 次错→锁 30 秒、虚拟键盘按键规则（lib 纯逻辑），
+      # 以及真过 egui 输入管线的 ESC 捕获（输入框有焦点 / 全屏时照样能退）与
+      # F11 只切全屏不退出。规则在 visitor/src/kiosk.rs + visitor/tests/kiosk_escape.rs。
+      - name: Unit tests (visitor kiosk exit gate + virtual keyboard)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --lib kiosk -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "游客端密码门/虚拟键盘单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 5) { throw "密码门/虚拟键盘单测只跑了 $n 个，少于预期的 5 个" }
+          foreach ($need in @("fifth_wrong_password_locks_for_30_seconds", "virtual_keyboard_types_masks_and_edits")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "游客端密码门/虚拟键盘单测通过：$n 个"
+
+      - name: Integration test (ESC force-exit through egui input pipeline)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --test kiosk_escape -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "ESC 捕获集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 5) { throw "ESC 捕获测试只跑了 $n 个，少于预期的 5 个" }
+          foreach ($need in @("escape_is_captured_by_kiosk_even_when_a_text_field_has_focus", "f11_toggles_fullscreen_and_never_exits")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "ESC 捕获 / F11 不影响退出：$n 个用例通过"
+
       # 埋点：事件字典（11 个事件名齐全 / snake_case / 字段完整 / 匿名 id 形状）、
       # 有界队列满丢弃计数、写盘失败静默降级、默认关闭只落本地、上传前脱敏规则。
       # 用 pwsh 额外断言「真的跑了且数量够」，防止过滤器写错时 0 个测试也算绿。
@@ -841,9 +878,13 @@ jobs:
               if [ "$dir" = visitor ]; then
                 printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置。\n'
                 printf '   界面上没有地址 / token 的填写入口，也没有开发者开关。\n'
-                printf '   窗口默认**全屏**打开；按 F11 切回窗口 / 再按 F11 回全屏，Esc 也能退出全屏。\n'
-                printf '   左上三条杠打开设置抽屉（换小妖 / 调字号 / 退出），再按 Esc 或点空白处收起。\n'
-                printf '   点右上角「退出」要输管理员密码（由后台设置，前台不存密码）；输错只会提示，不会关窗。\n'
+                printf '   这台电脑是景区公用机：默认**全屏无标题栏**打开，界面上没有任何输入框需要系统键盘。\n'
+                printf '   **按 Esc 直接退出程序**（免密码，给现场工作人员应急用），回到桌面。\n'
+                printf '   按 F11 切窗口 / 全屏（只是切换显示，不退出程序）。\n'
+                printf '   左上三条杠打开设置抽屉（换小妖 / 调字号 / 退出），点空白处或「收起」关闭。\n'
+                printf '   鼠标退出：抽屉里最下面「退出」→ 弹出密码卡 + 屏幕虚拟键盘（点着输，圆点掩码），\n'
+                printf '   密码由管理员在后台设置（默认 admin123，可用后台改或用 SANGUAI_ADMIN_PASSWORD / admin_password.txt 指定）。\n'
+                printf '   输错 5 次锁 30 秒，不许无限试；输对才关窗。冷却期间直接按 Esc 也能由工作人员退出。\n'
                 printf '   界面上不显示历史对话列表；聊天记录仍在本机保存（visitor\\sanguai_visitor_db），只是不展示。\n'
                 printf '   一句回答结束 2 分钟没追问，当前这页上下文会自动归档，再从新问题聊起。\n\n'
               else
