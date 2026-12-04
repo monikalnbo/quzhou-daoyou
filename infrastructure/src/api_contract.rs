@@ -269,6 +269,16 @@ pub struct EventBatch {
     pub trace: Option<serde_json::Value>,
 }
 
+/// 运行日志批次上报（POST /v1/logs）。
+///
+/// 每条 `logs` 是一个自包含的日志行（含 `app` / `level` / `channel` /
+/// `message` / `ts`），服务端只追加落盘，不改写内容。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct LogBatch {
+    #[serde(default)]
+    pub logs: Vec<serde_json::Value>,
+}
+
 /// 从错误文本里尽量提取 HTTP 状态（埋点 api_error 用；拿不到记 0）。
 pub fn status_from_error_text(text: &str) -> u16 {
     let marker = "HTTP ";

@@ -765,6 +765,105 @@ jobs:
           Remove-Item -Recurse -Force "dist/server/logs" -ErrorAction SilentlyContinue
           Write-Host "==== 上报链路端到端通过（4 条真收到、真落盘、request_id 日志可查），环境已清理 ===="
 
+      # 日志全量回传端到端（用户硬要求：日志必须全部传到后端，方便判断故障）。
+      # 真起 server 进程 + 真起 log_probe 进程（与三端同一套 set_upload 调用），
+      # 断言：日志真的落到 received-logs.jsonl、后台接口能查、密钥已打码、
+      # 用户问题与模型返回原文完整保留、本地 .log 文件仍在（断网兜底）。
+      - name: Runtime log upload e2e (real server + log_probe process)
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $recv = Join-Path $env:RUNNER_TEMP "log-e2e-received"
+          $cfgid = Join-Path $env:RUNNER_TEMP "log-e2e-config"
+          $probedir = Join-Path $env:RUNNER_TEMP "log-probe-run"
+          foreach ($d in @($recv, $cfgid, $probedir)) { New-Item -ItemType Directory -Force $d | Out-Null }
+
+          $port = Get-Random -Minimum 18000 -Maximum 28000
+          $env:SANXIAOYAO_CONFIG_DIR = $cfgid
+          $env:SANXIAOYAO_RECEIVED_EVENT_DIR = $recv
+          $env:SANGUAI_HEADLESS = "1"
+          $env:SANGUAI_PORT = "$port"
+
+          # 先整包重编（与三端同一套特性、同一份 dll），并刷新分发包里的 dll，
+          # 保证 server 进程与 log_probe 进程加载的是同一份 infrastructure。
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { throw "workspace 重编失败（退出码 $LASTEXITCODE）" }
+          if (-not (Test-Path "target/release/log_probe.exe")) { throw "没有编出 log_probe.exe" }
+          foreach ($d in @("visitor", "merchant", "server", "support")) {
+            Copy-Item target/release/*.dll "dist/$d/" -Force
+          }
+
+          $srvDir = (Resolve-Path "dist/server").Path
+          $srvExe = Join-Path $srvDir "sanguai-server.exe"
+          if (-not (Test-Path $srvExe)) { throw "找不到分发包里的 server：$srvExe" }
+          $srv = Start-Process -FilePath $srvExe -WorkingDirectory $srvDir -ArgumentList "--headless" -PassThru -NoNewWindow
+          $deadline = (Get-Date).AddSeconds(30)
+          $ready = $false
+          while ((Get-Date) -lt $deadline) {
+            try {
+              $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 1
+              if ($h.code -eq 0) { $ready = $true; break }
+            } catch { }
+            Start-Sleep -Milliseconds 300
+          }
+          if (-not $ready) { try { $srv.Kill() } catch {} ; throw "server 30 秒内没起来（端口 $port）" }
+
+          # 把 log_probe（与三端同一条 set_upload 调用）连同 dll 摆进临时目录。
+          Copy-Item "target/release/log_probe.exe" (Join-Path $probedir "log_probe.exe") -Force
+          Copy-Item "dist/visitor/*.dll" $probedir -Force
+          $probeExe = (Resolve-Path (Join-Path $probedir "log_probe.exe")).Path
+
+          Write-Host "==== 起 log_probe（visitor 端，15 秒内应清空队列） ===="
+          $out = & $probeExe "http://127.0.0.1:$port" "visitor" "sanguai-demo" "15000" 2>&1
+          $code = $LASTEXITCODE
+          $out | Write-Host
+          if ($code -ne 0) { throw "log_probe 退出码 $code（日志没发出去）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "queue_after=0") { throw "待传队列没清空：$txt" }
+          if ($txt -notmatch "local_file_exists=true") { throw "本地 .log 兜底文件不见了：$txt" }
+
+          # 服务端真落盘。
+          $recvFile = Join-Path $recv "received-logs.jsonl"
+          if (-not (Test-Path $recvFile)) { throw "server 没落盘 received-logs.jsonl" }
+          $rows = Get-Content $recvFile | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }
+          Write-Host "==== received-logs.jsonl 共 $($rows.Count) 行 ===="
+          $rows | ForEach-Object { $_ | ConvertTo-Json -Depth 8 -Compress | Write-Host }
+          $apps = $rows | ForEach-Object { $_.log.app } | Where-Object { $_ }
+          if ($apps -notcontains "log_probe") { throw "落盘日志里没有 log_probe 的 app 标记" }
+
+          $text = (Get-ChildItem $recv -Filter *.jsonl | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          # 打码：假密钥 / Bearer 明文都不能出现。
+          if ($text -match "sk-0123456789abcdef") { throw "日志里出现了明文 api_key（没打码）" }
+          if ($text -match "Bearer deadbeefcafe") { throw "日志里出现了明文 Bearer 令牌（没打码）" }
+          if ($text -notmatch "\[secret\]") { throw "日志里没有打码占位 [secret]" }
+          # 原文保留：用户问题与模型返回必须完整。
+          if ($text -notmatch "胡柚怎么保存") { throw "日志里丢了用户问题原文" }
+          if ($text -notmatch "放阴凉处") { throw "日志里丢了模型返回原文" }
+          if ($text -notmatch "模型调用失败：HTTP 401") { throw "日志里丢了故障原文（401）" }
+
+          # 后台接口能查（管理员登录 → 按 app / level / q 筛）。
+          $login = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/admin/login" -Method Post `
+            -Headers @{ "X-App-Token" = "sanguai-demo" } -ContentType "application/json" `
+            -Body (@{ username = "admin"; password = "admin123" } | ConvertTo-Json)
+          $adminToken = $login.data.token
+          if (-not $adminToken) { throw "管理员登录失败：$($login | ConvertTo-Json -Compress)" }
+          $lst = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/admin/logs?app=log_probe&level=warning&limit=50" `
+            -Headers @{ "X-App-Token" = "sanguai-demo"; "X-Admin-Token" = $adminToken }
+          Write-Host "==== /v1/admin/logs 响应 ===="
+          $lst | ConvertTo-Json -Depth 8 | Write-Host
+          if ($lst.code -ne 0) { throw "日志接口 code 非 0：$($lst | ConvertTo-Json -Compress)" }
+          if ($lst.data.count -lt 2) { throw "按 app+level 只查到 $($lst.data.count) 条，应至少 2 条" }
+          $errRow = $lst.data.items | Where-Object { $_.level -eq "error" } | Select-Object -First 1
+          if (-not $errRow) { throw "没查到 error 那条日志" }
+          if ($errRow.message -notmatch "模型调用失败") { throw "error 日志正文不对：$($errRow.message)" }
+
+          try { $srv.Kill() } catch {}
+          Remove-Item Env:SANXIAOYAO_CONFIG_DIR, Env:SANXIAOYAO_RECEIVED_EVENT_DIR, Env:SANGUAI_HEADLESS, Env:SANGUAI_PORT -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $recv, $cfgid, $probedir -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "dist/server/logs" -ErrorAction SilentlyContinue
+          Write-Host "==== 日志全量回传端到端通过（真进程、真落盘、真打码、后台可查） ===="
+
       # Windows 上真实走一遍「改值 → 关闭 → 重开仍是新值」：用产品同一套 prefs::load / save_to。
       # 断言文件落在用户配置目录（%APPDATA%\SanXiaoYao），而不是 exe 同目录。
       - name: Settings persistence on Windows (real process restart)

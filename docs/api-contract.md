@@ -119,6 +119,7 @@
 | GET / POST | `/handoffs` | 待处理转人工工单 / 发起转人工 | `[HandoffTicket]` / `HandoffTicket` |
 | POST | `/handoffs/accept` | 商家接受工单 | `HandoffTicket` |
 | POST | `/events` | 埋点批量上报（服务端逐条落盘 `received-events.jsonl`） | `{accepted: n, request_id, stored_path}` |
+| POST | `/logs` | 运行日志批量回传（服务端逐条落盘 `received-logs.jsonl`，失败返回 500 让端上留队补传） | `{accepted: n, by_app, by_level, request_id, stored_path}` |
 | POST | `/support/login` | 客服登录（用户名 + 密码） | `{token, username, display_name, role}` |
 | POST | `/support/request` | 游客 / 商家转人工 `bot → waiting_human` | `SupportSessionView` |
 | GET | `/support/pending` | **需客服 token**：待接待列表（按等待时长倒序） | `[SupportPendingItem]` |
@@ -164,6 +165,7 @@
 | GET | `/admin/traces?trace_id=&session_id=&merchant_id=&client=&monster=&model=&failed=&since_ms=&until_ms=&level=&archive=&limit=` | **需管理员/客服 token**：全链路追踪列表（摘要，最新优先；`level` = 只看该级别及以上，`archive=1` = 连归档一起查） | `{items, count, stats}` |
 | GET | `/admin/traces/export?…同筛选…` | **需管理员 token**：按筛选导出 JSONL 文本 | `{filename, count, jsonl}` |
 | POST | `/admin/traces/prune` | **需管理员 token**：立刻跑一轮归档清理，返回本轮报告（清了多少条 / 留了多少条 / 切点 / 归档体积） | `{report, stats}` |
+| GET | `/admin/logs?app=&level=&q=&since_ms=&until_ms=&limit=` | **需管理员/客服 token**：客户端回传的运行日志（最新优先；`level` = 只看该级别及以上） | `{items, count, scanned, stored_path}` |
 | GET | `/admin/traces/{trace_id}` | **需管理员/客服 token**：一条完整 trace（问题 / 思考 / 回答 / 耗时 / 报错 / 级别） | `TraceRecord` |
 
 `TraceRecord.level` 取值 `debug` / `info` / `warning` / `error`，写入时按记录事实定死：
@@ -277,6 +279,86 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 `/v1/chat`，后台在响应头 `X-Trace-Id` 原样回传。
 
 事件字段与隐私规则见 [docs/telemetry.md](telemetry.md)。
+
+### 运行日志回传 `POST /v1/logs`
+
+客户端把**运行日志 / 错误日志 / 关键操作事件**按批推到这里，服务端逐条落盘
+`received-logs.jsonl`（与事件同一个目录，`SANXIAOYAO_RECEIVED_EVENT_DIR` 可改）。
+
+**什么时候发**：与追踪同一条规则——只要后台地址非空（`trace_upload` 配置）就
+自动上传，不需要用户另外开关；游客端 / 商家端 / 客服端启动时由各自的
+`telemetry::set_upload` 接上，界面文件不用动。
+
+请求体（客户端每批最多 200 条，`app`/`ts`/`session_id` 由客户端补齐）：
+
+```json
+{
+  "logs": [
+    {
+      "app": "visitor",
+      "level": "error",
+      "channel": "模型调用",
+      "message": "模型调用失败：HTTP 401 key 失效",
+      "ts": 1764672002000,
+      "session_id": "sess-…",
+      "site": "visitor-main",
+      "app_version": "0.1.0"
+    }
+  ]
+}
+```
+
+- `level`：`debug` / `info` / `warning` / `error`（客户端 `applog` 的级别直传）。
+- `channel`：写日志的模块（如 `模型调用`、`追踪`、`上报`），方便在后台按频道筛。
+- `message`：正文，**不截断**；用户问题与模型返回的原文会在这里出现（要求看
+  故障原文），只对密钥 / 手机号等做打码，规则见下文「打码字段」。
+
+响应：
+
+```json
+{ "accepted": n, "by_app": {"visitor": 2}, "by_level": {"error": 1}, "request_id": "…", "stored_path": "…\\received-logs.jsonl" }
+```
+
+落盘失败返回 `500`（客户端把这一批留在 `pending-logs.jsonl` 里，网络恢复后按
+1/2/4/8/16 秒退避重传，**不因为传不上去就吞日志**）。请求体不是合法 JSON → `400`。
+
+每行落盘格式：
+
+```json
+{"received_ms":1764672002100,"request_id":"req-…","log":{ "...客户端原始日志..." }}
+```
+
+后台查看：`GET /admin/logs`（需管理员/客服 token，最新优先）：
+
+| 参数 | 含义 |
+| --- | --- |
+| `app` | 只看某个端：`visitor` / `merchant` / `support` / `server` |
+| `level` | 最低级别，只看该级别及以上（`warning` = warning + error） |
+| `q` | 关键字，匹配频道 / 正文 / 端 |
+| `since_ms` / `until_ms` | 时间范围（UTC 毫秒，含端点） |
+| `limit` | 最多返回多少条（默认 500，上限 5000） |
+
+返回 `{items, count, scanned, stored_path}`，每条 item 是
+`{ts, received_ms, app, level, channel, message, session_id, request_id}`。
+后台界面「日志 / 轨迹」用的就是这个函数（`admin_api::query_received_logs`），
+界面和接口看到的完全一样。
+
+### 打码字段（只打码这几类，其余原文保留）
+
+上传前统一跑 `telemetry::redact`；**用户问题原文、模型返回原文、system 提示词
+全文一律完整保留**，只替换下面这些命中模式（替换成 `[secret]` / 手机号等掩码）：
+
+| 类型 | 命中的样子 |
+| --- | --- |
+| 手机号 | 11 位、1 开头、第二位 3–9 |
+| 身份证 | 18 位或 15 位 |
+| 经纬度 | 2–3 位整数 + 4 位以上小数 |
+| 模型密钥 | `sk-…` / 32 位以上十六进制串 |
+| Bearer 令牌 | `Bearer <值>` 后面的值 |
+| 键值令牌 | `api_key=` / `apikey:` / `token=` / `password=` / `secret=` 等键后面的值（键名保留） |
+| 请求头令牌 | `Authorization` / `X-App-Token` / `X-Admin-Token` 后面的值（头名保留） |
+
+管理员密码单独处理：后台接口返回的密码字段永远是掩码，日志里不会出现明文。
 
 
 ---

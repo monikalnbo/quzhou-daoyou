@@ -39,6 +39,9 @@ pub struct ClientTrace {
     pub error: String,
     pub answer: String,
     pub answer_source: String,
+    /// 客户端沿途检查点（`HH:MM:SS.mmm 步骤：结果`），用来判断「端发出去没有 /
+    /// 服务端回没回」。后台按 trace_id 合并时和服务端记录拼成一条时间线。
+    pub hops: Vec<String>,
 }
 
 impl ClientTrace {
@@ -60,6 +63,10 @@ impl ClientTrace {
             "answer": self.answer,
             "failed": !self.ok,
             "error": self.error,
+            // 故障分段留空：服务端拿到本条后按事实自己判（客户端不猜）。
+            "fault_stage": "",
+            "fault_hint": "",
+            "client_hops": self.hops,
             // 客户端没有模型调用明细：空数组，不伪造一条。
             "model_calls": [],
             "notes": ["client_echo：本记录只含客户端观感，模型的思考 / 提示词 / token 以服务端同 trace_id 记录为准"],
@@ -101,6 +108,7 @@ pub fn start(
         error: String::new(),
         answer: String::new(),
         answer_source: "client_echo".to_string(),
+        hops: vec![format!("{} 发起提问：端={} 小妖={} 问题 {} 字", stamp(), client, monster, question.chars().count())],
     }
 }
 
@@ -116,6 +124,13 @@ impl ClientTrace {
         rec.answer_source = format!("client_echo:{source}");
         rec.client_ms = client_ms;
         rec.received_ms = now_ms();
+        rec.hops.push(format!(
+            "{} 收到回答：来源 {}, 端到端 {} ms, 回答 {} 字",
+            stamp(),
+            source,
+            client_ms,
+            answer.chars().count()
+        ));
         rec.record();
     }
 
@@ -128,8 +143,15 @@ impl ClientTrace {
         rec.error = error.to_string();
         rec.client_ms = client_ms;
         rec.received_ms = now_ms();
+        rec.hops
+            .push(format!("{} 请求失败：{}（端等待 {} ms）", stamp(), error, client_ms));
         rec.record();
     }
+}
+
+/// 客户端本地时间戳（时分秒毫秒），只用于给人看的时间线。
+fn stamp() -> String {
+    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
 }
 
 fn now_ms() -> i64 {
@@ -159,6 +181,7 @@ mod tests {
             error: String::new(),
             answer: "早上十点到晚上十点。".to_string(),
             answer_source: "client_echo:local".to_string(),
+            hops: vec!["10:00:00.000 发起提问：端=visitor 小妖=baibu 问题 5 字".to_string()],
         }
     }
 
@@ -177,6 +200,7 @@ mod tests {
         assert!(!rec.failed);
         assert!(rec.model_calls.is_empty(), "客户端不许伪造模型调用");
         assert!(rec.answer_source.starts_with("client_echo"));
+        assert_eq!(rec.client_hops.len(), 1, "客户端检查点要能带到服务端记录里");
     }
 
     /// 失败时 `failed=true`、错误原文保留、没有回答。

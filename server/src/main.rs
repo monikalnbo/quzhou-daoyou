@@ -86,6 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = sanguai_infrastructure::http_server::resolve_addr();
     applog::info("启动", format!("监听地址：{addr}"));
     // 埋点（旁路）：后台自己只落本地，不做上报（默认关，保持零外呼）。
+    // 同理，后台是日志的接收方，不再把本机日志回推给自己（避免自喂环路）。
+    std::env::set_var("SANXIAOYAO_DISABLE_LOG_FORWARD", "1");
     telemetry::init("server", env!("CARGO_PKG_VERSION"));
     telemetry::track(EventProps::AppStart(AppStartProps {
         site: "server".to_string(),
@@ -235,6 +237,7 @@ enum View {
     Endpoints,
     Audit,
     Traces,
+    RunLogs,
 }
 
 struct AdminApp {
@@ -287,6 +290,8 @@ struct AdminApp {
     tr_session: String,
     tr_merchant: String,
     tr_model: String,
+    tr_client: String,
+    tr_monster: String,
     tr_failed_only: bool,
     /// 连归档目录一起查（归档里只有 warning 及以上）。
     tr_archive: bool,
@@ -297,6 +302,14 @@ struct AdminApp {
     tr_rows: Vec<sanguai_infrastructure::trace::TraceRecord>,
     tr_selected: Option<sanguai_infrastructure::trace::TraceRecord>,
     tr_status: String,
+    /// 各端回传的运行日志（最新先查）——判断「端这一段断没断」看这里。
+    rl_app: String,
+    rl_min_level: String,
+    rl_q: String,
+    rl_limit: usize,
+    rl_rows: Vec<serde_json::Value>,
+    rl_status: String,
+    rl_stored_path: String,
 }
 
 impl AdminApp {
@@ -359,6 +372,8 @@ impl AdminApp {
             tr_session: String::new(),
             tr_merchant: String::new(),
             tr_model: String::new(),
+            tr_client: String::new(),
+            tr_monster: String::new(),
             tr_failed_only: false,
             tr_limit: 100,
             tr_archive: false,
@@ -366,6 +381,13 @@ impl AdminApp {
             tr_rows: Vec::new(),
             tr_selected: None,
             tr_status: String::new(),
+            rl_app: String::new(),
+            rl_min_level: "全部".to_string(),
+            rl_q: String::new(),
+            rl_limit: 500,
+            rl_rows: Vec::new(),
+            rl_status: String::new(),
+            rl_stored_path: String::new(),
         }
     }
 
@@ -644,6 +666,7 @@ impl eframe::App for AdminApp {
                     (View::Endpoints, "集中端点"),
                     (View::Audit, "审计日志"),
                     (View::Traces, "全链路追踪"),
+                    (View::RunLogs, "日志 / 轨迹"),
                     (View::Ai, "AI 兜底配置"),
                     (View::Shops, "店铺列表"),
                     (View::Weekly, "小妖周报"),
@@ -686,6 +709,7 @@ impl eframe::App for AdminApp {
                     View::Endpoints => self.view_endpoints(ui),
                     View::Audit => self.view_audit(ui),
                     View::Traces => self.view_traces(ui),
+                    View::RunLogs => self.view_run_logs(ui),
                     View::Ai => self.view_ai(ui),
                     View::Shops => self.view_shops(ui),
                     View::Weekly => self.view_weekly(ui),
@@ -1303,8 +1327,8 @@ impl AdminApp {
             trace_id: opt(&self.tr_trace_id),
             session_id: opt(&self.tr_session),
             merchant_id: opt(&self.tr_merchant),
-            client: None,
-            monster: None,
+            client: opt(&self.tr_client),
+            monster: opt(&self.tr_monster),
             model: opt(&self.tr_model),
             failed_only: if self.tr_failed_only { Some(true) } else { None },
             since_ms: None,
@@ -1426,6 +1450,10 @@ impl AdminApp {
             kit::form_input(ui, &mut self.tr_merchant, "商家 / 店铺 id", fw);
             kit::form_label(ui, "模型名");
             kit::form_input(ui, &mut self.tr_model, "例如 gpt-4o-mini", fw);
+            kit::form_label(ui, "端（visitor / merchant / support / server，留空 = 全部）");
+            kit::form_input(ui, &mut self.tr_client, "visitor", fw);
+            kit::form_label(ui, "小妖（baibu 等，留空 = 全部）");
+            kit::form_input(ui, &mut self.tr_monster, "baibu", fw);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.tr_failed_only, "只看失败");
                 ui.add_space(12.0);
@@ -1675,6 +1703,27 @@ impl AdminApp {
                 .color(kit::C_GREY),
             );
 
+            // 分块零：哪一段断的 / 端侧检查点
+            let stage = if r.fault_stage.is_empty() { "unknown" } else { r.fault_stage.as_str() };
+            let stage_txt = fault_stage_name(stage);
+            let ok = stage == "ok" && !r.failed;
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("分段：{}（{}）", stage, stage_txt))
+                    .size(13.5)
+                    .strong()
+                    .color(if ok { kit::C_TEAL } else { red }),
+            );
+            if !r.fault_hint.is_empty() {
+                ui.label(RichText::new(&r.fault_hint).size(12.5).color(if ok { kit::C_GREY } else { red }));
+            }
+            if !r.client_hops.is_empty() {
+                block_title(ui, "端侧检查点（客户端沿途记录）");
+                for h in &r.client_hops {
+                    ui.label(RichText::new(format!("· {h}")).size(12.0).color(kit::C_GREY));
+                }
+            }
+
             // 分块一：用户问题
             block_title(ui, "① 用户问题");
             ui.label(
@@ -1714,6 +1763,29 @@ impl AdminApp {
                 );
                 if let Some(u) = &c.usage {
                     ui.label(RichText::new(format!("token：{u}")).size(11.5).color(kit::C_GREY));
+                }
+                if !c.base_url.is_empty() {
+                    ui.label(
+                        RichText::new(format!("模型地址：{}", c.base_url))
+                            .size(11.5)
+                            .color(kit::C_GREY),
+                    );
+                }
+                // 实际发出的提示词原文（排查「是不是人设 / 上下文跑偏了」直接看这里）。
+                if !c.system_prompt.is_empty() {
+                    ui.collapsing("实际发出的 system 提示词", |ui| {
+                        ui.label(RichText::new(&c.system_prompt).size(12.0));
+                    });
+                }
+                if !c.user_prompt.is_empty() {
+                    ui.collapsing("实际发出的用户消息", |ui| {
+                        ui.label(RichText::new(&c.user_prompt).size(12.0));
+                    });
+                }
+                if !c.answer.is_empty() {
+                    ui.collapsing("模型返回原文", |ui| {
+                        ui.label(RichText::new(&c.answer).size(12.0));
+                    });
                 }
                 if c.reasoning.returned {
                     ui.label(RichText::new("reasoning：").size(12.5).strong().color(kit::C_TEAL));
@@ -1778,8 +1850,145 @@ impl AdminApp {
         });
     }
 
-    fn view_logs(&mut self, ui: &mut egui::Ui) {
-        kit::header(ui, "咨询记录", "今天每一次提问都在这里", "平台上下文");
+    /// 「日志 / 轨迹」：各端回传的运行日志（哪一段断了看这里）+ 提示去哪儿看整条 trace。
+    fn view_run_logs(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(200, 60, 50);
+        let orange = egui::Color32::from_rgb(200, 140, 40);
+        kit::header(
+            ui,
+            "日志 / 轨迹",
+            "游客端 / 商家端 / 客服端把运行日志和错误按批回传到这里；模型思考轨迹去「全链路追踪」按 trace_id 看",
+            "平台上下文",
+        );
+
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "判断「**哪一段断的**」：\n\
+                     · 这里连一条该端的日志都没有 → 端没发出去（本机断网 / 上传开关没开）\n\
+                     · 有「请求发起」但没有「收到回答」→ 控制层没路由或模型超时\n\
+                     · 有「模型调用失败」/ 401 / 40100 → key 失效或模型地址错\n\
+                     · 「全链路追踪」里没有对应 trace_id → 服务端追踪落盘失败（server_store）",
+                )
+                .size(12.5)
+                .color(kit::C_GREY),
+            );
+            if !self.rl_stored_path.is_empty() {
+                ui.label(
+                    RichText::new(format!("落盘位置：{}", self.rl_stored_path))
+                        .size(11.5)
+                        .color(kit::C_GREY),
+                );
+            }
+        });
+
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("筛选").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            let fw = ui.available_width().min(360.0);
+            kit::form_label(ui, "端（app）");
+            egui::ComboBox::from_id_salt("rl_app")
+                .selected_text(if self.rl_app.is_empty() { "全部".to_string() } else { self.rl_app.clone() })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.rl_app, String::new(), "全部");
+                    for a in ["visitor", "merchant", "support", "server"] {
+                        ui.selectable_value(&mut self.rl_app, a.to_string(), a);
+                    }
+                });
+            kit::form_label(ui, "关键字（频道 / 正文）");
+            kit::form_input(ui, &mut self.rl_q, "例如 超时 / 401 / 模型调用", fw);
+            ui.horizontal(|ui| {
+                ui.label("最低级别");
+                egui::ComboBox::from_id_salt("rl_min_level")
+                    .selected_text(self.rl_min_level.clone())
+                    .show_ui(ui, |ui| {
+                        for lv in ["全部", "debug", "info", "warning", "error"] {
+                            ui.selectable_value(&mut self.rl_min_level, lv.to_string(), lv);
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.label("最多条数");
+                let mut lim = self.rl_limit as i32;
+                if ui.add(egui::DragValue::new(&mut lim).range(1..=5000)).changed() {
+                    self.rl_limit = lim.max(1) as usize;
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if kit::primary_button(ui, "查询", kit::C_TEAL).clicked() {
+                    self.do_run_logs_query();
+                }
+                if !self.rl_status.is_empty() {
+                    ui.label(RichText::new(&self.rl_status).size(12.5).color(kit::C_GREY));
+                }
+            });
+        });
+
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("运行日志（最新在前）").size(16.0).strong().color(kit::C_TEAL));
+            ui.add_space(4.0);
+            if self.rl_rows.is_empty() {
+                ui.label(
+                    RichText::new("还没有日志：点「查询」；若一直空，先看客户端是不是没连上后台 / 没开上报。")
+                        .size(12.5)
+                        .color(kit::C_GREY),
+                );
+            }
+            for row in self.rl_rows.clone() {
+                let app = row.get("app").and_then(|v| v.as_str()).unwrap_or("?");
+                let level = row.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+                let channel = row.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                let msg = row.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                let ts = row.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                let color = match level {
+                    "error" | "critical" | "fatal" => red,
+                    "warning" | "warn" => orange,
+                    _ => kit::C_GREY,
+                };
+                ui.label(
+                    RichText::new(format!("[{level}] {} · {app} · {channel}\n{msg}", ms_to_local(&ts)))
+                        .size(12.0)
+                        .color(color),
+                );
+                ui.add_space(2.0);
+            }
+        });
+    }
+
+    fn do_run_logs_query(&mut self) {
+        let min_level = if self.rl_min_level == "全部" {
+            String::new()
+        } else {
+            self.rl_min_level.clone()
+        };
+        let q = sanguai_infrastructure::admin_api::ReceivedLogQuery {
+            app: self.rl_app.clone(),
+            min_level,
+            q: self.rl_q.clone(),
+            since_ms: None,
+            until_ms: None,
+            limit: self.rl_limit,
+        };
+        let v = sanguai_infrastructure::admin_api::query_received_logs(&q);
+        self.rl_rows = v
+            .get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        self.rl_stored_path = v
+            .get("stored_path")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let count = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+        let scanned = v.get("scanned").and_then(|x| x.as_u64()).unwrap_or(0);
+        self.rl_status = format!("查到 {count} 条（回看 {scanned} 行）");
+    }
+
+    fn view_logs(&mut self, ui: &mut egui::Ui) {        kit::header(ui, "咨询记录", "今天每一次提问都在这里", "平台上下文");
         let logs = self.services.today_logs();
         if logs.is_empty() {
             ui.label(RichText::new("今天还没有咨询记录。").color(kit::C_GREY));
@@ -1809,6 +2018,22 @@ impl AdminApp {
                 ui.add_space(10.0);
             }
         });
+    }
+}
+
+/// 故障分段 → 排查人看得懂的一句话。
+fn fault_stage_name(stage: &str) -> &'static str {
+    match stage {
+        "ok" => "整条链路正常，没有断点",
+        "client_send" => "客户端没把请求发出去（本机网络 / 地址配错 / 端被关）",
+        "control_route" => "请求到了服务端，但控制层没路由成功",
+        "model_key" => "模型密钥失效或没有权限（key 不对 / 额度没了）",
+        "model_timeout" => "模型调用超时（模型慢 / 网络卡）",
+        "model_limit" => "模型被限流或超额（429 / 频率超限）",
+        "model_error" => "模型接口报错（其它 4xx / 5xx 或返回格式不对）",
+        "server_store" => "模型答了，但服务端追踪没落盘",
+        "unknown" => "判不准：看下面的检查点和报错原文",
+        _ => "未知分段",
     }
 }
 

@@ -118,3 +118,45 @@ curl -s -X POST http://127.0.0.1:8642/v1/admin/traces/prune \
 curl -s "http://127.0.0.1:8642/v1/admin/traces?level=warning&archive=1" \
   -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>"
 ```
+
+### 4.2 「日志 / 轨迹」视图（哪一段断了先看这里）
+
+后台左侧导航 **「日志 / 轨迹」**：
+
+- **运行日志**：各端（游客端 / 商家端 / 客服端 / 服务端）回传的本地运行日志，
+  按时间倒序。可按 **端**、**最低级别**、**关键字** 筛；`error` 标红、`warning` 标橙。
+  这一页和 `GET /admin/logs` 用同一个函数，界面与接口看到的一样。
+- **全链路追踪**：同一个 trace_id 的完整时间线——用户问题原文、模型请求（system
+  提示词 / 用户消息）、模型返回原文、reasoning、token、耗时、模型地址、失败原因。
+  详情面板顶部会先写 **「分段：xxx」** 和一句人话提示，并列出 **端侧检查点**。
+
+**为什么分两页**：日志回答「端有没有发出、发出后哪一步报错」；追踪回答「这一次
+提问从哪个端发到模型再回来，整条线长什么样」。两者都用同一个 trace_id / 同一个
+`received-logs.jsonl` 目录，可以互相对照。
+
+#### 典型故障在哪儿看
+
+| 现象 | 在「日志 / 轨迹」看到什么 | 分段 |
+| --- | --- | --- |
+| 端没发出去 | 该端**一条日志都没有**，或只有「本机网络错误 / 连不上后台」 | `client_send` |
+| 控制层没路由 | 有「发起提问」，但没有「收到回答」 | `control_route` |
+| 模型超时 | `模型调用失败：超时` 或 `total_ms` 接近超时阈值 | `model_timeout` |
+| key 失效 | `HTTP 401` / `40100`，`fault_hint` 指向模型密钥 | `model_key` |
+| 模型限流 | `HTTP 429` | `model_limit` |
+| 服务端追踪没落盘 | 对话正常但追踪页查不到该 trace_id，日志里有「服务端追踪落盘失败」 | `server_store` |
+
+#### 用接口查（可复现）
+
+```bash
+# 最近 100 条 visitor 端的 warning 及以上日志
+curl -s "http://127.0.0.1:8642/v1/admin/logs?app=visitor&level=warning&limit=100" \
+  -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>"
+
+# 只看某次故障的 trace（完整时间线 + 分段）
+curl -s "http://127.0.0.1:8642/v1/admin/traces/<trace_id>" \
+  -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>"
+```
+
+落盘位置（服务端）：`<server exe 同目录>/logs/received-logs.jsonl`（每行
+`{received_ms, request_id, log}`），可用环境变量 `SANXIAOYAO_RECEIVED_EVENT_DIR`
+改到别的目录。客户端待传队列在客户端本机 `logs/pending-logs.jsonl`。

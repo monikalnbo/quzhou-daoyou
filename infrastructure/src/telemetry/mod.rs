@@ -31,14 +31,22 @@ use std::time::{Duration, Instant};
 
 use event::{EventProps, TelemetryEvent};
 use sink::{Counters, EventSink};
-use uploader::{parse_lines, send_trace_with_retry, send_with_retry, PendingQueue, UploadConfig};
+use uploader::{
+    parse_lines, send_logs_with_retry, send_trace_with_retry, send_with_retry, PendingQueue,
+    UploadConfig,
+};
 
 /// 常驻内存的待上报事件上限（超出丢最旧的，本地文件里仍然有）。
 pub const MAX_BUFFER: usize = 4096;
 /// 客户端追踪补传队列文件名（与事件文件同目录，断网时先落盘）。
 pub const PENDING_TRACES_FILE: &str = "pending-traces.jsonl";
+/// 运行日志补传队列文件名（断网 / 退出都不丢，恢复后补传）。
+pub const PENDING_LOGS_FILE: &str = "pending-logs.jsonl";
 /// 内存里最多排多少条待传追踪（超出丢最旧的；已落盘的不受影响）。
 pub const MAX_TRACES: usize = 512;
+/// 待传运行日志的落盘上限（行）。日志量大，上限比追踪高；超出丢最旧的，
+/// 但**先落盘再丢**，且只有发成功才出队，所以「传失败吞日志」不会发生。
+pub const MAX_LOGS: usize = 20000;
 /// 落盘目录覆盖变量（与 [`sink::DIR_ENV`] 同一个）。
 pub const DIR_ENV: &str = sink::DIR_ENV;
 /// 匿名标识文件名。
@@ -58,6 +66,8 @@ struct Inner {
     pending: PendingQueue,
     /// 追踪补传队列（断网不丢：先落盘，再由上报线程补传同一份）。
     trace_queue: PendingQueue,
+    /// 运行日志补传队列（磁盘优先：写盘成功才算收下，发成功才出队）。
+    log_queue: PendingQueue,
     /// 追踪的上报目标：只要配置里给了后台地址就默认开启
     /// （与事件开关是两件事：事件默认关，全链路追踪默认随连接配置上传）。
     trace_upload: UploadConfig,
@@ -175,6 +185,7 @@ impl Telemetry {
                 buffer: Vec::new(),
                 pending: PendingQueue::new(&sink::default_dir()),
                 trace_queue: PendingQueue::new_named(&sink::default_dir(), PENDING_TRACES_FILE),
+                log_queue: PendingQueue::new_named(&sink::default_dir(), PENDING_LOGS_FILE),
                 trace_upload: UploadConfig::disabled(),
                 stats: UploadStats::default(),
                 rounds: 0,
@@ -341,6 +352,49 @@ impl Telemetry {
         }
     }
 
+    /// 记一条**运行日志**（信息 / 注意 / 错误 / panic），走后台全量回传。
+    ///
+    /// 规则（用户硬要求「日志全部传输到后端，不许因为传输失败就把日志吞掉」）：
+    /// * **磁盘优先**：先写 `pending-logs.jsonl`，写盘成功才算收下；写失败返回错误，
+    ///   调用方仍会保留本地 `.log` 文件那一份；
+    /// * 只有**发送成功**才从队列出队；失败原样留队，恢复后补传；
+    /// * 队列有上限 [`MAX_LOGS`]，超出丢最旧的（最近的故障一定还在）；
+    /// * 脱敏与事件同一套规则；日志正文里的用户问题 / 模型原文保留。
+    pub fn record_log(&self, mut entry: serde_json::Value) -> Result<(), std::io::Error> {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.entry("site").or_insert_with(|| serde_json::json!(self.site));
+            obj.entry("app_version")
+                .or_insert_with(|| serde_json::json!(self.app_version));
+            obj.entry("session_id")
+                .or_insert_with(|| serde_json::json!(self.session_id));
+            obj.entry("ts")
+                .or_insert_with(|| serde_json::json!(now_ms()));
+        }
+        let entry = redact::redact_value(&entry);
+        let line = serde_json::to_string(&entry).map_err(std::io::Error::other)?;
+        let pushed = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("内部锁不可用"))?
+            .log_queue
+            .push_capped(&[line], MAX_LOGS);
+        pushed?;
+        let on = self
+            .inner
+            .lock()
+            .map(|g| g.trace_upload.enabled)
+            .unwrap_or(false);
+        if on {
+            let _ = self.notify.try_send(());
+        }
+        Ok(())
+    }
+
+    /// 待补传的运行日志条数。
+    pub fn pending_logs_len(&self) -> usize {
+        self.inner.lock().map(|g| g.log_queue.len()).unwrap_or(0)
+    }
+
     /// 待补传的追踪条数（本地队列里的行数，含还没发出去的）。
     pub fn pending_traces_len(&self) -> usize {
         self.inner
@@ -369,6 +423,7 @@ impl Telemetry {
         if let Some(cfg) = &trace_cfg {
             if cfg.enabled {
                 self.flush_traces(cfg, retries);
+                self.flush_logs(cfg, retries);
             }
         }
         let (cfg, batch) = {
@@ -456,6 +511,53 @@ impl Telemetry {
             if let Err(e) = res {
                 let _ = self.trace_queue_push(&line);
                 crate::applog::warn("追踪", format!("客户端追踪补传失败，已留队：{e}"));
+                return;
+            }
+        }
+    }
+
+    /// 补传运行日志：按批发，失败整批退回队列（顺序不乱、一条不丢）。
+    ///
+    /// 一轮唤醒把能发的都发掉（一次最多 `max_batch` 条），失败立即停手等下一拍。
+    fn flush_logs(&self, cfg: &UploadConfig, retries: bool) {
+        loop {
+            let batch = {
+                let Ok(g) = self.inner.lock() else { return };
+                let take = cfg.max_batch.min(g.log_queue.len());
+                if take == 0 {
+                    return;
+                }
+                let lines = g.log_queue.take(take);
+                if lines.is_empty() {
+                    return;
+                }
+                lines
+            };
+            let rows: Vec<serde_json::Value> = batch
+                .iter()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .collect();
+            if rows.is_empty() {
+                // 全是坏行：丢掉，别卡住后面的日志。
+                crate::applog::warn("日志上报", "运行日志队列里全是无法解析的行，已跳过");
+                continue;
+            }
+            let res = if retries {
+                send_logs_with_retry(cfg, &rows, std::thread::sleep)
+            } else {
+                uploader::send_log_batch(cfg, &rows)
+            };
+            if let Err(e) = res {
+                // 发送失败：这批原样退回队头（`push` 是追加，队列顺序仍以行为准）。
+                let _ = self
+                    .inner
+                    .lock()
+                    .map(|g| g.log_queue.push(&batch))
+                    .ok();
+                crate::applog::warn(
+                    "日志上报",
+                    format!("运行日志补传失败，{} 条已留队：{e}", batch.len()),
+                );
                 return;
             }
         }

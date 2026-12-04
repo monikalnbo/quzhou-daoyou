@@ -143,6 +143,59 @@ pub fn post_envelope(
     }
 }
 
+/// 发一批**运行日志**到 `POST {base_url}/v1/logs`，请求体 `{ "logs": [...] }`。
+///
+/// 与事件上报是两条独立通道：事件默认关，运行日志随后台地址配置自动上传
+/// （用户硬要求：日志要全部回传到后端，方便判断故障）。失败绝不丢：
+/// 由调用方把这一批退回本地 `pending-logs.jsonl`，下一拍再发。
+pub fn send_log_batch(cfg: &UploadConfig, logs: &[serde_json::Value]) -> Result<(), String> {
+    if !cfg.enabled {
+        return Err("上报开关未打开".to_string());
+    }
+    if logs.is_empty() {
+        return Ok(());
+    }
+    let redacted: Vec<serde_json::Value> = logs.iter().map(redact_value).collect();
+    let body = serde_json::json!({ "logs": redacted });
+    let url = format!("{}/v1/logs", cfg.base_url);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(20))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("X-App-Token", &cfg.token)
+        .send_json(body)
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("日志上报返回 HTTP {code}"),
+            ureq::Error::Transport(t) => format!("日志上报连不上后台：{t}"),
+        })?;
+    let rid = resp
+        .header("x-request-id")
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let v: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("日志上报响应解析失败：{e}"))?;
+    match v.get("code").and_then(|c| c.as_i64()) {
+        Some(0) => Ok(()),
+        Some(c) => Err(format!(
+            "日志上报被拒绝：code={c} {} request_id={rid}",
+            v.get("message").and_then(|m| m.as_str()).unwrap_or("")
+        )),
+        None => Ok(()), // 兼容旧后台：没有外壳就当成功
+    }
+}
+
+/// 带指数退避重试地补传一批日志。
+pub fn send_logs_with_retry(
+    cfg: &UploadConfig,
+    logs: &[serde_json::Value],
+    sleep: impl FnMut(Duration),
+) -> Result<(), String> {
+    retry_loop(|| send_log_batch(cfg, logs), sleep).0
+}
+
 /// 重试的实际流程：`send` 负责发一次、`sleep` 负责退避等待，
 /// 两者都可注入 —— 生产用 [`send_with_retry`]，测试可以换掉 `send`，
 /// 不依赖真实端口，避免 Windows 上 TCP backlog / 端口复用的时序抖动。

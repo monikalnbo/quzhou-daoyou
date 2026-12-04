@@ -103,6 +103,8 @@ pub fn admin_routes() -> Router<ServerState> {
         .route("/admin/traces/export", get(admin_traces_export))
         .route("/admin/traces/prune", post(admin_traces_prune))
         .route("/admin/traces/:trace_id", get(admin_traces_get))
+        // 日志 / 轨迹视图：客户端回传的运行日志（按端 / 级别 / 关键字筛）。
+        .route("/admin/logs", get(admin_logs_list))
 }
 
 /// 从查询串里解析追踪筛选条件（可选参数，全部缺省即可）。
@@ -258,6 +260,136 @@ async fn admin_traces_config_put(
         }
         Err(e) => api_err(e),
     }
+}
+
+/// `GET /admin/logs`：客户端回传的运行日志（`received-logs.jsonl`）。
+///
+/// 筛选：`app`（哪个端）、`level`（最低级别，含更严重的）、`q`（关键字，匹配
+/// 频道 / 正文）、`since_ms` / `until_ms`、`limit`（默认 500，最新优先）。
+/// 一行对应客户端写的一条日志，`received_ms` 是服务端收到的时刻。
+async fn admin_logs_list(State(_st): State<ServerState>, uri: axum::http::Uri) -> Response {
+    let mut f = ReceivedLogQuery::default();
+    if let Some(pairs) = uri.query() {
+        for (k, v) in urlencoded_pairs(pairs) {
+            match k.as_str() {
+                "app" | "client" => f.app = v,
+                "level" | "min_level" => f.min_level = v,
+                "q" | "kw" => f.q = v,
+                "since_ms" => f.since_ms = v.parse().ok(),
+                "until_ms" => f.until_ms = v.parse().ok(),
+                "limit" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        f.limit = n.clamp(1, 5000);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Json(query_received_logs(&f)).into_response()
+}
+
+/// 运行日志筛选条件（HTTP 查询串与后台界面共用）。
+#[derive(Debug, Clone, Default)]
+pub struct ReceivedLogQuery {
+    /// 哪个端：`visitor` / `merchant` / `support` / `server`；空 = 全部。
+    pub app: String,
+    /// 最低级别：`debug` / `info` / `warning` / `error`；空 = 全部。
+    pub min_level: String,
+    /// 关键字（匹配频道 / 正文 / 端）。
+    pub q: String,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    /// 最多返回多少条（默认 500，上限 5000）。
+    pub limit: usize,
+}
+
+/// 读 `received-logs.jsonl` 并按条件筛选，最新优先。
+///
+/// 后台界面和 `/admin/logs` 走同一份实现，保证两边看到的完全一样。
+pub fn query_received_logs(f: &ReceivedLogQuery) -> serde_json::Value {
+    let app = f.app.trim();
+    let min_level = f.min_level.trim();
+    let q = f.q.trim();
+    let limit = if f.limit == 0 { 500 } else { f.limit.min(5000) };
+    let since_ms = f.since_ms;
+    let until_ms = f.until_ms;
+    let path = crate::http_server::received_event_dir().join("received-logs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let rank = |l: &str| match l {
+        "debug" => 0,
+        "info" => 1,
+        "warning" | "warn" => 2,
+        "error" | "critical" | "fatal" => 3,
+        _ => 1,
+    };
+    let floor = rank(&min_level);
+    let kw = q.to_ascii_lowercase();
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut scanned = 0usize;
+    // 从文件尾往前扫（最新优先），最多回看 5 万行，避免超大文件一次读爆内存。
+    for line in text.lines().rev().take(50_000) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        scanned += 1;
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let log = row.get("log").cloned().unwrap_or(serde_json::Value::Null);
+        let app_v = log.get("app").and_then(|v| v.as_str()).unwrap_or("");
+        let lvl = log.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+        let received = row.get("received_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ts = log.get("ts").and_then(|v| v.as_i64()).unwrap_or(received);
+        if !app.is_empty() && app_v != app {
+            continue;
+        }
+        if !min_level.is_empty() && rank(lvl) < floor {
+            continue;
+        }
+        if let Some(s) = since_ms {
+            if ts < s {
+                continue;
+            }
+        }
+        if let Some(u) = until_ms {
+            if ts > u {
+                continue;
+            }
+        }
+        if !kw.is_empty() {
+            let hay = format!(
+                "{} {} {}",
+                log.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
+                log.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                app_v
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(&kw) {
+                continue;
+            }
+        }
+        items.push(serde_json::json!({
+            "ts": ts,
+            "received_ms": received,
+            "app": app_v,
+            "level": lvl,
+            "channel": log.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
+            "message": log.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+            "session_id": log.get("session_id").and_then(|v| v.as_str()).unwrap_or(""),
+            "request_id": row.get("request_id").and_then(|v| v.as_str()).unwrap_or(""),
+        }));
+        if items.len() >= limit {
+            break;
+        }
+    }
+    serde_json::json!({
+        "items": items,
+        "count": items.len(),
+        "scanned": scanned,
+        "stored_path": path.display().to_string(),
+    })
 }
 
 /// 管理员登录（只校验 `X-App-Token`，挂在业务路由里）。

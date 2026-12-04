@@ -24,9 +24,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::api_contract::{
     envelope_bytes, new_request_id, AcceptHandoff, ApiError, CreateOrderRequest, EventBatch,
-    HandoffRequest, HandoffTicket, MerchantHandoffRequest, MerchantQuotaView, MerchantReplyRequest,
-    MerchantSessionView, MonsterSelectRequest, PlanChangeRequest, SupportClaimRequest,
-    SupportLoginRequest, SupportReplyRequest, VisitorMessagesResponse,
+    HandoffRequest, HandoffTicket, LogBatch, MerchantHandoffRequest, MerchantQuotaView,
+    MerchantReplyRequest, MerchantSessionView, MonsterSelectRequest, PlanChangeRequest,
+    SupportClaimRequest, SupportLoginRequest, SupportReplyRequest, VisitorMessagesResponse,
 };
 use crate::support::{BillingStore, MerchantStore, SupportStore};
 use crate::telemetry::event::{
@@ -244,7 +244,7 @@ struct HandoffQuery {
 /// 可用 `SANXIAOYAO_RECEIVED_EVENT_DIR` 把目录换到别处（CI 指 RUNNER_TEMP）。
 pub const RECEIVED_EVENT_DIR_ENV: &str = "SANXIAOYAO_RECEIVED_EVENT_DIR";
 
-fn received_event_dir() -> std::path::PathBuf {
+pub fn received_event_dir() -> std::path::PathBuf {
     if let Some(d) = std::env::var_os(RECEIVED_EVENT_DIR_ENV) {
         if !d.is_empty() {
             return std::path::PathBuf::from(d);
@@ -255,9 +255,14 @@ fn received_event_dir() -> std::path::PathBuf {
 
 /// 追加一行到 `received-events.jsonl`；失败返回中文错误（调用方转 500，不静默丢数据）。
 fn append_received_event(dir: &std::path::Path, line: &str) -> std::io::Result<()> {
+    append_jsonl(dir, "received-events.jsonl", line)
+}
+
+/// 追加一行到指定 JSONL 落盘文件（事件 / 日志共用）。
+fn append_jsonl(dir: &std::path::Path, file: &str, line: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("received-events.jsonl");
+    let path = dir.join(file);
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -302,8 +307,7 @@ async fn ingest_events(
                     rec.client = "client".to_string();
                 }
                 match st.traces.append_if_new(rec) {
-                    Ok(true) => trace_state = "stored",
-                    Ok(false) => trace_state = "duplicate",
+                    Ok(state) => trace_state = state,
                     Err(e) => {
                         // 追踪写失败不能影响事件上报结果（也不影响对话）。
                         crate::applog::warn("追踪", format!("客户端追踪落盘失败：{e}"));
@@ -344,6 +348,70 @@ async fn ingest_events(
         "request_id": rid,
         "stored_path": dir.join("received-events.jsonl").display().to_string(),
         "trace": trace_state,
+    })))
+}
+
+/// 接收客户端**运行日志**批次：逐条追加到 `received-logs.jsonl`。
+///
+/// 用户硬要求「日志要全部传输到后端」。这里的纪律：
+/// * 服务端**不静默成功**：落盘失败就返回 500，客户端会把这一批原样留队补传；
+/// * 内容原样保存（客户端已脱敏），后台日志视图直接读这个文件；
+/// * 汇总信息（按端 / 级别计数）回给调用方，方便端上自检「传出去没有」。
+async fn ingest_logs(
+    State(_st): State<ServerState>,
+    req: Request<axum::body::Body>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let rid = req
+        .extensions()
+        .get::<ReqId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_else(crate::api_contract::new_request_id);
+    let body = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("日志体读取失败：{e}")))?;
+    let batch: LogBatch = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("日志体解析失败：{e}")))?;
+    let n = batch.logs.len();
+    let received_ms = now_ms();
+    let dir = received_event_dir();
+    let mut by_app: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut by_level: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for lg in &batch.logs {
+        let app = lg
+            .get("app")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let level = lg
+            .get("level")
+            .and_then(|v| v.as_str())
+            .unwrap_or("info")
+            .to_string();
+        *by_app.entry(app).or_insert(0) += 1;
+        *by_level.entry(level).or_insert(0) += 1;
+        let line = serde_json::json!({
+            "received_ms": received_ms,
+            "request_id": rid,
+            "log": lg,
+        });
+        append_jsonl(&dir, "received-logs.jsonl", &line.to_string())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("日志落盘失败：{e}")))?;
+    }
+    if n > 0 {
+        crate::applog::info(
+            "日志接收",
+            format!(
+                "收到运行日志 {n} 条 落盘={} request_id={rid}",
+                dir.join("received-logs.jsonl").display()
+            ),
+        );
+    }
+    Ok(Json(serde_json::json!({
+        "accepted": n,
+        "by_app": by_app,
+        "by_level": by_level,
+        "request_id": rid,
+        "stored_path": dir.join("received-logs.jsonl").display().to_string(),
     })))
 }
 
@@ -479,6 +547,7 @@ async fn chat(
             if let Err(e) = traces.append_if_new(rec) {
                 crate::applog::warn("追踪", format!("额度失败链路落盘失败：{e}"));
             }
+            // 客户端回执随后到，会把这条记录合并成一条更完整的 trace。
             // 只回人话，不回显 `code=40201` —— 客户端靠状态码判断用尽，
             // 界面上不该出现错误码这类技术信息。
             return Err((
@@ -534,11 +603,17 @@ async fn chat(
                 }
             }
             // 追踪写失败不能拖垮对话 —— 只记日志。
-            // 用「幂等写入」：客户端断网重试会带同一个 X-Trace-Id 再打一次，
-            // 同一条 trace 只入库一次（与补传接口同一套判重）。
+            // 用「按 trace_id 合并写入」：客户端断网重试会带同一个 X-Trace-Id
+            // 再打一次，纯重复不写新行；客户端回执先到、服务端记录后到时，
+            // 两边合并成一条（观感 + 模型轨迹都在），后台按 trace_id 一条线看全。
             match traces.append_if_new(rec) {
                 Ok(_) => {}
-                Err(e) => crate::applog::warn("追踪", format!("服务端追踪落盘失败：{e}")),
+                Err(e) => {
+                    // 追踪库自己写不进去：至少让排查人知道「这一段断的是服务端落盘」。
+                    // 记一条 error 日志（会随日志回传到后台）＋ 一份旁路落盘，别静默。
+                    crate::applog::error("追踪", format!("服务端追踪落盘失败：{e}"));
+                    record_store_fault(&ctx, &e);
+                }
             }
         }
         out
@@ -717,6 +792,30 @@ fn to_aggregate(q: &ReportQuery) -> AggregateQuery {
         shop_id: q.shop_id.clone(),
         monster: q.monster.clone(),
         ..AggregateQuery::last_days(q.days.unwrap_or(7), now_ms())
+    }
+}
+
+/// 追踪库落盘失败时的旁路留痕：一条 `server_store` 分段的记录写进
+/// `received-logs.jsonl` 同目录的 `trace-store-faults.jsonl`。
+///
+/// 为什么不用 TraceStore 自己写：这次失败的正是它。排查人要看得出
+/// 「对话回去了，但服务端没把追踪留下来」，不能静默。
+fn record_store_fault(ctx: &crate::trace::TraceCtx, err: &str) {
+    let dir = received_event_dir();
+    let row = serde_json::json!({
+        "ts": now_ms(),
+        "trace_id": ctx.trace_id,
+        "client": ctx.client,
+        "context": ctx.context,
+        "monster": ctx.monster,
+        "merchant_id": ctx.merchant_id,
+        "question": ctx.question,
+        "fault_stage": "server_store",
+        "fault_hint": format!("服务端追踪没写进库：{err}"),
+        "error": err,
+    });
+    if let Err(e) = append_jsonl(&dir, "trace-store-faults.jsonl", &row.to_string()) {
+        crate::applog::error("追踪", format!("服务端落盘故障旁路也写不进去：{e}"));
     }
 }
 
@@ -1311,6 +1410,8 @@ fn business_routes() -> Router<ServerState> {
         .route("/handoffs", get(list_handoffs).post(request_handoff))
         .route("/handoffs/accept", post(accept_handoff))
         .route("/events", post(ingest_events))
+        // 运行日志全量回传（客户端 -> 后台），落盘 received-logs.jsonl。
+        .route("/logs", post(ingest_logs))
         // ---- 客服（16~21 项）：登录 / 游客转人工 / 游客轮询 ----
         .route("/support/login", post(support_login))
         // ---- 后台总控制端登录（同吃 X-App-Token；换管理员 token 后再调 /admin/*） ----

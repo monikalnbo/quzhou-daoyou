@@ -131,6 +131,7 @@ pub fn build_record(ctx: &TraceCtx, calls: Vec<ModelCall>, answer: &str, source:
         redact: ctx.redact,
     };
     rec.stamp_level();
+    rec.stamp_fault();
     rec
 }
 
@@ -299,6 +300,9 @@ pub struct ModelCall {
     pub source_kind: String,
     /// 走的通道：`native` / `python` / `local`。
     pub via: String,
+    /// 实际请求的模型地址（`base_url` + `/chat/completions`；本地兜底为空）。
+    /// 判断「是不是打到了错的网关 / 换了地址」时用它。
+    pub base_url: String,
     /// 人格 / system 提示词版本（内容哈希前 12 位，便于判断「是不是人设改了」）。
     pub system_version: String,
     /// 实际发出的 system 提示词全文。
@@ -358,6 +362,17 @@ pub struct TraceRecord {
     pub failed: bool,
     /// 失败原因（整体）。
     pub error: String,
+    /// **哪一段断的**（故障分段，写库时按事实判定，见 [`TraceRecord::classify_fault`]）：
+    /// `ok` / `client_send` / `control_route` / `model_key` /
+    /// `model_timeout` / `model_limit` / `model_error` / `server_store` / `unknown`。
+    #[serde(default)]
+    pub fault_stage: String,
+    /// 给排查人看的一句中文说明（故障分段的人话解释）。
+    #[serde(default)]
+    pub fault_hint: String,
+    /// 客户端沿途记录的检查点（时间 / 哪一段 / 结果），用来判断是端没发出去还是服务端没回。
+    #[serde(default)]
+    pub client_hops: Vec<String>,
     /// 模型调用明细（0~N 条）。
     pub model_calls: Vec<ModelCall>,
     /// 自由附注（各端可追加关键节点）。
@@ -434,6 +449,109 @@ impl TraceRecord {
         }
     }
 
+    /// 判定「到底是哪一段断的」，并给出中文说明。
+    ///
+    /// 排查时最怕看到一句笼统的「失败了」。这里按**已经记下的事实**分段：
+    ///
+    /// * `client_send`：端这边就失败了 —— 连不上后台 / 网络超时 / 后台没回；
+    /// * `control_route`：控制层（Python 路由）连不上或回错；
+    /// * `model_key`：模型来源没配 API Key / key 被拒（401/403）；
+    /// * `model_limit`：限流 / 额度（429）；
+    /// * `model_timeout`：模型超时（HTTP 0 且错误里带超时 / 连接字样）；
+    /// * `model_error`：模型返回其它错误码 / 解析失败；
+    /// * `server_store`：服务端追踪落盘失败（数据没留下来，但对话本身可能正常）；
+    /// * `ok`：没失败。
+    ///
+    /// 规则写死在这里，后台与接口共用同一份判断，避免两边各猜一套。
+    pub fn classify_fault(&self) -> (&'static str, String) {
+        let err = self.error.to_ascii_lowercase();
+        if self.fault_stage == "server_store" {
+            return ("server_store", self.fault_hint.clone());
+        }
+        if !self.failed && !self.model_calls.iter().any(|c| !c.ok) {
+            return ("ok", String::new());
+        }
+        // 客户端录到的「连不上 / 没回」优先：服务端根本没收到请求时，
+        // 模型调用明细是空的，只有客户端这一段能说清楚。
+        let client_echo = self.answer_source.starts_with("client_echo");
+        if client_echo && self.model_calls.is_empty() {
+            if err.contains("超时") || err.contains("timeout") || err.contains("timed out") {
+                return (
+                    "client_send",
+                    format!("端这边请求超时，后台/网络这一段断了：{}", self.error),
+                );
+            }
+            return (
+                "client_send",
+                format!("端这边没拿到后台响应（连不上 / 被拒绝 / 没回）：{}", self.error),
+            );
+        }
+        if let Some(c) = self.model_calls.iter().rev().find(|c| !c.ok) {
+            let e = c.error.to_ascii_lowercase();
+            if c.source_kind == "control_layer" {
+                return (
+                    "control_route",
+                    format!("控制层没接住这次路由：{}", c.error),
+                );
+            }
+            if c.source_kind == "local_fallback" {
+                return (
+                    "model_key",
+                    format!("没有任何可用模型来源（全部停用 / 未配置）：{}", c.error),
+                );
+            }
+            if e.contains("未配置 api key") || e.contains("apikey") || e.contains("api key") {
+                return ("model_key", format!("模型来源缺 API Key：{}", c.error));
+            }
+            if c.http_status == 401 || c.http_status == 403 {
+                return (
+                    "model_key",
+                    format!("API Key 被模型方拒绝（HTTP {}）：{}", c.http_status, c.error),
+                );
+            }
+            if c.http_status == 429 || e.contains("rate limit") || e.contains("限流") {
+                return (
+                    "model_limit",
+                    format!("模型方限流 / 额度用尽（HTTP {}）：{}", c.http_status, c.error),
+                );
+            }
+            if c.http_status == 0
+                && (e.contains("超时")
+                    || e.contains("timeout")
+                    || e.contains("timed out")
+                    || e.contains("连不上")
+                    || e.contains("connect"))
+            {
+                return (
+                    "model_timeout",
+                    format!("模型请求超时 / 连不上（耗时 {}ms）：{}", c.total_ms, c.error),
+                );
+            }
+            return (
+                "model_error",
+                format!("模型调用报错（HTTP {}）：{}", c.http_status, c.error),
+            );
+        }
+        ("unknown", self.error.clone())
+    }
+
+    /// 写入时把故障分段定死（幂等）。
+    pub fn stamp_fault(&mut self) {
+        if self.fault_stage.trim().is_empty() || self.fault_stage == "unknown" {
+            let (stage, hint) = self.classify_fault();
+            self.fault_stage = stage.to_string();
+            if self.fault_hint.trim().is_empty() {
+                self.fault_hint = hint;
+            }
+        }
+    }
+
+    /// 客户端沿途检查点（时间 + 段 + 结果），用于在后台还原「端这一段」发生了什么。
+    pub fn push_hop(&mut self, step: &str, detail: &str) {
+        let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+        self.client_hops.push(format!("{ts} {step}：{detail}"));
+    }
+
     /// 后台列表 / 筛选用的一行摘要（不含全文，体积小）。
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({
@@ -453,6 +571,9 @@ impl TraceRecord {
             "answer_source": self.answer_source,
             "failed": self.failed,
             "error": self.error,
+            "fault_stage": self.fault_stage,
+            "fault_hint": self.fault_hint,
+            "base_url": self.model_calls.last().map(|c| c.base_url.clone()).unwrap_or_default(),
             "model_ms": self.timings.model_ms,
             "server_ms": self.timings.server_ms,
             "has_reasoning": self.model_calls.iter().any(|c| c.reasoning.returned),
@@ -632,8 +753,9 @@ impl TraceStore {
         if !cfg.enabled {
             return Ok(());
         }
-        // 级别在写库这一刻定死（按记录事实推导），之后不再靠猜。
+        // 级别 / 故障分段在写库这一刻定死（按记录事实推导），之后不再靠猜。
         rec.stamp_level();
+        rec.stamp_fault();
         // 脱敏：用户问题 / 模型返回 / 提示词里可能带手机号、身份证等，
         // 按配置打码后落盘（开关后台可调）。serve 时 [`build_record`] 已按
         // 当时的开关处理过提问 / 回答，这里补问模型调用的明细与附注。
@@ -666,14 +788,41 @@ impl TraceStore {
         Ok(())
     }
 
-    /// 幂等写入：`trace_id` 已存在则跳过，返回 `Ok(false)`。
-    /// 客户端重试 / 断网补传都会走到这里，保证同一条 trace 只入库一次。
-    pub fn append_if_new(&self, rec: TraceRecord) -> Result<bool, String> {
-        if !rec.trace_id.trim().is_empty() && self.get(&rec.trace_id).is_some() {
-            return Ok(false);
+    /// 按 `trace_id` 的写入（**合并**语义，不是「有就丢」）：
+    ///
+    /// * 没写过 → 直接写，`Ok("stored")`；
+    /// * 已经有一条，且新记录**没有**旧记录没有的信息（重试 / 断网补传原样重发）
+    ///   → 不写，`Ok("duplicate")`；
+    /// * 已经有一条，但新记录带了更完整的字段（例如先到的客户端回执只有观感，
+    ///   后到的服务端记录有模型思考轨迹）→ 把两边合并成一条追加写入，
+    ///   新记录里空着的字段用旧的补上，`Ok("merged")`。
+    ///
+    /// 合并只发生在同一个 `trace_id` 上，且都是追加写、不改旧行：清理留下的
+    /// 行号偏移不会被破坏。
+    pub fn append_if_new(&self, rec: TraceRecord) -> Result<&'static str, String> {
+        if rec.trace_id.trim().is_empty() {
+            self.append(rec)?;
+            return Ok("stored");
         }
-        self.append(rec)?;
-        Ok(true)
+        let Some(old) = self.find(&rec.trace_id) else {
+            self.append(rec)?;
+            return Ok("stored");
+        };
+        if contains_new_info(&rec, &old) {
+            let merged = merge_records(&old, &rec);
+            self.append(merged)?;
+            Ok("merged")
+        } else {
+            Ok("duplicate")
+        }
+    }
+
+    /// 按 trace_id 找**最新**那一条（从最新往回扫）。
+    ///
+    /// `get` 只为幂等去重扫最近 200 行；这里给「合并写入」和后台详情用，
+    /// 扫的范围大得多，但仍是「找到就停」，不会全量读。
+    pub fn find(&self, trace_id: &str) -> Option<TraceRecord> {
+        self.find_full(trace_id)
     }
 
     fn bump_errors(&self) {
@@ -910,17 +1059,26 @@ impl TraceStore {
     }
 
     /// 按 trace_id 取完整记录（从尾部扫，找到就停）。
+    ///
+    /// 热文件最多扫 200 行，找不到再扫归档目录 —— 10 天内的记录都查得到，
+    /// 又不用每次都把整个目录读一遍。
     pub fn get(&self, trace_id: &str) -> Option<TraceRecord> {
+        self.find_full(trace_id)
+    }
+
+    /// 全目录（热 + 归档）按 trace_id 找最新一条。
+    fn find_full(&self, trace_id: &str) -> Option<TraceRecord> {
         if trace_id.is_empty() {
             return None;
         }
-        let dir = self.dir();
-        // 幂等去重只看最近的若干条：重试窗口内一定能命中，
-        // 又不用为了「有没有写过」去扫整个目录（写入热路径）。
-        for (path, span) in self.spans_newest_first(&dir, 200) {
-            if let Some(r) = self.read_at(&path, span) {
-                if r.trace_id == trace_id {
-                    return Some(r);
+        // 热目录：按文件从新到旧扫；单个文件最多扫到 20000 行（约十几 MB 的日志，
+        // 写入热路径上的去重不会被拖慢太多）。找到就停。
+        for dir in [self.dir(), self.archive_dir()] {
+            for (path, span) in self.spans_newest_first(&dir, 20000) {
+                if let Some(r) = self.read_at(&path, span) {
+                    if r.trace_id == trace_id {
+                        return Some(r);
+                    }
                 }
             }
         }
@@ -1398,17 +1556,122 @@ fn sum_lines(dir: &Path) -> u64 {
 }
 
 /// 按配置对一条 trace 里的自由文本做脱敏（复用埋点那套规则，口径一致）。
+/// 新记录是否带了旧记录没有的信息（用于判断「要不要合并写一条」）。
+///
+/// 纯重复上报（客户端重试、断网补传把同一份原样再发一遍）不能写新行；
+/// 但只要多出任何一样东西 —— 模型调用明细、更完整的回答、失败原因、
+/// 检查点、token 用量 —— 就值得合并成一条更完整的记录。
+pub fn contains_new_info(new: &TraceRecord, old: &TraceRecord) -> bool {
+    new.model_calls.len() > old.model_calls.len()
+        || (new.answer.trim().len() > old.answer.trim().len())
+        || (new.error.trim().is_empty() == false && old.error.trim().is_empty())
+        || new.notes.len() > old.notes.len()
+        || new.client_hops.len() > old.client_hops.len()
+        || (new.fault_stage.trim().is_empty() == false
+            && !new.fault_stage.starts_with("unknown")
+            && (old.fault_stage.trim().is_empty() || old.fault_stage.starts_with("unknown")))
+        || (new.timings.model_ms > old.timings.model_ms && new.timings.model_ms > 0)
+        || (new.session_id.trim().is_empty() == false && old.session_id.trim().is_empty())
+        || (new.merchant_id.trim().is_empty() == false && old.merchant_id.trim().is_empty())
+        || new.failed && !old.failed
+}
+
+/// 把新旧两条同 `trace_id` 的记录合并成一条。
+///
+/// 规则：**新记录优先**（它就是后发生 / 更权威的那一份），新记录空着的字段
+/// 用旧记录补；模型调用、附注、检查点取并集。这样「客户端回执」与
+/// 「服务端模型轨迹」在后台是同一条 trace，而不是互相覆盖。
+pub fn merge_records(old: &TraceRecord, new: &TraceRecord) -> TraceRecord {
+    let pick = |a: &str, b: &str| -> String {
+        if !a.trim().is_empty() {
+            a.to_string()
+        } else {
+            b.to_string()
+        }
+    };
+    let mut out = TraceRecord {
+        trace_id: pick(&new.trace_id, &old.trace_id),
+        session_id: pick(&new.session_id, &old.session_id),
+        merchant_id: pick(&new.merchant_id, &old.merchant_id),
+        client: pick(&new.client, &old.client),
+        context: pick(&new.context, &old.context),
+        monster: pick(&new.monster, &old.monster),
+        monster_name: pick(&new.monster_name, &old.monster_name),
+        question: pick(&new.question, &old.question),
+        question_ms: if new.question_ms > 0 {
+            new.question_ms
+        } else {
+            old.question_ms
+        },
+        received_ms: if new.received_ms > 0 {
+            new.received_ms
+        } else {
+            old.received_ms
+        },
+        timings: TraceTimings {
+            model_ms: new.timings.model_ms.max(old.timings.model_ms),
+            server_ms: if new.timings.server_ms > 0 {
+                new.timings.server_ms
+            } else {
+                old.timings.server_ms
+            },
+        },
+        answer_source: pick(&new.answer_source, &old.answer_source),
+        answer: if new.answer.trim().len() >= old.answer.trim().len() {
+            new.answer.clone()
+        } else {
+            old.answer.clone()
+        },
+        failed: new.failed || old.failed,
+        error: pick(&new.error, &old.error),
+        fault_stage: pick(&new.fault_stage, &old.fault_stage),
+        fault_hint: pick(&new.fault_hint, &old.fault_hint),
+        model_calls: Vec::new(),
+        notes: Vec::new(),
+        client_hops: Vec::new(),
+        redact: new.redact && old.redact,
+        level: String::new(),
+    };
+    // 模型调用：服务端记录里就是这次提问的**全部**调用（含重试），
+    // 因此新的非空时整份用新的；旧的只有客户端回执时才是空数组。
+    out.model_calls = if new.model_calls.is_empty() {
+        old.model_calls.clone()
+    } else {
+        new.model_calls.clone()
+    };
+    // 附注 / 检查点：并集 + 去重，保持原顺序。
+    let mut seen = std::collections::BTreeSet::new();
+    for n in old.notes.iter().chain(new.notes.iter()) {
+        if seen.insert(n.clone()) {
+            out.notes.push(n.clone());
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for h in old.client_hops.iter().chain(new.client_hops.iter()) {
+        if seen.insert(h.clone()) {
+            out.client_hops.push(h.clone());
+        }
+    }
+    // 合并后的记录按并集事实重新定级别 / 故障分段。
+    out.stamp_level();
+    out.stamp_fault();
+    out
+}
+
 fn redact_record(mut rec: TraceRecord) -> TraceRecord {
     let rt = crate::telemetry::redact::redact_text;
     rec.question = rt(&rec.question);
     rec.answer = rt(&rec.answer);
     rec.error = rt(&rec.error);
+    rec.fault_hint = rt(&rec.fault_hint);
     rec.notes = rec.notes.iter().map(|n| rt(n)).collect();
+    rec.client_hops = rec.client_hops.iter().map(|n| rt(n)).collect();
     for c in rec.model_calls.iter_mut() {
         c.system_prompt = rt(&c.system_prompt);
         c.user_prompt = rt(&c.user_prompt);
         c.answer = rt(&c.answer);
         c.error = rt(&c.error);
+        c.base_url = rt(&c.base_url);
         c.reasoning.text = rt(&c.reasoning.text);
     }
     rec
@@ -1631,9 +1894,17 @@ mod tests {
     fn append_if_new_is_idempotent_for_retries() {
         let dir = tmpdir("idem");
         let s = TraceStore::with_dir(&dir);
-        assert!(s.append_if_new(rec("t-dup")).unwrap(), "第一次应写入");
-        assert!(!s.append_if_new(rec("t-dup")).unwrap(), "重试应识别为重复");
-        assert!(!s.append_if_new(rec("t-dup")).unwrap(), "再次重试仍然重复");
+        assert_eq!(s.append_if_new(rec("t-dup")).unwrap(), "stored", "第一次应写入");
+        assert_eq!(
+            s.append_if_new(rec("t-dup")).unwrap(),
+            "duplicate",
+            "原样重试应识别为重复"
+        );
+        assert_eq!(
+            s.append_if_new(rec("t-dup")).unwrap(),
+            "duplicate",
+            "再次重试仍然重复"
+        );
         let hits = s.query(&TraceQuery {
             trace_id: Some("t-dup".to_string()),
             ..Default::default()

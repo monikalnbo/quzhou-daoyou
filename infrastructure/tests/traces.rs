@@ -25,6 +25,14 @@ use sanguai_infrastructure::trace::{TraceConfig, TraceStore};
 const APP_TOKEN: &str = sanguai_infrastructure::DEFAULT_TOKEN;
 const ADMIN_PWD: &str = "admin123";
 
+/// 日志接收目录是进程级环境变量；这个用例会改它，且测试默认并行，
+/// 用文件内的锁把「设值 → 请求 → 还原」串起来（与 api_contract 同一套路）。
+static RECV_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_recv_env() -> std::sync::MutexGuard<'static, ()> {
+    RECV_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "sanguai_trace_http_{tag}_{}_{}",
@@ -524,4 +532,107 @@ fn client_can_upload_trace_via_events_and_retry_is_idempotent() {
     assert_eq!(data(&v)["trace"], "invalid");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn client_runtime_logs_are_uploaded_stored_and_filterable() {
+    let _env = lock_recv_env();
+    let dir = tmp_dir("logs");
+    let recv = tmp_dir("logs_recv");
+    // 接收目录指到临时目录：不污染真实日志目录，也便于断言「真的落盘了」。
+    std::env::set_var(
+        sanguai_infrastructure::http_server::RECEIVED_EVENT_DIR_ENV,
+        &recv,
+    );
+    let ctx = start("logs", dir.clone());
+    wait_ready(&ctx.base);
+    let token = login(&ctx.base);
+
+    let batch = serde_json::json!({
+        "logs": [
+            {
+                "app": "visitor",
+                "level": "info",
+                "channel": "模型调用",
+                "message": "发起提问：小妖=dujiao 问题 8 字",
+                "ts": 1700000001000i64,
+                "session_id": "sess-log-1"
+            },
+            {
+                "app": "visitor",
+                "level": "error",
+                "channel": "模型调用",
+                "message": "模型调用失败：HTTP 401 key 失效",
+                "ts": 1700000002000i64,
+                "session_id": "sess-log-1"
+            },
+            {
+                "app": "merchant",
+                "level": "warning",
+                "channel": "上报",
+                "message": "补传积压 12 条",
+                "ts": 1700000003000i64
+            }
+        ]
+    });
+    let (code, v) = req("POST", &format!("{}/v1/logs", ctx.base), None, Some(batch));
+    assert_eq!(code, 200, "日志上传失败：{v}");
+    assert_eq!(data(&v)["accepted"].as_u64(), Some(3), "{v}");
+    assert_eq!(data(&v)["by_app"]["visitor"].as_u64(), Some(2), "{v}");
+    assert_eq!(data(&v)["by_level"]["error"].as_u64(), Some(1), "{v}");
+
+    // 服务端必须真的落盘（掉网补传的依据就在这里）。
+    let path = recv.join("received-logs.jsonl");
+    let stored = std::fs::read_to_string(&path).expect("日志必须落进 received-logs.jsonl");
+    assert_eq!(
+        stored.lines().filter(|l| !l.trim().is_empty()).count(),
+        3,
+        "收 3 条就该落 3 行：{stored}"
+    );
+
+    // 后台按端筛：只出 visitor 的两条（error 那条必须能看到原文）。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/admin/logs?app=visitor", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(data(&v)["count"].as_u64(), Some(2), "按端筛不对：{v}");
+    let items = data(&v)["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items[0]["level"].as_str(), Some("error"), "最新在前：{v}");
+    assert!(
+        items[0]["message"].as_str().unwrap_or("").contains("401"),
+        "错误原文必须完整保留：{v}"
+    );
+    assert_eq!(items[0]["session_id"], serde_json::json!("sess-log-1"), "{v}");
+
+    // 按级别筛：error 及以上只剩 1 条。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/admin/logs?level=error", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(data(&v)["count"].as_u64(), Some(1), "按级别筛不对：{v}");
+
+    // 关键字筛：只命中 merchant 那条。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/admin/logs?q=%E8%A1%A5%E4%BC%A0", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(data(&v)["count"].as_u64(), Some(1), "关键字筛不对：{v}");
+    assert_eq!(data(&v)["items"][0]["app"].as_str(), Some("merchant"), "{v}");
+
+    // 没带管理员 token 不能看：客户端日志里可能有内部细节。
+    let (code, _) = req("GET", &format!("{}/v1/admin/logs", ctx.base), None, None);
+    assert_eq!(code, 401, "日志列表必须管理员鉴权");
+
+    std::env::remove_var(sanguai_infrastructure::http_server::RECEIVED_EVENT_DIR_ENV);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&recv);
 }

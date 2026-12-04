@@ -331,6 +331,8 @@ impl AiGateway for AdminRoutingGateway {
         let system_version = prompt_version(effective_system);
 
         // 追踪明细里要带的小妖名（按人格反查）。
+        // `base_url` 默认空：只有真的决定请求某个模型地址时才填（见下面的调用点），
+        // 这样「控制层 / 本地兜底」不会在追踪里凭空出现一个模型地址。
         let trace_base = |model: &str, source_id: &str, source_kind: &str, via: &str| {
             crate::trace::ModelCall {
                 at_ms: now_ms(),
@@ -338,6 +340,7 @@ impl AiGateway for AdminRoutingGateway {
                 source_id: source_id.to_string(),
                 source_kind: source_kind.to_string(),
                 via: via.to_string(),
+                base_url: String::new(),
                 system_version: system_version.clone(),
                 system_prompt: effective_system.to_string(),
                 user_prompt: user.to_string(),
@@ -363,6 +366,7 @@ impl AiGateway for AdminRoutingGateway {
                     });
                     if tracing {
                         let mut c = trace_base("-", "control-layer", "control_layer", "python");
+                        c.base_url = format!("{base}/v1/chat/completions");
                         c.first_attempt_ms = ms;
                         c.total_ms = ms;
                         c.http_status = 200;
@@ -388,6 +392,7 @@ impl AiGateway for AdminRoutingGateway {
                     });
                     if tracing {
                         let mut c = trace_base("-", "control-layer", "control_layer", "python");
+                        c.base_url = format!("{base}/v1/chat/completions");
                         c.first_attempt_ms = ms;
                         c.total_ms = ms;
                         c.ok = false;
@@ -442,6 +447,7 @@ impl AiGateway for AdminRoutingGateway {
             });
             if tracing {
                 let mut c = trace_base(&src.model, &src.id, source_kind, "native");
+                c.base_url = format!("{}/chat/completions", src.base_url.trim_end_matches('/'));
                 c.ok = false;
                 c.error = "来源未配置 API Key，走本地兜底".to_string();
                 crate::trace::trace_call(c);
@@ -463,6 +469,7 @@ impl AiGateway for AdminRoutingGateway {
             });
             if tracing {
                 let mut c = trace_base(&src.model, &src.id, source_kind, "native");
+                c.base_url = format!("{}/chat/completions", src.base_url.trim_end_matches('/'));
                 c.ok = false;
                 c.error = "并发已满或处于失败冷却，走本地兜底".to_string();
                 crate::trace::trace_call(c);
@@ -517,6 +524,7 @@ impl AiGateway for AdminRoutingGateway {
         });
         if tracing {
             let mut c = trace_base(&src.model, &src.id, source_kind, "native");
+            c.base_url = format!("{}/chat/completions", src.base_url.trim_end_matches('/'));
             c.first_attempt_ms = first_attempt_ms;
             c.total_ms = ms;
             c.http_status = sample.http_status;

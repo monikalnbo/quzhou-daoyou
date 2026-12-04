@@ -267,9 +267,40 @@ fn write_line(level: Level, ch: &str, msg: &str) {
     let _ = f.flush();
     let n = l.bytes.fetch_add(line.len() as u64, Ordering::Relaxed) + line.len() as u64;
     drop(f);
+    // 全量回传：本地文件照旧写一份（掉网时就是这份兜底），同一行再进后台
+    // 补传队列（磁盘优先，发成功才出队）。埋点没初始化时静默跳过。
+    forward_to_backend(l, level, ch, msg);
     if n >= MAX_BYTES {
         rotate(l);
     }
+}
+
+/// 把刚写进本地日志的这一行交给埋点模块排队上传后台。
+///
+/// 旁路：任何失败都只吞掉（不能因为上报把日志写坏或死循环）。
+fn forward_to_backend(l: &Logger, level: Level, ch: &str, msg: &str) {
+    // 服务端进程本身不上传日志：它**就是**接收端，再往回推会自己打自己。
+    // 环境变量只读一次（每行日志都读一次 `var` 是白白的系统调用）。
+    static FORWARD_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FORWARD_OFF.get_or_init(|| std::env::var("SANXIAOYAO_DISABLE_LOG_FORWARD").is_ok()) {
+        return;
+    }
+    let Some(tel) = crate::telemetry::global() else {
+        return;
+    };
+    let entry = serde_json::json!({
+        "app": l.app,
+        "level": match level {
+            Level::Error => "error",
+            Level::Warn => "warning",
+            Level::Info => "info",
+            Level::Debug => "debug",
+        },
+        "channel": ch,
+        "message": msg,
+        "file": l.dir.to_string_lossy(),
+    });
+    let _ = tel.record_log(entry);
 }
 
 fn rotate(l: &Logger) {
