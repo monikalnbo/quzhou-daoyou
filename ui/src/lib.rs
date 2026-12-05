@@ -455,6 +455,97 @@ pub fn mini_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp
 }
 
+/// 保存成功后就地反馈（评审第 11 项 · 按钮附近，不跟页面底部的状态行抢位置）。
+///
+/// 画法：
+/// - 主按钮保存 → `save_button()`：按钮自己变「已保存 ✓」，`SAVE_FLASH_SECS` 秒后变回来；
+/// - 想在按钮旁边单独放一行字 → `saved_flash()`。
+///
+/// 计时一律走 `ui.input(|i| i.time)`，不额外存 Instant；调用方只需存一个「何时保存成功」的
+/// `f64`（`Option<f64>`），以及可选的失败文案。
+pub const SAVE_FLASH_SECS: f64 = 2.0;
+
+/// 就地反馈的状态小盒子，放在 App 里。`saved_at` 为空 = 没保存过。
+#[derive(Default, Clone, Debug)]
+pub struct SaveFeedback {
+    pub saved_at: Option<f64>,
+    pub error: Option<String>,
+}
+
+impl SaveFeedback {
+    pub fn ok(&mut self, now: f64) {
+        self.saved_at = Some(now);
+        self.error = None;
+    }
+    pub fn fail(&mut self, err: impl Into<String>) {
+        self.saved_at = None;
+        self.error = Some(err.into());
+    }
+    pub fn clear(&mut self) {
+        self.saved_at = None;
+        self.error = None;
+    }
+    /// 刚刚保存成功的那 `SAVE_FLASH_SECS` 秒内为真。
+    pub fn just_saved(&self, now: f64) -> bool {
+        self.saved_at
+            .map(|t| now - t >= 0.0 && now - t < SAVE_FLASH_SECS)
+            .unwrap_or(false)
+    }
+}
+
+/// 主按钮：按下返回 true；若是保存且刚保存成功，按钮本身在 2 秒内显示「已保存 ✓」并变绿，
+/// 期间点它会再保存一次（幂等，不影响业务）。
+pub fn save_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    saved_label: &str,
+    just_saved: bool,
+    color: egui::Color32,
+) -> bool {
+    let (text, fill) = if just_saved {
+        (saved_label, C_TEAL)
+    } else {
+        (label, color)
+    };
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::new(T_BODY, egui::FontFamily::Proportional),
+        Color32::WHITE,
+    );
+    let w = galley.size().x + SP4 * 2.0;
+    let resp = ui.add_sized(
+        [w, H_CTRL],
+        egui::Button::new(RichText::new(text).color(Color32::WHITE).size(T_BODY))
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .rounding(egui::Rounding::same(R_SM)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// 在按钮附近画「已保存 ✓」（2 秒内）或保存失败的红字。返回是否有东西可画。
+///
+/// 调用方在每个保存按钮下面（同一 `ui.horizontal` 里或按钮正下方）调一次即可。
+pub fn saved_flash(ui: &mut egui::Ui, fb: &SaveFeedback, now: f64) -> bool {
+    if let Some(err) = &fb.error {
+        ui.label(RichText::new(format!("保存失败：{err}")).size(T_AUX).color(C_RED));
+        return true;
+    }
+    if fb.just_saved(now) {
+        ui.label(
+            RichText::new("已保存 ✓")
+                .size(T_AUX)
+                .strong()
+                .color(C_TEAL),
+        );
+        return true;
+    }
+    false
+}
+
 pub fn chip(ui: &mut egui::Ui, text: &str) -> bool {
     let resp = ui.add(
         egui::Button::new(RichText::new(text).color(C_INK).size(T_AUX))
