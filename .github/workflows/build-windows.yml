@@ -277,7 +277,7 @@ jobs:
       # 判定表（平台 × 后台开关 × 探测结果）、每条兜底都落到内置键盘、
       # 系统软键盘按文件存在与否探测（osk.exe 优先，其次触控键盘 TabTip.exe）、
       # 系统路径的抬升高度、以及「两路不能同时可见」。纯逻辑在 ui/src/input_mode.rs。
-      - name: Unit tests (visitor input strategy: system IME vs built-in keyboard)
+      - name: "Unit tests (visitor input strategy: system IME vs built-in keyboard)"
         timeout-minutes: 15
         shell: pwsh
         run: |
@@ -296,7 +296,7 @@ jobs:
 
       # 两条输入路的界面行为（真过 egui 布局）：系统路径只留抬升区、不画自绘键盘；
       # 内置路径才是上滑键盘；拉起系统软键盘失败当场回落内置；两路同帧互斥。
-      - name: Integration test (visitor two-path input: system lift vs built-in keyboard)
+      - name: "Integration test (visitor two-path input: system lift vs built-in keyboard)"
         timeout-minutes: 15
         shell: pwsh
         run: |
