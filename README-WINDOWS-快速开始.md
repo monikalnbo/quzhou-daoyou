@@ -8,7 +8,7 @@
 ## 第 1 步：从 GitHub Release 下载安装包
 
 1. 用浏览器打开发布页：`https://github.com/monikalnbo/quzhou-daoyou/releases`。
-2. 选最上面那个版本（标题形如 `三小妖上岗 v0.2.1`，版本号比这里写的更新就用新的）。
+2. 选最上面那个版本（标题形如 `三小妖上岗 v0.2.3`，版本号比这里写的更新就用新的）。
 3. 在页面下方 **Assets** 里点 `SanXiaoYao-Windows-v<版本号>.zip` 下载。
    - 文件名里的版本号跟着发布走，以页面上的实际名字为准。
    - 仓库是公开的，不需要登录 GitHub。
