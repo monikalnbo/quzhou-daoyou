@@ -674,7 +674,7 @@ impl eframe::App for AdminApp {
         egui::SidePanel::left("admin-nav")
             .exact_width(168.0)
             .show(ctx, |ui| {
-                ui.add_space(24.0);
+                ui.add_space(kit::SP5);
                 // 评审第 5 项：导航位置漂移的根因是头部高度不定——
                 // 图片没加载时少占 120px，下面菜单整体上移，点到别的项上。
                 // 这里改成「固定占位」：图片区永远 120×120，有没有图都占同样高度。
@@ -687,11 +687,11 @@ impl eframe::App for AdminApp {
                             .rounding(egui::Rounding::same(14.0))
                             .paint_at(ui, rect);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(kit::SP2);
                     ui.label(RichText::new("三小妖上岗").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
                     ui.label(RichText::new("后台 · 平台上下文").size(kit::FS_SUB).color(kit::C_GREY));
                 });
-                ui.add_space(24.0);
+                ui.add_space(kit::SP5);
                 for (view, label) in [
                     (View::Overview, "总览"),
                     (View::Account, "管理员账号"),
@@ -726,7 +726,7 @@ impl eframe::App for AdminApp {
                     }
                     ui.add_space(4.0);
                 }
-                ui.add_space(16.0);
+                ui.add_space(kit::SP4);
                 ui.label(
                     RichText::new(format!(
                         "API 已监听 {}\n游客端 / 商家端经\nTailscale 组网接入",
