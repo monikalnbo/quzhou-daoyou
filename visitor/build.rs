@@ -48,6 +48,9 @@ fn main() {
         "symbols.yaml",
         "pinyin_simp.schema.yaml",
         "pinyin_simp.dict.yaml",
+        // 景区专有词库（江郎山 / 衢州一线）。它被 pinyin_simp.dict.yaml 用
+        // `import_tables` 引用，少了它部署会报缺词典，专有词也就打不出来。
+        "sanxiaoyao_scenic.dict.yaml",
     ] {
         if !entries.iter().any(|(n, _)| n == need) {
             panic!("data/rime/{need} 缺失，无法内嵌 Rime 词库");

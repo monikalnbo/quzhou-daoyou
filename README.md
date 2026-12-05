@@ -102,9 +102,11 @@ DDD 每一层各是一个 Rust `dylib`：`sanguai_domain.dll`、`sanguai_applica
 ### 三端分发结构（从 Actions 下载的 artifact 长这样）
 
 Windows 产物分**两个版本**，各自的 artifact 名字一眼可分：
-`SanXiaoYao-Windows-A-内嵌输入法`（自带拼音引擎，主机什么都不用装也能打中文）与
+`SanXiaoYao-Windows-A-内嵌输入法`（自带 librime 拼音引擎 + 65,125 条通用词
++ 景区专有词〔江郎山、衢州一线〕，主机什么都不用装也能打整句中文）与
 `SanXiaoYao-Windows-B-仅系统输入法`（不打包引擎，中文靠主机自带输入法；
-主机没装中文输入法就打不出中文）。Release 里对应的 zip 用英文名
+主机没装中文输入法就打不出中文）。A 版包内 `third-party/` 带 librime（BSD-3）
+与 Rime 数据（LGPL-3.0 / Apache-2.0）许可证全文及「可提供源码」说明。Release 里对应的 zip 用英文名
 `SanXiaoYao-Windows-A-embedded-ime-v<版本>.zip` / `SanXiaoYao-Windows-B-system-ime-v<版本>.zip`
 （GitHub 发布页会把资产名里的中文替换成 `-`，英文名下载稳定；两种名字是同一个包）。
 两个 artifact 解压后结构相同，

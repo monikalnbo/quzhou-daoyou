@@ -93,6 +93,34 @@ fn main() {
     );
     eng.clear();
 
+    // 2b) 景区专有词：走 import_tables 合并进来的 sanxiaoyao_scenic。
+    // 这条是「自定义词库真的生效」的唯一硬证据 —— 通用词库里没有「江郎山」。
+    eng.set_input("jianglangshan");
+    let jls = eng.snapshot();
+    let jls_first = jls.candidates.first().map(|c| c.text.clone()).unwrap_or_default();
+    let jls_has = jls.candidates.iter().any(|c| c.text == "江郎山");
+    let jls_committed = eng.commit_index(
+        jls.candidates.iter().position(|c| c.text == "江郎山").unwrap_or(0),
+    )
+    .unwrap_or_default();
+    step(
+        "jianglangshan → 江郎山",
+        jls_has && jls_committed == "江郎山",
+        format!("首选 {jls_first:?}，上屏 {jls_committed:?}，首页 {:?}", texts(&jls)),
+    );
+    // 「衢州」两个字都要能一次整词上屏，验证多字专有词不是靠单字拼的。
+    eng.set_input("quzhou");
+    let qz = eng.snapshot();
+    let qz_has = qz.candidates.iter().any(|c| c.text == "衢州");
+    if qz_has {
+        let i = qz.candidates.iter().position(|c| c.text == "衢州").unwrap();
+        let got = eng.commit_index(i).unwrap_or_default();
+        step("quzhou → 衢州", got == "衢州", format!("上屏 {got:?}"));
+    } else {
+        step("quzhou → 衢州", false, format!("首页 {:?}", texts(&qz)));
+    }
+    eng.clear();
+
     // 3) 整句：逐段打拼音、取第一条候选
     let mut sentence = String::new();
     for (pinyin, expect) in [

@@ -1029,6 +1029,10 @@ jobs:
           $env:SANGUAI_HEADLESS = "1"
           $env:SANGUAI_PORT = "$port"
 
+          # 先把「启动即退出」和「起不来」分开报：v0.5.1 的 B 版就是 dll 缺
+          # http_server 导出，进程秒退。A 版这里把 ExitCode 打出来，以后同类
+          # 问题不用再猜（A 版是同一套检查，保持两版口径一致）。
+          $srvDirProbe = (Resolve-Path "dist/server").Path
           Write-Host "==== 启动 dist/server/sanguai-server.exe（--headless，端口 $port） ===="
           # FilePath 必须用绝对路径：Start-Process 按「当前目录」解析相对路径，
           # 不按 -WorkingDirectory（run 47162631092 就是在这里红的）。
@@ -1043,6 +1047,9 @@ jobs:
           $deadline = (Get-Date).AddSeconds(30)
           $ready = $false
           while ((Get-Date) -lt $deadline) {
+            if ($srv.HasExited) {
+              throw "A 版后台启动即退出（ExitCode=$($srv.ExitCode)）—— 查 dll 是否缺符号"
+            }
             try {
               $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 1
               if ($h.code -eq 0) { $ready = $true; break }
@@ -1185,6 +1192,9 @@ jobs:
           $deadline = (Get-Date).AddSeconds(30)
           $ready = $false
           while ((Get-Date) -lt $deadline) {
+            if ($srv.HasExited) {
+              throw "A 版后台启动即退出（ExitCode=$($srv.ExitCode)）—— 查 dll 是否缺符号"
+            }
             try {
               $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 1
               if ($h.code -eq 0) { $ready = $true; break }
@@ -1587,7 +1597,7 @@ jobs:
               printf '全部四个端：visitor（游客端）、merchant（商家端）、server（后台）、support（客服端）。\n'
             } > "dist/$dir/怎么运行.txt"
           }
-          write_note visitor  sanguai-visitor.exe  "游客端" $'给游客用的导览问答。可以离线用（后台连不上时自动用本地知识库）。\n不需要先启动后台也能打开。\n中文输入靠同目录的 rime.dll（输入法引擎）：拷到别的机器时 rime.dll 要和 exe 放在一起。'
+          write_note visitor  sanguai-visitor.exe  "游客端" $'给游客用的导览问答。可以离线用（后台连不上时自动用本地知识库）。\n不需要先启动后台也能打开。\n中文输入靠同目录的 rime.dll（输入法引擎）：拷到别的机器时 rime.dll 要和 exe 放在一起。\n主机**不需要装任何中文输入法**：拼音组字、候选、翻页、整句上屏都由 rime.dll 负责。\n词库含 65,125 条常用词 + 景区专有词（江郎山、衢州一线，可整词直接上屏）。\n能打：常用规范和景区词；打不出：极冷僻字、繁体和生造词（引擎里没有对应词条时只能逐字选）。\n第三方组件许可与「可索取源码」说明：third-party/ 目录（librime BSD-3、Rime 数据 LGPL-3.0/Apache-2.0）。'
           write_note merchant sanguai-merchant.exe "商家端" $'给小妖店主用的客服台。\n要先启动 server/ 里的后台，再绑定店铺；否则会提示连不上后台。'
           write_note server   sanguai-server.exe   "后台（服务端）" $'先启动它，再打开游客端 / 商家端 / 客服端。\n默认监听 8642 端口；API 与数据都在这里。'
           write_note support  sanguai-support.exe  "客服端" $'给人工客服坐席用的接待台：登录后看待接待列表、接单、回复游客。\n要先启动 server/ 里的后台；账号与商家账号权限隔离。\n演示账号 kefu / sanxiao123（正式上线前必须换掉并加真实账号管理）。'
@@ -1697,6 +1707,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "包内控制层自检失败" }
 
           Copy-Item LICENSE dist/
+          # A 版带了 librime（BSD-3）与 Rime 数据（LGPL-3.0 / Apache-2.0），
+          # 按许可证要求随包给出全文和「可索取源码」说明。
+          New-Item -ItemType Directory -Force "dist/third-party" | Out-Null
+          Copy-Item visitor/licenses/* "dist/third-party/"
+          foreach ($need in @("LICENSE-librime.txt", "LICENSE-rime-prelude.txt", "LICENSE-rime-pinyin-simp.txt", "THIRD-PARTY-NOTICES.md")) {
+            if (-not (Test-Path "dist/third-party/$need")) { throw "A 版包缺第三方许可文件 $need" }
+          }
           if (Test-Path README-WINDOWS-快速开始.md) { Copy-Item README-WINDOWS-快速开始.md dist/ }
 
           # 再扫一遍：库目录 / 运行日志不许混进 zip。

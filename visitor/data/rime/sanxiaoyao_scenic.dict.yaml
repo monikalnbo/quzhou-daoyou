@@ -1,0 +1,66 @@
+# Rime dictionary
+# encoding: utf-8
+#
+# 三小妖 · 景区专有词库（衢州 / 江郎山一线）
+#
+# 这份词库**不覆盖**上游 `pinyin_simp.dict.yaml`，而是被它用 `import_tables`
+# 引进来（见 pinyin_simp.dict.yaml 头部）。上游词库保持原样，升级上游时
+# 直接替换那个文件即可，不用做合并。
+#
+# 加词方法：一行一个，格式是「词 <TAB> 拼音（音节用空格分开） <TAB> 词频」。
+# 词频给得高（这里统一 900000）就会排在通用词前面 —— 景区里打「jianglangshan」
+# 第一条就是「江郎山」，不用翻页。
+#
+# 校验：改了这里不用改代码，`cargo test -p sanguai-visitor --lib rime::data`
+# 和 `rime_probe`（CI 与现场共用）会检查「文件被编进 binary」和
+# 「拼音 → 专有词」是否真的能打出来。
+#
+---
+name: sanxiaoyao_scenic
+version: "2026.12.06"
+sort: by_weight
+use_preset_vocabulary: false
+...
+
+# ---- 衢州行政区划 / 地标 ----
+衢州	qu zhou	900000
+柯城	ke cheng	900000
+衢江	qu jiang	900000
+龙游	long you	900000
+江山	jiang shan	900000
+常山	chang shan	900000
+开化	kai hua	900000
+衢州站	qu zhou zhan	900000
+
+# ---- 景点 ----
+江郎山	jiang lang shan	900000
+江郎山景区	jiang lang shan jing qu	900000
+廿八都	nian ba du	900000
+廿八都古镇	nian ba du gu zhen	900000
+烂柯山	lan ke shan	900000
+药王山	yao wang shan	900000
+天脊龙门	tian ji long men	900000
+龙游石窟	long you shi ku	900000
+根宫佛国	gen gong fo guo	900000
+开化根宫佛国	kai hua gen gong fo guo	900000
+三衢石林	san qu shi lin	900000
+仙霞关	xian xia guan	900000
+浮盖山	fu gai shan	900000
+孔氏南宗家庙	kong shi nan zong jia miao	900000
+信安湖	xin an hu	900000
+江郎山一线天	jiang lang shan yi xian tian	900000
+须江	xu jiang	900000
+
+# ---- 讲解 / 线路（游客端常打的整词）----
+导游线路	dao you lu xian	900000
+游览路线	you lan lu xian	900000
+讲解员	jiang jie yuan	900000
+门票	men piao	900000
+门票价格	men piao jia ge	900000
+开放时间	kai fang shi jian	900000
+索道	suo dao	900000
+观光车	guan guang che	900000
+停车场	ting che chang	900000
+洗手间	xi shou jian	900000
+游客中心	you ke zhong xin	900000
+景区门票	jing qu men piao	900000

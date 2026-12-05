@@ -10,6 +10,10 @@
 ---
 name: pinyin_simp
 version: "0.1"
+# ↓↓ 三小妖追加：景区专有词库（江郎山、衢州一线）。上游词条一行没动，
+#    升级上游词典时直接替换本文件正文，保留这三行即可。
+import_tables:
+  - sanxiaoyao_scenic
 sort: by_weight
 ...
 

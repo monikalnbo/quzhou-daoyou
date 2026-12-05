@@ -1,5 +1,29 @@
 # 更新日志
 
+## v0.5.2（2026-12-06）
+
+修 v0.5.1 里 B 版**后台起不来**的回退，并把 A 版的自定义词库与许可补齐：
+
+- **B 版 `sanguai_infrastructure.dll` 缺 `http-server`（功能回退，已修）**：
+  v0.5.0 / v0.5.1 的 B 包里份 dll 是按默认特性编的（14,592,512 B，导出里没有
+  `http_server*`），而 `sanguai-server.exe` 要从它导入
+  `http_server11router_full` / `http_server12resolve_addr` / `http_server15bind_error_text`，
+  后台一启动就因缺符号秒退。根因是 B 工作流里多次 `cargo build -p …` 交替编译，
+  最后留在 `target/release` 的那份 dll 不是后台要的。修法：先编 B 版游客端，
+  再一次性 `cargo build -p merchant -p server -p support --features
+  sanguai-infrastructure/http-server`，并加两道闸门 —— 编译期查 dll 导出必须含
+  `http_server*`，运行期把分发包里的后台真起起来等 `/healthz`。A 版的同名检查也补了
+  「启动即退出就报 ExitCode」，不再等 30 秒超时。
+- **A 版支持加景区专有词**：新增 `visitor/data/rime/sanxiaoyao_scenic.dict.yaml`
+  （江郎山、廿八都、烂柯山、龙游石窟、导游线路…约 40 条，词频 900000），
+  由上游 `pinyin_simp.dict.yaml` 用 `import_tables` 挂载，上游词条一行未改；
+  `rime_probe` 增加 `jianglangshan → 江郎山`、`quzhou → 衢州` 两条真引擎断言。
+- **许可**：A 版分发包新增 `third-party/`（librime BSD-3、rime-prelude LGPL-3.0、
+  rime-pinyin-simp Apache-2.0 全文 + `THIRD-PARTY-NOTICES.md` 说明「可提供源码」）；
+  Linux 包同样带上。搜狗仍然不打包（闭源、无可再分发许可），B 版不带任何引擎。
+- 两版 `怎么运行.txt` / `README-WINDOWS-快速开始.md` 写清「能打出什么、打不出什么」。
+- 版本号 0.5.2 全量对齐（各 crate、`Cargo.lock`、`control_layer/main.py VERSION`、README）。
+
 ## v0.5.1（2026-12-06）
 
 修 v0.5.0 里 B 版分发包的**功能回退**，并把 Release 资产改成英文名：

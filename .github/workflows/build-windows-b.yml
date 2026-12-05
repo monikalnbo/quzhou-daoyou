@@ -88,16 +88,44 @@ jobs:
           # 和 A 版分缓存，避免两版目标互相覆盖（同一份 target 里切换特性会全量重编）。
           prefix-key: v1-b-system-ime
 
-      # B 版的构建命令只有一条差异：`--no-default-features`。
-      # 先按默认特性把三端（商家 / 后台 / 客服）编好，再单独用 --no-default-features
-      # 把游客端编成 B 版（`--workspace` 和 `-p` 不能同时给）。
-      - name: Build release (merchant / server / support)
-        run: |
-          cargo build --release -p sanguai-merchant
-          cargo build --release -p sanguai-server
-          cargo build --release -p sanguai-support
+      # B 版的差异只在**游客端**：`--no-default-features` 去掉内嵌输入法。
+      # 商家 / 后台 / 客服不属于游客端，必须照常编译，而且必须带上 `http-server`
+      # 特性 —— 后台 `sanguai-server.exe` 要从 `sanguai_infrastructure.dll` 导入
+      # `http_server::router_full` / `http_server::resolve_addr` 等符号。
+      #
+      # v0.5.1 的 B 包里，服务端那份 dll 是按默认特性（没有 http-server）编出来的
+      # （14,592,512 B，导出里一个 http_server 都没有），后台 exe 一启动就会因
+      # 缺符号加载失败。根因是：先 `-p sanguai-merchant` 编一遍，再 `-p sanguai-server`
+      # 时 Cargo 复用/覆盖了同一份 dylib 的产物顺序，加上最后又用
+      # `-p sanguai-visitor --no-default-features` 编了一次，target/release 里留下的
+      # 根本不是后台要的那份。所以这里改成**一次** `cargo build --release --workspace
+      # --features sanguai-infrastructure/http-server`：workspace 里所有包只编一次 dll，
+      # 特性由命令行统一打开，不再有互相覆盖。
+      #
+      # 顺序也是刻意的：**先**编 B 版游客端（它按默认特性编出来的 dll 不带
+      # http-server），**最后**再编三端业务并把 http-server 打开。最后落地在
+      # `target/release` 的那份 dll 才是分发包里要用的那份，顺序反了就会又退回
+      # 「后台缺符号」的 v0.5.1。
       - name: "Build release visitor (B: no embedded IME)"
         run: cargo build --release -p sanguai-visitor --no-default-features
+      - name: Build release (merchant / server / support, infrastructure with http-server)
+        run: cargo build --release -p sanguai-merchant -p sanguai-server -p sanguai-support --features sanguai-infrastructure/http-server
+
+      # 编译期硬断言：分给 server 的那份 dll 必须真带 http-server。
+      # 导出名以 `11http_server11router_full` 这种 Rust v0 名字出现，查子串即可。
+      - name: "Assert: infrastructure dll exports http_server (server would fail to load otherwise)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dll = "target/release/sanguai_infrastructure.dll"
+          if (-not (Test-Path $dll)) { throw "没有产出 $dll" }
+          $latin = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($dll))
+          foreach ($sym in @("http_server11router_full", "http_server12resolve_addr", "http_server15bind_error_text")) {
+            if (-not $latin.Contains($sym)) {
+              throw "$dll 缺导出 $sym：这份 dll 没开 http-server，后台 exe 会加载失败"
+            }
+          }
+          Write-Host "infrastructure dll = $((Get-Item $dll).Length) B，http_server 导出齐全"
 
       # visitor 是 bin crate：业务 dll 与它无关，B 版该在的地方是
       # (a) **exe 明显变小**（1.26MB 词典 + 真引擎代码被裁掉），
@@ -231,7 +259,8 @@ jobs:
                 printf '  要能打中文，请管理员先在系统「设置 -> 时间和语言 -> 语言」里装上中文（简体）\n'
                 printf '  并设为默认输入法。这一步只需要做一次。\n'
                 printf '  选这一版通常是因为不需要 100%% 离线自带引擎、或者想少带文件；\n'
-                printf '  如果要求「主机什么都没装也能打中文」，请改用 A 版（内嵌输入法）。\n\n'
+                printf '  如果要求「主机什么都没装也能打中文」，请改用 A 版（内嵌输入法）。\n'
+                printf '  能打：系统输入法支持的全部中文；打不出：主机没装输入法时的任何中文。\n\n'
                 printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置。\n'
                 printf '   这台电脑是景区公用机：默认**全屏无标题栏**打开。\n'
                 printf '   问小妖：点输入条，系统软键盘 / 中文输入法会弹出来，和普通软件一样打字。\n'
@@ -268,6 +297,49 @@ jobs:
           [ -e "dist-b/visitor/rime.dll" ] && { echo "B 版混进了 rime.dll"; fail=1; }
           [ "$fail" = "0" ] || { echo "B 版分发自检失败"; exit 1; }
           echo "==== B 版分发自检通过 ===="
+
+      # **运行闸门**：不只查文件在不在，而是真把分发包里的后台跑起来。
+      # v0.5.1 的残缺 dll 光看文件都在，一启动才暴露缺 http_server 符号；
+      # 这条步骤就是让这种问题在 CI 里红，而不是到景区现场才红。
+      - name: "Runtime gate (B: packaged server starts and /healthz answers)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmp = Join-Path $env:RUNNER_TEMP "b-runtime-gate"
+          foreach ($d in @("cfg", "evt", "recv")) { New-Item -ItemType Directory -Force (Join-Path $tmp $d) | Out-Null }
+          $port = 0
+          foreach ($i in 1..20) {
+            $tryPort = Get-Random -Minimum 18000 -Maximum 28000
+            try {
+              $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $tryPort)
+              $l.Start(); $l.Stop(); $port = $tryPort; break
+            } catch { }
+          }
+          if ($port -eq 0) { throw "20 次都没挑到空闲端口" }
+          $env:SANXIAOYAO_CONFIG_DIR = (Join-Path $tmp "cfg")
+          $env:SANXIAOYAO_EVENT_DIR = (Join-Path $tmp "evt")
+          $env:SANXIAOYAO_RECEIVED_EVENT_DIR = (Join-Path $tmp "recv")
+          $env:SANGUAI_HEADLESS = "1"
+          $env:SANGUAI_PORT = "$port"
+
+          $srvDir = (Resolve-Path "dist-b/server").Path
+          $srvExe = Join-Path $srvDir "sanguai-server.exe"
+          $srv = Start-Process -FilePath $srvExe -WorkingDirectory $srvDir -ArgumentList "--headless" -PassThru -NoNewWindow
+          $ready = $false
+          $deadline = (Get-Date).AddSeconds(40)
+          while ((Get-Date) -lt $deadline) {
+            if ($srv.HasExited) {
+              throw "B 版后台启动即退出（ExitCode=$($srv.ExitCode)）—— 多半是 dll 缺 http_server 导出"
+            }
+            try {
+              $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 1
+              if ($h.code -eq 0) { $ready = $true; break }
+            } catch { }
+            Start-Sleep -Milliseconds 300
+          }
+          if (-not $ready) { try { $srv.Kill() } catch {} ; throw "B 版后台 40 秒内没响应 /healthz（端口 $port）" }
+          try { $srv.Kill() } catch {}
+          Write-Host "==== B 版运行闸门通过：分发包内后台真的起来了，/healthz 正常 ===="
 
       - name: Upload B artifact
         uses: actions/upload-artifact@v4

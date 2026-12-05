@@ -224,6 +224,12 @@ jobs:
           cp control_layer/main.py control_layer/README.md "$pkg/control_layer/"
           cp scripts/linux-package/start.sh scripts/linux-package/README.txt "$pkg/"
           cp LICENSE "$pkg/"
+          # Linux 包也带 librime（BSD-3）+ Rime 数据（LGPL-3.0 / Apache-2.0）。
+          mkdir -p "$pkg/third-party"
+          cp visitor/licenses/* "$pkg/third-party/"
+          for f in LICENSE-librime.txt LICENSE-rime-prelude.txt LICENSE-rime-pinyin-simp.txt THIRD-PARTY-NOTICES.md; do
+            [ -s "$pkg/third-party/$f" ] || { echo "MISSING third-party/$f"; exit 1; }
+          done
           chmod +x "$pkg/start.sh" "$pkg/control_layer/sanguai-control" \
             "$pkg/server/sanguai-server" "$pkg/visitor/sanguai-visitor" \
             "$pkg/merchant/sanguai-merchant" "$pkg/support/sanguai-support"
