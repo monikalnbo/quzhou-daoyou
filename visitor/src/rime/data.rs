@@ -86,7 +86,13 @@ mod tests {
             .find(|(n, _)| *n == "pinyin_simp.schema.yaml")
             .expect("schema");
         let text = String::from_utf8_lossy(bytes);
-        assert!(!text.contains("stroke"), "stroke 依赖会逼着多带一份词库");
-        assert!(text.contains("dictionary: pinyin_simp"));
+        // 只看**有效配置**：注释里会解释「为什么去掉 stroke」，那是说明不是依赖。
+        let active: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!active.contains("stroke"), "stroke 依赖会逼着多带一份词库");
+        assert!(active.contains("dictionary: pinyin_simp"));
     }
 }

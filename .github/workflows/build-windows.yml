@@ -193,19 +193,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # 先记住 A 版 dll 的尺寸：B 版少了 1.26MB 内嵌词库，同架构下 dll 必然明显变小，
-          # 这是「特性开关真的把词库摘掉了」的硬证据（不是靠日志自说自话）。
-          $aDll = Get-Item "target/release/sanguai_visitor.dll"
-          $aSize = $aDll.Length
-          Write-Host "A 版 sanguai_visitor.dll = $aSize B"
+          # 先量一遍 A 版 visitor exe 的尺寸再编 B 版：自带 librime 数据 + 候选条
+          # 相关代码在 B 版里被裁掉，exe 应该明显变小 —— 这是「特性开关真的生效」的
+          # 硬证据，不靠日志自说自话。（visitor 是 bin crate，词库编进 exe 而不是 dll）
+          $aExe = Get-Item "target/release/sanguai-visitor.exe"
+          $aSize = $aExe.Length
+          Write-Host "A 版 sanguai-visitor.exe = $aSize B"
           cargo build --release -p sanguai-visitor --no-default-features
           if ($LASTEXITCODE -ne 0) { throw "B 版（--no-default-features）编译失败" }
-          $bSize = (Get-Item "target/release/sanguai_visitor.dll").Length
-          Write-Host "B 版 sanguai_visitor.dll = $bSize B（差 $($aSize - $bSize) B）"
-          if ($bSize -ge $aSize) { throw "B 版 dll 没有比 A 版小，内嵌词库没被摘掉" }
-          # 门槛宽松但有效：压缩后的字节增长通常远小于 1MB，小于 300KB 就说明
-          # 那块词库根本没被摘掉。
-          if (($aSize - $bSize) -lt 300000) { throw "B 版 dll 只小了 $($aSize - $bSize) B，内嵌词库应该明显消失" }
+          $bSize = (Get-Item "target/release/sanguai-visitor.exe").Length
+          Write-Host "B 版 sanguai-visitor.exe = $bSize B（差 $($aSize - $bSize) B）"
+          if ($bSize -ge $aSize) { throw "B 版 exe 没有比 A 版小，内嵌词库没被摘掉" }
+          # 1.26MB 的词典在 exe 里怎么着也得占几百 KB，差不到 300KB 就是没摘掉。
+          if (($aSize - $bSize) -lt 300000) { throw "B 版 exe 只小了 $($aSize - $bSize) B，内嵌词库应该明显消失" }
           foreach ($t in @(@("--lib","idle"), @("--test","ask_keyboard"), @("--lib","kiosk"), @("--test","exit_password"))) {
             $out = cargo test -p sanguai-visitor --no-default-features $t[0] $t[1] -- --test-threads=1 --nocapture 2>&1
             $out | Write-Host

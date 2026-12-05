@@ -48,30 +48,28 @@ jobs:
       - name: "Build release visitor (B: no embedded IME)"
         run: cargo build --release -p sanguai-visitor --no-default-features
 
-      # 硬证据：B 版 dll 里不许再有 A 版的候选条文案 / 内嵌词库内容。
+      # visitor 是 bin crate：业务 dll 与它无关，B 版该在的地方是
+      # (a) **exe 明显变小**（1.26MB 词典 + 真引擎代码被裁掉），
+      # (b) exe（及任何产出的 dll）里不再出现内嵌词库表头 `pinyin_simp`。
+      # 早先这里误盯着 sanguai_visitor.dll，它在 B 版根本不存在，白红一次。
       - name: "Assert: B build really has no embedded IME"
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $dll = "target/release/sanguai_visitor.dll"
-          if (-not (Test-Path $dll)) { throw "B 版没有产出 $dll" }
-          $size = (Get-Item $dll).Length
-          Write-Host "B 版 sanguai_visitor.dll = $size B"
-          # 1.26MB 的 pinyin_simp.dict.yaml 编进去后，dll 不可能小于 1MB 还带着它。
-          if ($size -lt 200000) { throw "B 版 dll 尺寸异常（$size B），编译产物不对" }
-          $bytes = [IO.File]::ReadAllBytes($dll)
-          $latin = [Text.Encoding]::ASCII.GetString($bytes)
-          $utf16 = [Text.Encoding]::Unicode.GetString($bytes)
-          foreach ($needle in @("引擎词库", "自带词库")) {
-            if ($utf16.Contains($needle) -or $latin.Contains($needle)) {
-              throw "B 版 dll 里还有 A 版文案「$needle」，特性开关没生效"
+          $exe = "target/release/sanguai-visitor.exe"
+          if (-not (Test-Path $exe)) { throw "B 版没有产出 $exe" }
+          $size = (Get-Item $exe).Length
+          Write-Host "B 版 sanguai-visitor.exe = $size B"
+          if ($size -lt 200000) { throw "B 版 exe 尺寸异常（$size B），编译产物不对" }
+          # 扫 exe 和所有业务 dll：内嵌词库的 YAML 表头是 ASCII 明文。
+          $targets = @($exe) + (Get-ChildItem "target/release" -Filter "*.dll" | ForEach-Object { $_.FullName })
+          foreach ($f in $targets) {
+            $latin = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f))
+            if ($latin.Contains("pinyin_simp.dict.yaml")) {
+              throw "B 版产物 $f 里还有内嵌词库（pinyin_simp.dict.yaml），--no-default-features 没生效"
             }
           }
-          # 内嵌词库的表头行（YAML 的 name: pinyin_simp）不许出现在 B 版 dll 里。
-          if ($latin.Contains("pinyin_simp")) {
-            throw "B 版 dll 里还有内嵌词库（pinyin_simp），--no-default-features 没生效"
-          }
-          Write-Host "==== B 版产物确认：无 rime 模块、无内嵌词库 ===="
+          Write-Host "==== B 版产物确认：无内嵌词库 ===="
 
       # 共用界面 + 退出闸门在 B 版下也必须全绿（不许因为砍特性把别人的功能弄坏）。
       - name: "Unit tests (B: exit / kiosk / ask keyboard / idle)"

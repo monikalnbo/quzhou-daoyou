@@ -91,10 +91,22 @@ impl RimeLib {
     }
 }
 
-/// 1.7.3 的 `RimeApi::data_size` = 97 个指针 + 4 字节对齐 = 780。
-/// 再保守一点，要求 760（覆盖到 1.7.x 的 `highlight_candidate` 附近），
-/// 低于这个就说明对方太老，不接。
-const ABI_MIN_DATA_SIZE: usize = 760;
+/// 能用我们的调用序列的最低门槛。
+///
+/// `data_size` 是「`data_size` 之后的字节数」（`RIME_STRUCT_INIT` 的算法）。
+/// 我们实际用到的最后一个字段是 `get_staging_dir`：
+///
+/// * 1.7.3（Ubuntu 22.04 的 `librime1`）表里一共 85 个函数指针（`setup` …
+///   `status_proto`），到 `get_staging_dir` 是第 83 个，
+///   `data_size = 83 * 8 = 664`；
+/// * 1.8+ 起 `select_candidate` 之后插了 `delete_candidate` 等字段
+///   （1.13.1 到 `get_staging_dir` 是 87 个指针，696 字节；1.18 也是 696）。
+///
+/// 所以门槛取 664：1.7.3 刚好够、更老的（1.6 及以前没有
+/// `select_candidate_on_current_page`）不接。这个值是 `data_size` 不是
+/// 「表的总大小」，别再加 4 —— 早先写 760 把 Ubuntu 22.04 上的 1.7.3
+/// 误判成「太老」，probe 在 CI 上直接红过。
+const ABI_MIN_DATA_SIZE: usize = 664;
 
 const LIB_NAMES: &[&str] = if cfg!(windows) {
     &["rime.dll"]
