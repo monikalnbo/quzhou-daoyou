@@ -302,7 +302,14 @@ fn phase_label(p: Phase) -> &'static str {
 /// 所以不重开引擎：第一个用例开的引擎留在 [`ENGINE`] 里，第二个用例接着用。
 /// 外加一把锁保证两个用例不会同时用（`--test-threads=1` 是 CI 传的，锁是兜底）。
 static RIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static ENGINE: std::sync::Mutex<Option<CnBackend>> = std::sync::Mutex::new(None);
+
+/// librime 的句柄/FFI 结构里带裸指针（`RimeTraits`），Rust 不会自动判 `Send`。
+/// 引擎本身由 [`RIME_LOCK`] 串行保护（`--test-threads=1` + 一把锁），
+/// 同一时刻只有一个线程碰它，所以这里显式声明「可跨线程转移」。
+struct EngineSlot(std::sync::Mutex<Option<CnBackend>>);
+unsafe impl Sync for EngineSlot {}
+
+static ENGINE: EngineSlot = EngineSlot(std::sync::Mutex::new(None));
 
 /// 借用期间独占引擎；用例结束时把引擎还回 [`ENGINE`]（不 Drop，不 finalize）。
 struct EngineKiosk {
@@ -326,7 +333,7 @@ impl std::ops::DerefMut for EngineKiosk {
 impl Drop for EngineKiosk {
     fn drop(&mut self) {
         let cn = std::mem::replace(&mut self.kiosk.cn, CnBackend::fallback_only(None));
-        *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(cn);
+        *ENGINE.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(cn);
     }
 }
 
@@ -334,6 +341,7 @@ impl Drop for EngineKiosk {
 fn engine_kiosk() -> EngineKiosk {
     let guard = RIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cn = ENGINE
+        .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()

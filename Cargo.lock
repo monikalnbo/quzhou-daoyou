@@ -2891,14 +2891,14 @@ dependencies = [
 
 [[package]]
 name = "sanguai-application"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "sanguai-domain",
 ]
 
 [[package]]
 name = "sanguai-domain"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "sanguai-infrastructure"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "chrono",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "sanguai-merchant"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "eframe",
  "sanguai-application",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "sanguai-server"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "chrono",
  "eframe",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "sanguai-support"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "eframe",
  "sanguai-domain",
@@ -2958,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "sanguai-ui"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "chrono",
  "eframe",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "sanguai-visitor"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "eframe",
  "sanguai-application",
