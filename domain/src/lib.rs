@@ -154,7 +154,7 @@ pub shop_id: Option<String>,
 pub monster: String,
 pub user: String,
 pub answer: String,
-/// "local" | "ai"
+/// 回答来源：`kb` | `ai` | `fallback` | `quota` | `local`（见 [`ChatResponse::source`]）
 pub source: String,
 /// 记录唯一 id（新键空间主键的一部分；旧记录迁移时为 `legacy-*`）
 #[serde(default)]
@@ -183,11 +183,17 @@ pub day: Option<String>,
 
 /// AI 接入配置（值对象，OpenAI 兼容协议）。
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct AiSettings {
 pub base_url: String,
 pub api_key: String,
 pub model: String,
 pub ai_enabled: bool,
+/// 知识库命中置信度阈值（0–100，默认 [`DEFAULT_CONFIDENCE_THRESHOLD`]）。
+///
+/// 最高分 ≥ 阈值才用知识库作答；调高更保守（宁可交给 AI / 兜底），
+/// 调低更容易命中知识库。旧配置文件没有这个字段时按默认值补齐。
+pub answer_confidence_threshold: i64,
 }
 
 impl Default for AiSettings {
@@ -197,6 +203,7 @@ base_url: "https://api.openai.com/v1".to_string(),
 api_key: String::new(),
 model: "gpt-4o-mini".to_string(),
 ai_enabled: false,
+answer_confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD,
 }
 }
 }
@@ -266,27 +273,108 @@ fn save_advertise_addr(&self, addr: &str);
 
 // ================= 领域服务 =================
 
+/// 本地知识命中的**置信度阈值**（0–100），对外可配、有默认值。
+///
+/// 匹配分（见 [`MatchingService::score`]）是这个阈值的同一量纲：
+/// * ≥ 阈值的最高分 → 认为「本地知识答得上」，走知识库（`source=kb`，AI 只能润色）；
+/// * < 阈值 → 认为「答不上」，**不许拿不相干条目凑答案**，进入 AI 兜底 /
+///   [`AnswerPolicy::FALLBACK_TEXT`] 这两级。
+///
+/// 默认 30：关键词命中（2 字词即 48 分）稳稳过线；仅靠标准问法片段重合的
+/// 弱命中最高 35 分，只有重合度很高时才够格。实测「你们店几点关门」「今天天气
+/// 怎么样」这类无关问题得 0 分，不会作答。调高（如 60）更保守：只认很具体的
+/// 命中，更多问题会落到 AI / 兜底；调低（如 10）更宽：沾一点片段就当命中，
+/// 误答风险随之升高。配置项 `answer_confidence_threshold`（0–100）。
+pub const DEFAULT_CONFIDENCE_THRESHOLD: i64 = 30;
+
+/// 夹到合法区间（0–100）。配置写坏（负数 / 超大）也不会让阈值失效或全放行。
+pub fn clamp_confidence_threshold(v: i64) -> i64 {
+    v.clamp(0, 100)
+}
+
+/// 一次本地问答的决策结果：由纯领域逻辑算好，应用层只按它执行。
+///
+/// 关键约定（问题 2 的底线）：
+/// * [`LocalAnswer::Answered`] 只在**最高分过阈值**时出现，携带的事实答案一定来
+///   自命中的那条知识，不做拼接、不补其他条目；
+/// * [`LocalAnswer::NoMatch`] 表示本地答不上，应用层要么问 AI（AI 增强开着且可用），
+///   要么回 [`AnswerPolicy::FALLBACK_TEXT`]，**绝不**把不相干知识发出去。
+pub enum LocalAnswer {
+    Answered {
+        text: String,
+        /// 命中的前几条知识（供应用层组 AI 上下文；第一条就是答案来源）
+        top: Vec<QaEntry>,
+        /// 第一条的匹配分（追踪 / 报表用，便于解释「为什么算命中」）。
+        score: i64,
+    },
+    NoMatch {
+        /// 本地匹配到的最高分（没到阈值）。0 表示完全没沾边。
+        best_score: i64,
+        /// 匹配表现较弱的条目只用于「猜你想问」建议，不参与回答。
+        suggestions: Vec<String>,
+    },
+}
+
+/// 兜底话术与来源标记的唯一来源。
+pub struct AnswerPolicy;
+
+impl AnswerPolicy {
+    /// 本地 / AI 都没答上来时的固定答复。不编造、不拼知识，超出见识就明说。
+    pub const FALLBACK_TEXT: &'static str =
+        "这个故事，超出本小妖的见识了。本小妖不编——你换个问法，或者去问问人工客服吧。";
+
+    /// 本地知识高置信度命中（AI 只允许润色，事实来自知识库）。
+    pub const SOURCE_KB: &'static str = "kb";
+    /// 未命中知识、由 AI 增强作答。
+    pub const SOURCE_AI: &'static str = "ai";
+    /// 未命中知识且 AI 关着 / 失败，回的固定兜底。
+    pub const SOURCE_FALLBACK: &'static str = "fallback";
+}
+
 /// 关键词匹配领域服务：决定一条问题该由哪条知识回答。
 pub struct MatchingService;
 
 impl MatchingService {
+/// 一条知识对一句提问的匹配分，**归一化到 0–100**。
+///
+/// 打分规则（可解释、可调试）：
+/// * 命中关键词（必须是输入里连续出现的整词）：按「命中最长的那个词」给分，
+///   字数为 L 时得 `40 + 8*(L-2)`，即 2 字 40、3 字 48、5 字 64、9 字及以上
+///   封顶 100——「江郎山门票」这类长词一出现就是强命中；
+/// * 没命中关键词时，才看标准问法与输入的二字片段重合：**至少 3 段、且重合
+///   长度占标准问法 20% 以上**才给分，最高 35 分（比默认阈值 30 略高），
+///   短词 / 通用问法片段（「什么」「怎么」「哪家」……）一律不算。
+///
+/// 这样无关问题（「你们店几点关门」「今天天气怎么样」）拿不到分，
+/// 而「胡柚怎么保存」「江郎山多少钱」这类真问题能稳稳过阈值。
 pub fn score(entry: &QaEntry, input: &str) -> i64 {
-// 关键词命中是强信号（×10 权重），保证压过片段重叠的弱信号
-let mut score: i64 = 0;
-for kw in &entry.k {
-if!kw.is_empty() && input.contains(kw.as_str()) {
-score += 10 * kw.chars().count() as i64;
+let input = input.trim();
+if input.is_empty() {
+return 0;
 }
+// 1) 关键词：取命中的最长词，越长越可信。
+let best_kw_len = entry
+.k
+.iter()
+.filter(|kw| !kw.is_empty() && input.contains(kw.as_str()))
+.map(|kw| kw.chars().count())
+.max()
+.unwrap_or(0);
+if best_kw_len > 0 {
+// 2 字 40 / 3 字 48 / 5 字 64 …… 9 字及以上 100。
+return (40 + 8 * (best_kw_len as i64 - 2)).clamp(40, 100);
 }
-if score == 0 {
-// 弱兜底：问题原文与输入的二字片段重叠，但排除通用问法片段，
-// 避免“火星上有什么好玩的”这类无关问题被硬凑到某个条目上
+// 2) 弱信号：标准问法的二字片段重叠。必须先过「至少 3 段」的硬门槛，
+//    再按占比给分，避免两三个泛用片段就凑成一条「命中」。
 const GENERIC: [&str; 14] = [
 "有什", "什么", "怎么", "哪里", "哪家", "多少", "好玩", "玩的", "可以", "有没",
 "没有", "是什", "妖是", "头？",
 ];
 let qchars: Vec<char> = entry.q.chars().collect();
-let mut overlap = 0;
+if qchars.len() < 2 {
+return 0;
+}
+let mut overlap = 0usize;
 for w in qchars.windows(2) {
 let bigram: String = w.iter().collect();
 if GENERIC.contains(&bigram.as_str()) {
@@ -296,11 +384,18 @@ if input.contains(&bigram) {
 overlap += 1;
 }
 }
-if overlap >= 2 {
-score = overlap as i64;
+let total = qchars.len() - 1;
+if overlap < 3 {
+return 0;
 }
+// 覆盖率（百分比）→ 分：20% 给 35，每多 10% 加 5，封顶 90。
+let pct = overlap * 100 / total.max(1);
+if pct < 20 {
+return 0;
 }
-score
+let mut s = 35 + ((pct - 20) / 10) as i64 * 5;
+s = s.clamp(35, 90);
+s
 }
 
 pub fn top_matches<'a>(entries: &'a [QaEntry], input: &str, n: usize) -> Vec<&'a QaEntry> {
@@ -388,39 +483,191 @@ _ => "钟楼的钟敲过了——独角小妖在此值班。衢州的景点、�
 /// 问答领域服务：纯本地的“匹配 + 人设表达”，不涉及 AI 与存储。
 pub struct QuestionAnsweringService;
 
-pub enum LocalAnswer {
-Answered {
-text: String,
-/// 命中的前几条知识（供应用层组 AI 上下文）
-top: Vec<QaEntry>,
-},
-NoMatch {
-fallback_text: String,
-suggestions: Vec<String>,
-},
-}
-
 impl QuestionAnsweringService {
+/// 本地作答。`threshold` 是置信度阈值（见 [`DEFAULT_CONFIDENCE_THRESHOLD`]）。
+///
+/// 只有**最高分 ≥ 阈值**才回答，且答案只取那一条命中知识的事实原文，
+/// 不拼接、不补充其他条目；低于阈值一律 [`LocalAnswer::NoMatch`]。
 pub fn answer_local(
 entries: &[QaEntry],
 monster_id: &str,
 message: &str,
 wrap_counter: usize,
+threshold: i64,
 ) -> LocalAnswer {
 let monster = monster_by_id(monster_id);
-let top = MatchingService::top_matches(entries, message, 3);
-if top.is_empty() {
+let threshold = clamp_confidence_threshold(threshold);
+let mut scored: Vec<(i64, usize, &QaEntry)> = entries
+.iter()
+.enumerate()
+.map(|(i, e)| (MatchingService::score(e, message), i, e))
+.filter(|(s, _, _)| *s > 0)
+.collect();
+scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+let best_score = scored.first().map(|(s, _, _)| *s).unwrap_or(0);
+let hit = scored.iter().any(|(s, _, _)| *s >= threshold);
+if!hit {
 return LocalAnswer::NoMatch {
-fallback_text: monster.fallback.to_string(),
+best_score,
 suggestions: MatchingService::suggest_questions(entries, message, wrap_counter),
 };
 }
+let top: Vec<QaEntry> = scored
+.iter()
+.take(3)
+.map(|(_, _, e)| (*e).clone())
+.collect();
+// 事实答案固定取最高分那条；人设只负责语气，不改事实。
 let text = PersonaService::wrap(&monster, &top[0].a, wrap_counter);
 LocalAnswer::Answered {
 text,
-top: top.iter().map(|e| (*e).clone()).collect(),
+top,
+score: best_score,
 }
 }
+}
+
+#[cfg(test)]
+mod answer_policy_tests {
+    use super::*;
+
+    fn kb() -> Vec<QaEntry> {
+        vec![
+            QaEntry {
+                k: vec!["胡柚".into(), "柚子".into()],
+                q: "胡柚什么时候买最好？".into(),
+                a: "常山胡柚秋冬上市，后熟之后更好吃。".into(),
+            },
+            QaEntry {
+                k: vec!["江郎山门票".into(), "江郎山多少钱".into()],
+                q: "江郎山门票多少钱？".into(),
+                a: "门票以景区当天公告为准。".into(),
+            },
+            QaEntry {
+                k: vec!["免费".into(), "免费游".into(), "免门票".into()],
+                q: "衢州景区有免门票活动吗？".into(),
+                a: "有过“全球免费游衢州”活动。".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn unrelated_questions_never_answer_from_kb() {
+        let entries = kb();
+        for q in ["你们店几点关门", "今天天气怎么样", "停车方便吗", "有热水吗"] {
+            let got = QuestionAnsweringService::answer_local(
+                &entries,
+                "dujiao",
+                q,
+                0,
+                DEFAULT_CONFIDENCE_THRESHOLD,
+            );
+            assert!(
+                matches!(got, LocalAnswer::NoMatch { .. }),
+                "无关问题「{q}」不该命中知识库"
+            );
+        }
+    }
+
+    #[test]
+    fn real_questions_hit_with_confidence() {
+        let entries = kb();
+        for q in ["胡柚怎么保存", "江郎山门票多少钱", "现在还有免费游吗"] {
+            let got = QuestionAnsweringService::answer_local(
+                &entries,
+                "dujiao",
+                q,
+                0,
+                DEFAULT_CONFIDENCE_THRESHOLD,
+            );
+            match got {
+                LocalAnswer::Answered { score, top, .. } => {
+                    assert!(
+                        score >= DEFAULT_CONFIDENCE_THRESHOLD,
+                        "「{q}」分数 {score} 没过阈值"
+                    );
+                    assert!(!top.is_empty());
+                }
+                LocalAnswer::NoMatch { best_score, .. } => {
+                    panic!("「{q}」应该命中，最高分只有 {best_score}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raising_threshold_turns_hits_into_misses() {
+        let entries = kb();
+        // 强命中：「江郎山门票」这条长关键词（5 字 = 64 分）。
+        let strong = |t: i64| {
+            matches!(
+                QuestionAnsweringService::answer_local(
+                    &entries,
+                    "dujiao",
+                    "江郎山门票多少钱",
+                    0,
+                    t
+                ),
+                LocalAnswer::Answered { .. }
+            )
+        };
+        // 弱命中：「胡柚」2 字关键词 = 40 分；「免费游」3 字关键词 = 48 分。
+        let weak_huyou = |t: i64| {
+            matches!(
+                QuestionAnsweringService::answer_local(&entries, "dujiao", "胡柚怎么保存", 0, t),
+                LocalAnswer::Answered { .. }
+            )
+        };
+        let weak_free = |t: i64| {
+            matches!(
+                QuestionAnsweringService::answer_local(&entries, "dujiao", "现在还有免费游吗", 0, t),
+                LocalAnswer::Answered { .. }
+            )
+        };
+        assert!(
+            strong(0) && strong(DEFAULT_CONFIDENCE_THRESHOLD),
+            "强命中默认应作答"
+        );
+        assert!(
+            weak_huyou(DEFAULT_CONFIDENCE_THRESHOLD) && weak_free(DEFAULT_CONFIDENCE_THRESHOLD),
+            "弱命中默认应作答"
+        );
+        // 阈值 45：64 分仍在，48 分（免费游）也还在，40 分（胡柚）不再作答。
+        assert!(strong(45), "64 分的命中仍应作答");
+        assert!(weak_free(45), "48 分的命中在阈值 45 下仍应作答");
+        assert!(!weak_huyou(45), "阈值 45 后 40 分的命中应判为答不上");
+        // 阈值 50：48 分也出局 —— 这就是「调高更保守」。
+        assert!(!weak_free(50), "阈值 50 后 48 分的命中应判为答不上");
+        // 超出合法区间的配置被夹到 100：与显式 100 行为一致。
+        assert_eq!(weak_huyou(999), weak_huyou(100), "阈值越界应被夹到 100");
+    }
+
+    #[test]
+    fn answer_text_comes_only_from_the_top_hit() {
+        let entries = kb();
+        match QuestionAnsweringService::answer_local(&entries, "dujiao", "江郎山门票多少钱", 0, 30) {
+            LocalAnswer::Answered { top, .. } => {
+                assert_eq!(top[0].q, "江郎山门票多少钱？");
+                // 不拼接：最高分条目的答案就是事实来源。
+                assert!(top[0].a.contains("门票"));
+            }
+            _ => panic!("应命中江郎山门票"),
+        }
+    }
+
+    #[test]
+    fn old_ai_settings_without_threshold_gets_default() {
+        // v0.3.0 之前落盘的配置没有 answer_confidence_threshold 字段，
+        // 反序列化必须补默认值而不是报错 / 变成 0（否则等于关掉阈值，什么都答）。
+        let old = r#"{"base_url":"https://api.openai.com/v1","api_key":"sk-x","model":"m","ai_enabled":false}"#;
+        let settings: AiSettings = serde_json::from_str(old).expect("旧配置应能反序列化");
+        assert_eq!(settings.answer_confidence_threshold, DEFAULT_CONFIDENCE_THRESHOLD);
+        assert!(!settings.ai_enabled);
+        // 有没有阈值字段都不影响其它字段。
+        let full = r#"{"base_url":"u","api_key":"k","model":"m","ai_enabled":true,"answer_confidence_threshold":60}"#;
+        let s2: AiSettings = serde_json::from_str(full).unwrap();
+        assert_eq!(s2.answer_confidence_threshold, 60);
+    }
 }
 
 // ================= 跨上下文 DTO 契约 =================
@@ -449,7 +696,11 @@ pub struct ChatRequest {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ChatResponse {
     pub answer: String,
-    /// "local" | "ai"
+    /// 回答来源（三选一，互斥）：
+    /// * `kb`：本地知识高置信度命中（AI 若启用只做润色，事实来自知识库）；
+    /// * `ai`：本地未命中，由 AI 增强作答；
+    /// * `fallback`：本地未命中且 AI 关着 / 失败，回固定兜底话术（绝不编造）。
+    /// 另有旁路值 `quota`（额度用尽）与 `local`（离线模式本地直答）。
     pub source: String,
     #[serde(default)]
     pub suggestions: Vec<String>,

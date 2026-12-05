@@ -127,6 +127,7 @@ fn wire(tag: &str) -> (String, Arc<TraceStore>, Arc<PlatformAdmin>) {
         api_key: STUB_KEY.to_string(),
         model: STUB_MODEL.to_string(),
         ai_enabled: true,
+        answer_confidence_threshold: sanguai_domain::DEFAULT_CONFIDENCE_THRESHOLD,
     });
     let config: Arc<dyn ConfigRepository> = store.clone();
     // 密码定死成本文件里的 ADMIN_PWD：不读环境变量 / 磁盘上的密码文件，

@@ -559,7 +559,13 @@ impl MerchantApp {
                     );
                     telemetry::track(EventProps::ChatReplyReceived(ChatReplyReceivedProps {
                         role: "shop".to_string(),
-                        source: if r.source == "ai" { "ai".to_string() } else { "local".to_string() },
+                        source: if r.source == "ai" {
+                            "ai".to_string()
+                        } else if r.source == "fallback" {
+                            "fallback".to_string()
+                        } else {
+                            "kb".to_string()
+                        },
                         length: r.answer.chars().count() as u64,
                         latency_ms: t0.elapsed().as_millis() as u64,
                         offline: false,
@@ -605,6 +611,8 @@ impl MerchantApp {
                 "AI增强"
             } else if resp.source == "quota" {
                 "额度提示"
+            } else if resp.source == "fallback" {
+                "未命中·不硬答"
             } else {
                 "本地知识库"
             };
@@ -632,6 +640,16 @@ fn truncate(s: &str, max: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// 回答来源 → 界面上的一句中文（v0.3.0 起服务端发 `kb` / `ai` / `fallback`）。
+fn source_label(source: &str) -> &'static str {
+    match source {
+        "ai" => "AI增强",
+        "fallback" => "未命中·不硬答",
+        "quota" => "额度提示",
+        _ => "本地知识库",
+    }
 }
 
 fn monster_name(id: &str) -> String {
@@ -991,7 +1009,7 @@ impl MerchantApp {
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(if r.source == "ai" { "AI增强" } else { "本地知识库" })
+                            RichText::new(source_label(&r.source))
                                 .size(kit::T_AUX)
                                 .color(kit::C_TEAL),
                         );

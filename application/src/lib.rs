@@ -444,33 +444,55 @@ impl SanGuaiServices {
         let scope = format!("{}:{}:{}", context, shop_id.unwrap_or(""), monster_id);
         let counter = self.next_counter(&scope);
         let monster = monster_by_id(monster_id);
-        let (answer, source, suggestions) =
-            match QuestionAnsweringService::answer_local(entries, monster_id, message, counter) {
-                LocalAnswer::NoMatch {
-                    fallback_text,
-                    suggestions,
-                } => (fallback_text, "local".to_string(), suggestions),
-                LocalAnswer::Answered { text, top } => {
-                    let settings = self.config.ai_settings();
-                    let use_ai = settings.ai_enabled && !settings.api_key.trim().is_empty();
-                    if use_ai {
-                        let ctx = top
-                            .iter()
-                            .map(|e| format!("问：{}\n答：{}", e.q, e.a))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let prompt = format!(
-                            "已知知识（只能依据这些回答）：\n{ctx}\n\n用户问题：{message}\n请依据已知知识回答，不要编造。"
-                        );
-                        match self.ai.complete(monster.system, &prompt) {
-                            Ok(ai_text) => (ai_text, "ai".to_string(), Vec::new()),
-                            Err(_) => (text, "local".to_string(), Vec::new()),
+        let settings = self.config.ai_settings();
+        let use_ai = settings.ai_enabled && !settings.api_key.trim().is_empty();
+        let threshold = clamp_confidence_threshold(settings.answer_confidence_threshold);
+        // 三级问答链（互斥，命中即止）：
+        //   1. 知识库最高分 ≥ 阈值 → 只答那一条事实（source=kb）；
+        //      AI 开着也只许润色，失败就用原文，事实绝不改。
+        //   2. 未达阈值、AI 开着 → 让 AI 直接答（source=ai），
+        //      提示词里**不带任何知识库条目**，避免张冠李戴。
+        //   3. 未达阈值、AI 关着或失败 → 固定兜底话术（source=fallback），
+        //      不拼凑相近知识、不编造。
+        let (answer, source, suggestions) = match QuestionAnsweringService::answer_local(
+            entries, monster_id, message, counter, threshold,
+        ) {
+            LocalAnswer::Answered { text, .. } => {
+                if use_ai {
+                    let prompt = format!(
+                        "用户问题：{message}\n\n请把下面这段回答润色得更口语、更自然，只改语气，不能增加、减少或改动任何事实：\n{text}"
+                    );
+                    match self.ai.complete(monster.system, &prompt) {
+                        Ok(ai_text) if !ai_text.trim().is_empty() => {
+                            (ai_text, AnswerPolicy::SOURCE_KB.to_string(), Vec::new())
                         }
-                    } else {
-                        (text, "local".to_string(), Vec::new())
+                        _ => (text, AnswerPolicy::SOURCE_KB.to_string(), Vec::new()),
                     }
+                } else {
+                    (text, AnswerPolicy::SOURCE_KB.to_string(), Vec::new())
                 }
-            };
+            }
+            LocalAnswer::NoMatch { suggestions, .. } => {
+                if use_ai {
+                    match self.ai.complete(monster.system, message) {
+                        Ok(ai_text) if !ai_text.trim().is_empty() => {
+                            (ai_text, AnswerPolicy::SOURCE_AI.to_string(), Vec::new())
+                        }
+                        _ => (
+                            AnswerPolicy::FALLBACK_TEXT.to_string(),
+                            AnswerPolicy::SOURCE_FALLBACK.to_string(),
+                            Vec::new(),
+                        ),
+                    }
+                } else {
+                    (
+                        AnswerPolicy::FALLBACK_TEXT.to_string(),
+                        AnswerPolicy::SOURCE_FALLBACK.to_string(),
+                        suggestions,
+                    )
+                }
+            }
+        };
         let topic = TopicService::classify(message);
         self.consult.record(ConsultationRecord {
             ts: String::new(), // 时间戳由仓储实现打（领域/应用层不依赖时钟来源）

@@ -42,7 +42,7 @@
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /v1/ping`（旧 `/api/ping`） | 连通性检查 |
-| `POST /api/chat` | `{context: visitor\|shop, shop_id?, monster, message}` → `{answer, source: local\|ai, suggestions}`。逻辑与单机版一致：本地匹配 → 有 AI 配置则 OpenAI 协议增强 → 失败回退本地；回复简短约束保留在人设里 |
+| `POST /api/chat` | `{context: visitor\|shop, shop_id?, monster, message}` → `{answer, source: kb\|ai\|fallback, suggestions}`。三级问答链：命中知识库（分数过阈值）→ `kb`；没命中且开了 AI 增强 → `ai`；没命中且 AI 关着 / 失败 → `fallback`（固定话术，不硬凑知识） |
 | `GET /api/shops` | 店铺公开列表（只给摘要） |
 | `GET /api/shops/{id}` | 一家店的完整数据（商家端维护本店问答用） |
 | `POST /api/shops` | 雇小妖注册，老板的问题生成占位答案 |
@@ -261,8 +261,10 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 - **后台**：总览（服务状态、今日咨询量、Tailscale 地址备忘、Token 设置）、
   AI 配置（base_url / api_key / model + 测试连接，key 只存后台）、店铺列表、
   小妖周报十件事、今日咨询记录。
-- **问答逻辑**：本地关键词匹配（关键词强信号 + 通用片段停用词兜底）→ 人设语气包装
-  （事实与语气分离）→ 可选 AI 增强（只拿命中知识作上下文，不许编造）→ 失败回退本地。
+- **问答逻辑**：打分式关键词匹配（归一化 0–100，可配置信度阈值，默认 30）→ 过阈值才用
+  那一条知识作答（`source=kb`，人设只负责语气，AI 开着也只许润色）→ 没命中时：AI 增强开着
+  就交给 AI（`source=ai`，提示词不带知识库条目）、关着或失败就回固定兜底话术
+  （`source=fallback`）。无关问题拿 0 分，不会被相近知识顶上来。
 
 ## 下载
 
