@@ -1,2 +1,14 @@
 [build]
-rustflags = ["-C", "prefer-dynamic", "-C", "link-args=-Wl,-rpath,$ORIGIN"]
+# 产物必须能整目录拷到别处独立跑，所以 rpath 里要同时写「exe 同目录」和
+# 「exe 同目录的 deps/」：
+#   * $ORIGIN          —— 分发包（dist-linux/<端>/）里 .so 与可执行文件同级；
+#   * $ORIGIN/deps     —— `cargo build` 出来的 target/release/ 里，三层 DDD 的
+#                         .so 与 libstd 这类都在 deps/ 下，不存在则被动态加载器忽略。
+# 以前缺第二条，`target/release/log_probe` 必须靠 LD_LIBRARY_PATH 才能起来
+# （CI 报过 libstd-*.so: cannot open shared object file）。
+rustflags = [
+    "-C",
+    "prefer-dynamic",
+    "-C",
+    "link-args=-Wl,-rpath,$ORIGIN -Wl,-rpath,$ORIGIN/deps",
+]

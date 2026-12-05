@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,8 +31,8 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # 与 Windows 同一套构建方式：workspace 整体构建，prefer-dynamic + rpath $ORIGIN
-      # 由仓库 .cargo/config.toml 统一设置，三层 DDD 库产出 .so 与四个可执行文件配套。
+      # 与 Windows 同一套构建方式：workspace 整体构建，prefer-dynamic + rpath
+      # （$ORIGIN 与 $ORIGIN/deps）由仓库 .cargo/config.toml 统一设置。
       - name: Build release (workspace)
         run: cargo build --release --workspace
 
@@ -51,51 +51,133 @@ jobs:
             cp target/release/*.so "dist-linux/$d/"
             cp "$STD_SO" "dist-linux/$d/"
           done
+          # 让 target/release/ 本身也自包含：libstd 拷到 exe 同目录和 deps/，
+          # 这样把整个 target/release 拷到别处也能直接跑（$ORIGIN 与 $ORIGIN/deps）。
+          cp "$STD_SO" target/release/
+          cp "$STD_SO" target/release/deps/
           find dist-linux -maxdepth 2 -type f | sort
 
-      # 确定性的模型调用明细验证：本地桩模型源，不依赖外网 / 不依赖真 key。
-      # 断言 trace 记录里拿到用户原话、模型思考轨迹、模型名 / 地址打码 / 耗时 /
-      # token / 状态码，以及贯穿的 trace_id。
-      - name: Integration test (model call detail via local stub)
-        timeout-minutes: 25
+      # 硬校验 rpath：**故意不设 LD_LIBRARY_PATH**，直接跑 target/release 下的
+      # 可执行文件，证明 $ORIGIN/deps 那条 rpath 真的写进二进制了。
+      # 以前缺这条，CI 报 libstd-*.so: cannot open shared object file。
+      - name: Binaries start without LD_LIBRARY_PATH (rpath check)
         run: |
-          set -uo pipefail
-          # 不能用 $(…) 包：失败时只会看到「Process completed with exit code 101」，
-          # 拿不到断言原文。直接跑 + tee，原文进日志，再用 PIPESTATUS 判真实退出码。
+          set -euo pipefail
+          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-<未设置>}"
+          readelf -d target/release/log_probe | grep -E 'RPATH|RUNPATH' || true
+          # log_probe 只要求 4 个参数；这里故意不传，它必须打印用法并以 64 退出，
+          # 而不是在动态加载阶段就躺下。
           set +e
-          cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1 | tee /tmp/model_detail_stub.log
-          code=${PIPESTATUS[0]}
+          out="$(env -u LD_LIBRARY_PATH ./target/release/log_probe 2>&1)"
+          code=$?
           set -e
-          if [ "$code" -ne 0 ]; then echo "桩模型调用明细测试失败（退出码 $code），原文见上" >&2; exit 1; fi
-          out="$(cat /tmp/model_detail_stub.log)"
-          grep -q 'stub_model_source_produces_full_model_call_detail' <<<"$out"
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+          printf '%s\n' "$out"
+          if grep -q 'error while loading shared libraries' <<<"$out"; then
+            echo "rpath 没生效：可执行文件仍然找不到共享库（不许靠 LD_LIBRARY_PATH 兜）" >&2
+            exit 1
+          fi
+          if [ "$code" -ne 64 ]; then
+            echo "log_probe 无参数时退出码应为 64（用法错误），实际 $code" >&2
+            exit 1
+          fi
+          echo "==== rpath 校验通过：不设 LD_LIBRARY_PATH 也能正常加载并启动 ===="
 
-      # 故障分段（端侧发起 / 网络传输 / 后台接收 / 模型调用 / 回复渲染）单测。
-      - name: "Unit tests (fault segments / classify_fault)"
-        timeout-minutes: 25
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install PyInstaller (control layer)
         run: |
-          set -uo pipefail
-          set +e
-          cargo test -p sanguai-infrastructure --lib trace::tests -- --test-threads=1 --nocapture 2>&1 | tee /tmp/fault_tests.log
-          code=${PIPESTATUS[0]}
-          set -e
-          if [ "$code" -ne 0 ]; then echo "故障分段单测失败（退出码 $code），原文见上" >&2; exit 1; fi
-          out="$(cat /tmp/fault_tests.log)"
-          for case in classify_ok_when_nothing_failed classify_client_send_for_timeout_and_unreachable \
-            classify_control_route classify_model_key_variants classify_model_limit \
-            classify_model_timeout classify_model_error_for_other_status \
-            classify_render_reply_when_model_answered_but_response_failed \
-            classify_server_store_keeps_hint classify_unknown_when_no_evidence \
-            fault_segments_cover_all_five_stages; do
-            grep -q "$case" <<<"$out" || { echo "追踪用例没出现在输出里：$case" >&2; exit 1; }
+          set -euo pipefail
+          python3 -m pip install --upgrade pip pyinstaller
+          python3 -m py_compile control_layer/main.py
+          python3 control_layer/main.py --selftest
+
+      - name: Build control layer (onefile, no Python required at runtime)
+        run: |
+          set -euo pipefail
+          pyinstaller --onefile --name sanguai-control \
+            --distpath control_layer/dist --workpath control_layer/build \
+            --specpath control_layer control_layer/main.py
+          test -x control_layer/dist/sanguai-control
+          ls -l control_layer/dist/sanguai-control
+          control_layer/dist/sanguai-control --selftest
+          echo "==== 控制层单文件程序自检通过 ===="
+
+      # 打包形态：SanXiaoYao-Linux/ 一个目录 → SanXiaoYao-Linux.tar.gz
+      # 里面三端可执行文件 + 各自 .so、控制层单文件、start.sh、README.txt。
+      - name: Package SanXiaoYao-Linux.tar.gz
+        run: |
+          set -euo pipefail
+          pkg="pkg/SanXiaoYao-Linux"
+          rm -rf pkg SanXiaoYao-Linux.tar.gz
+          mkdir -p "$pkg/control_layer"
+          cp -a dist-linux/visitor dist-linux/merchant dist-linux/server dist-linux/support "$pkg/"
+          cp control_layer/dist/sanguai-control "$pkg/control_layer/"
+          cp control_layer/main.py control_layer/README.md "$pkg/control_layer/"
+          cp scripts/linux-package/start.sh scripts/linux-package/README.txt "$pkg/"
+          cp LICENSE "$pkg/"
+          chmod +x "$pkg/start.sh" "$pkg/control_layer/sanguai-control" \
+            "$pkg/server/sanguai-server" "$pkg/visitor/sanguai-visitor" \
+            "$pkg/merchant/sanguai-merchant" "$pkg/support/sanguai-support"
+          tar -C pkg -czf SanXiaoYao-Linux.tar.gz SanXiaoYao-Linux
+          echo "==== 包头 ===="
+          tar -tzf SanXiaoYao-Linux.tar.gz | head -40
+          echo "==== 包大小 ===="
+          ls -l SanXiaoYao-Linux.tar.gz
+          du -sh pkg/SanXiaoYao-Linux
+
+      # 先上传：自检红了用户也要能拿到包，所以这一步不依赖后面任何一步，
+      # 并且 artifact 上传用 if: always()。
+      - name: Upload SanXiaoYao-Linux artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SanXiaoYao-Linux
+          path: SanXiaoYao-Linux.tar.gz
+          if-no-files-found: error
+
+      # 自证可跑：把**上传用的那个 tar.gz** 解到干净目录，逐项验 rpath、控制层、
+      # 真起后台探 /healthz。
+      - name: Self-test unpacked package (真解压 → ./start.sh --check)
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          tar -xzf SanXiaoYao-Linux.tar.gz -C "$work"
+          cd "$work/SanXiaoYao-Linux"
+          ls -l
+          echo "==== 解压后直接跑 ./start.sh --check（不设 LD_LIBRARY_PATH）===="
+          env -u LD_LIBRARY_PATH ./start.sh --check
+          echo "==== 包解压后可运行：通过 ===="
+
+      # 搬运二进制会不会被改坏：解压后每个可执行文件都单独起一次（界面端在无显示
+      # 环境下会自己打印缺 DISPLAY 后退出，这里只要能加载并执行到 main 就算过）。
+      - name: Self-test each binary from unpacked package
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          tar -xzf SanXiaoYao-Linux.tar.gz -C "$work"
+          cd "$work/SanXiaoYao-Linux"
+          for b in visitor/sanguai-visitor merchant/sanguai-merchant support/sanguai-support; do
+            set +e
+            out="$(env -u LD_LIBRARY_PATH timeout 20 "./$b" </dev/null 2>&1)"
+            code=$?
+            set -e
+            echo "---- $b 退出码 $code ----"
+            printf '%s\n' "$out" | head -20
+            if grep -q 'error while loading shared libraries' <<<"$out"; then
+              echo "$b 起不来：缺共享库" >&2
+              exit 1
+            fi
+            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+              echo "注意：$b 没有在 20 秒内退出（无显示环境下本该快速报错退出），但共享库是齐的"
+            fi
           done
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+          echo "==== 三端可执行文件都能加载启动（共享库齐全）===="
 
       # 与 Windows 同一条「日志全量回传」端到端（用户硬要求：日志必须全部传到后端）。
-      # 真起 server 进程 + 真起 log_probe 进程（与三端同一套 set_upload 调用），
-      # 断言：后台没起时先落本地盘、队列不被吞；后台起来后补传清空、日志真的落到
-      # received-logs.jsonl、后台接口能查、密钥已打码、用户问题与模型返回原文完整。
+      # 真起 server 进程 + 真起 log_probe 进程（与三端同一套 set_upload 调用）。
       - name: Runtime log upload e2e (real server + log_probe process)
         timeout-minutes: 10
         run: |
@@ -110,7 +192,6 @@ jobs:
           }
           trap clean EXIT
 
-          # 系统挑空闲端口，避开固定端口被占。
           port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
           echo "==== 端到端使用端口 $port ===="
 
@@ -124,24 +205,19 @@ jobs:
           export SANXIAOYAO_EVENT_DIR="$probedir/events"
           export SANGUAI_HEADLESS=1
           export SANGUAI_PORT="$port"
-          # 工作区开了 prefer-dynamic，二进制默认按 $ORIGIN 找共享库：
-          # target/release/log_probe 的 $ORIGIN 是 target/release，而 libstd 之类
-          # 实际在 deps/ 下；分发包里的 server 依赖它自己目录里的 .so。
-          # 两处都挂上，两个进程才都能起来（否则报 libstd-*.so 找不到）。
-          export LD_LIBRARY_PATH="$PWD/target/release/deps:$PWD/dist-linux/server${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # 故意不设 LD_LIBRARY_PATH：可执行文件必须靠 rpath 自己找到 .so。
+          unset LD_LIBRARY_PATH || true
 
           # ===== 第一段：后台还没起（断网 / 后台挂了），日志必须落盘不丢 =====
           echo "==== 第一段：后台未起，probe 仍要落盘不丢（应退出码 2） ===="
-          # 直接重定向到文件 + 硬超时（90 秒）：probe 万一下不来，也能先看到它
-          # 打到哪一步再报超时，而不是整步 10 分钟被 run 级超时掐掉、一行原文都没有。
           set +e
-          timeout -k 5 90 "$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "2000" >"$work/probe1.out" 2>&1
+          timeout -k 5 60 "$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "2000" >"$work/probe1.out" 2>&1
           code_down=$?
           set -e
           out_down="$(cat "$work/probe1.out")"
           printf '%s\n' "$out_down"
           if [ "$code_down" -eq 124 ] || [ "$code_down" -eq 137 ]; then
-            echo "probe 第一段 90 秒没退出（卡住了），上面是它退出前已经打出来的进度" >&2
+            echo "probe 第一段 60 秒没退出（卡住了），上面是它退出前已经打出来的进度" >&2
             exit 1
           fi
           if ! grep -q 'local_file_exists=true' <<<"$out_down"; then echo "后台没起时本地 .log 兜底文件没了" >&2; exit 1; fi
@@ -164,7 +240,6 @@ jobs:
           done
           if [ "$ready" -ne 1 ]; then echo "server 30 秒内没起来（端口 $port）" >&2; cat "$work/server.out" >&2; exit 1; fi
 
-          # 同样硬超时：wait_ms 15 秒 + 收尾，给 60 秒足够；卡住就当场把已有输出交出来。
           set +e
           timeout -k 5 60 "$probe" "http://127.0.0.1:$port" "visitor" "sanguai-demo" "15000" >"$work/probe2.out" 2>&1
           code_up=$?
@@ -182,7 +257,6 @@ jobs:
           fi
           echo "==== 断网兜底队列已全部补传清空 ===="
 
-          # 服务端真落盘。
           recvfile="$recv/received-logs.jsonl"
           if [ ! -f "$recvfile" ]; then echo "server 没落盘 received-logs.jsonl" >&2; exit 1; fi
           rows="$(grep -c '[^[:space:]]' "$recvfile" || true)"
@@ -191,17 +265,14 @@ jobs:
             echo "断网那批没有全部补传：收到 $rows 行，至少应有 $((down_lines + 6)) 行" >&2; exit 1
           fi
           text="$(cat "$recv"/*.jsonl)"
-          # 打码：假密钥 / Bearer 明文都不能出现。
           if grep -q 'sk-0123456789abcdef' <<<"$text"; then echo "日志里出现了明文 api_key（没打码）" >&2; exit 1; fi
           if grep -q 'Bearer deadbeefcafe' <<<"$text"; then echo "日志里出现了明文 Bearer 令牌（没打码）" >&2; exit 1; fi
           if ! grep -q '\[secret\]' <<<"$text"; then echo "日志里没有打码占位 [secret]" >&2; exit 1; fi
-          # 原文保留：用户问题与模型返回必须完整。
           if ! grep -q '胡柚怎么保存' <<<"$text"; then echo "日志里丢了用户问题原文" >&2; exit 1; fi
           if ! grep -q '放阴凉处' <<<"$text"; then echo "日志里丢了模型返回原文" >&2; exit 1; fi
           if ! grep -q '模型调用失败：HTTP 401' <<<"$text"; then echo "日志里丢了故障原文（401）" >&2; exit 1; fi
           echo "==== 日志落盘原件检查通过（打码 / 原文 / 故障原文） ===="
 
-          # 后台接口能查（管理员登录 → 按 app / level 筛）。
           login="$(curl -fsS -X POST "http://127.0.0.1:$port/v1/admin/login" \
             -H 'X-App-Token: sanguai-demo' -H 'Content-Type: application/json' \
             -d '{"username":"admin","password":"admin123"}')"
@@ -222,7 +293,6 @@ jobs:
           print(f"==== /v1/admin/logs 查到 {n} 条，error 正文含「模型调用失败」 ====")
           PY
 
-          # 同一条链路：真提问一次，用同一个 trace_id 串起来，再查后台详情。
           tid="e2e-log-chain-$(date +%s%3N)"
           curl -fsS -D "$work/chat.hdr" -o "$work/chat.json" -X POST \
             "http://127.0.0.1:$port/v1/chat" \
@@ -246,39 +316,53 @@ jobs:
           assert rec.get("question"), "详情里没有用户问题原文"
           assert rec.get("client")=="visitor", rec.get("client")
           assert rec.get("fault_stage"), "详情里没有故障分段"
-          # 这条流水线没有配置可用模型源（AI 开关关着 / 来源 key 为空），
-          # 因此必须走本地兜底：answer_source=local 且 model_calls 是空数组。
-          # 「有模型源时明细非空」那条路由同一条流水线的 model_detail_stub 集成测试
-          # 用本地桩模型源确定性验证（不依赖外网 / 不依赖真 key）。
           src=rec.get("answer_source")
           calls=rec.get("model_calls")
           assert src=="local", f"没配模型源时 answer_source 应为 local，实际 {src}"
-          # 空数组必须真的序列化成 `[]`，不能被省略成缺失字段。
           assert isinstance(calls,list) and len(calls)==0, f"没配模型源时 model_calls 应为空数组，实际 {calls}"
           print("==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组 ====")
           PY
 
           echo "==== Linux 日志回传端到端通过（断网落盘 → 补传清空 → 后台可查 → trace 贯穿），环境已清理 ===="
 
-      - name: Upload binaries + shared libs
-        uses: actions/upload-artifact@v4
-        with:
-          name: SanXiaoYao-Linux
-          path: dist-linux/**
-          if-no-files-found: error
-
-      # 只有打 tag 时才打包并挂到 GitHub Release
-      - name: Package release zip
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Integration test (model call detail via local stub)
+        timeout-minutes: 25
         run: |
-          cp LICENSE dist-linux/
-          if [ -f README-WINDOWS-快速开始.md ]; then cp README-WINDOWS-快速开始.md dist-linux/; fi
-          cd dist-linux && zip -r "../SanXiaoYao-Linux-${{ github.ref_name }}.zip" . && cd ..
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1 | tee /tmp/model_detail_stub.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "桩模型调用明细测试失败（退出码 $code），原文见上" >&2; exit 1; fi
+          out="$(cat /tmp/model_detail_stub.log)"
+          grep -q 'stub_model_source_produces_full_model_call_detail' <<<"$out"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
 
+      - name: "Unit tests (fault segments / classify_fault)"
+        timeout-minutes: 25
+        run: |
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-infrastructure --lib trace::tests -- --test-threads=1 --nocapture 2>&1 | tee /tmp/fault_tests.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "故障分段单测失败（退出码 $code），原文见上" >&2; exit 1; fi
+          out="$(cat /tmp/fault_tests.log)"
+          for case in classify_ok_when_nothing_failed classify_client_send_for_timeout_and_unreachable \
+            classify_control_route classify_model_key_variants classify_model_limit \
+            classify_model_timeout classify_model_error_for_other_status \
+            classify_render_reply_when_model_answered_but_response_failed \
+            classify_server_store_keeps_hint classify_unknown_when_no_evidence \
+            fault_segments_cover_all_five_stages; do
+            grep -q "$case" <<<"$out" || { echo "追踪用例没出现在输出里：$case" >&2; exit 1; }
+          done
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+
+      # 只有打 tag 时才挂到 GitHub Release（asset 就是上面那个 tar.gz）
       - name: Publish GitHub Release (Linux asset)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SanXiaoYao-Linux-${{ github.ref_name }}.zip
+          files: SanXiaoYao-Linux.tar.gz
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           name: 三小妖上岗 ${{ github.ref_name }}

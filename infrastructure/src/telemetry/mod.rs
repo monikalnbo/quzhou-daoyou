@@ -26,7 +26,7 @@ pub mod uploader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use event::{EventProps, TelemetryEvent};
@@ -47,6 +47,96 @@ pub const MAX_TRACES: usize = 512;
 /// 待传运行日志的落盘上限（行）。日志量大，上限比追踪高；超出丢最旧的，
 /// 但**先落盘再丢**，且只有发成功才出队，所以「传失败吞日志」不会发生。
 pub const MAX_LOGS: usize = 20000;
+/// 补传路径的硬上限：一次 `upload_once` 不管卡在锁、磁盘还是网络上，
+/// 到这个时间点都必须带着「当前子阶段」返回，不许无限等。
+///
+/// 一个日志批次最坏要 3 秒连接超时 + 20 秒读超时；正常情况下一次唤醒
+/// 发几批就结束，碰不到这个上限。它只为「真卡住了」兜底。
+pub const UPLOAD_HARD_TIMEOUT: Duration = Duration::from_secs(20);
+/// 抢 `logs_in_flight` / `inner` 的上限。以前用 `lock()`：另一个线程在重试
+/// 退避里（几十秒）攥着不放时，这里就死等，看门狗只能一直打同一个 stage。
+pub const LOCK_WAIT: Duration = Duration::from_secs(3);
+/// 补传子阶段（给 `log_probe` 的看门狗看）。`2` 已经不足以区分
+/// 「等锁」和「真在发网络请求」，所以这里细到 2a~2e。
+pub mod probe_stage {
+    /// 还没开始补传。
+    pub const IDLE: u64 = 0;
+    /// 已写完日志，正在取队列长度。
+    pub const COUNT_QUEUE: u64 = 1;
+    /// 在 `upload_once` 里面，但还没进到某个具体子阶段。
+    pub const UPLOAD: u64 = 2;
+    /// 2a：等 `logs_in_flight`（同一时刻只允许一个线程在发日志）。
+    pub const WAIT_LOG_LOCK: u64 = 21;
+    /// 2b：已拿到锁，在 peek 队头 / 读队列文件。
+    pub const PEEK_QUEUE: u64 = 22;
+    /// 2c：即将发 `POST /v1/logs`。
+    pub const SEND_LOGS: u64 = 23;
+    /// 2d：日志已发回，在 `drop_front` 改队列文件。
+    pub const DROP_FRONT: u64 = 24;
+    /// 2e：在处理客户端追踪队列。
+    pub const FLUSH_TRACES: u64 = 25;
+    /// 3：这一拍已经收工，回到循环顶部。
+    pub const DONE: u64 = 3;
+
+    /// 给日志用的文字说明（`log_probe` 直接打印）。
+    pub fn label(s: u64) -> &'static str {
+        match s {
+            IDLE => "idle",
+            COUNT_QUEUE => "count_queue",
+            UPLOAD => "upload_once",
+            WAIT_LOG_LOCK => "wait_log_lock",
+            PEEK_QUEUE => "peek_queue",
+            SEND_LOGS => "send_logs",
+            DROP_FRONT => "drop_front",
+            FLUSH_TRACES => "flush_traces",
+            DONE => "done",
+            _ => "unknown",
+        }
+    }
+}
+
+static PROBE_STAGE: AtomicU64 = AtomicU64::new(probe_stage::IDLE);
+
+/// 设置当前补传子阶段（给 `log_probe` 的看门狗用；产品进程里也只是一次原子写）。
+pub fn set_probe_stage(s: u64) {
+    PROBE_STAGE.store(s, Ordering::Relaxed);
+}
+
+/// 读当前补传子阶段。
+pub fn probe_stage() -> u64 {
+    PROBE_STAGE.load(Ordering::Relaxed)
+}
+
+/// 同 [`probe_stage`]，给验收入口（`log_probe`）用的别名。
+pub fn probe_stage_value() -> u64 {
+    probe_stage()
+}
+
+/// 子阶段的文字说明（`watchdog: stage=23(send_logs)`）。
+pub fn probe_stage_label(s: u64) -> &'static str {
+    probe_stage::label(s)
+}
+
+/// 有上限地拿锁：最多等 `LOCK_WAIT`，拿不到返回 `None`，调用方当场收工。
+///
+/// 用 `try_lock` 轮询而不是平台的 `timed_lock`：后者在 std 里还不稳定，
+/// 而这里只要「不无限等」，3 秒内 60 次轮询的代价可以忽略。
+fn lock_bounded<'a, T>(m: &'a Mutex<T>, limit: Duration) -> Option<MutexGuard<'a, T>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 /// 落盘目录覆盖变量（与 [`sink::DIR_ENV`] 同一个）。
 pub const DIR_ENV: &str = sink::DIR_ENV;
 /// 匿名标识文件名。
@@ -137,6 +227,13 @@ pub struct Telemetry {
     /// B 自己取的那批却一条没发出去——日志就这么静默丢了。
     /// 手动催发（`log_probe` 的 `upload_once`）与后台补传线程正是这样并发的。
     logs_in_flight: Mutex<()>,
+    /// 同一时刻只允许一个线程进 `upload_once`。
+    ///
+    /// 以前没有这道闸：`log_probe` 手动催发与后台补传线程会同时进来，
+    /// 一个拿着 `logs_in_flight` 发网络请求（最坏 23 秒），另一个在 `lock()`
+    /// 上死等到它结束——看门狗只能反复打 `stage=2`，分不清是等锁还是卡网络。
+    /// 现在拿不到就立刻返回（`upload_busy`），等的那一方不用陪跑。
+    upload_gate: Mutex<()>,
 }
 
 static GLOBAL: OnceLock<Arc<Telemetry>> = OnceLock::new();
@@ -252,6 +349,7 @@ impl Telemetry {
             notify_rx: Mutex::new(Some(rx)),
             shutdown_flag: AtomicU64::new(0),
             logs_in_flight: Mutex::new(()),
+            upload_gate: Mutex::new(()),
         });
         // 启动阶段的日志（`applog::init` 早于埋点初始化）在这里补进待传队列：
         // 攒着是为了「后台也能看到刚启动这几行」，不是为了丢。
@@ -514,16 +612,60 @@ impl Telemetry {
     }
 
     /// 把缓冲里的事件发一次（阻塞；上报线程也走这里）。
+    ///
+    /// 三道闸保证它**一定会返回**：
+    /// 1. `upload_gate`：同一时刻只有一个线程在里面，后来者见 [`Self::upload_busy`]
+    ///    立刻返回（不排队等）；
+    /// 2. 内部所有 `lock()` 都换成 [`lock_bounded`]，最多等 [`LOCK_WAIT`]；
+    /// 3. 网络请求本身有 ureq 的 3 秒连接 / 20 秒读超时，整轮不超过
+    ///    [`UPLOAD_HARD_TIMEOUT`]，超过就带着当前子阶段收工。
     pub fn upload_once(&self, retries: bool) {
+        let Ok(_gate) = self.upload_gate.try_lock() else {
+            // 另一个线程正在补传：这一拍直接让给它，日志都在磁盘上，不会丢。
+            return;
+        };
+        let started = Instant::now();
+        set_probe_stage(probe_stage::UPLOAD);
         // 追踪与事件是两个开关：事件关着也要把追踪队列补传掉。
-        let trace_cfg = self.inner.lock().map(|g| g.trace_upload.clone()).ok();
-        if let Some(cfg) = &trace_cfg {
+        let trace_cfg = lock_bounded(&self.inner, LOCK_WAIT).map(|g| g.trace_upload.clone());
+        if let Some(cfg) = trace_cfg {
             if cfg.enabled {
-                self.flush_traces(cfg, retries);
-                self.flush_logs(cfg, retries);
+                set_probe_stage(probe_stage::FLUSH_TRACES);
+                self.flush_traces_bounded(cfg, retries, started);
+                if started.elapsed() < UPLOAD_HARD_TIMEOUT {
+                    self.flush_logs_inner(cfg, retries, started);
+                }
             }
         }
-        self.flush_event_buffer(retries);
+        if started.elapsed() < UPLOAD_HARD_TIMEOUT {
+            self.flush_event_buffer(retries);
+        }
+        set_probe_stage(probe_stage::DONE);
+    }
+
+    /// 上一拍的补传是不是还没结束（`log_probe` 用它在看门狗里说人话）。
+    pub fn upload_busy(&self) -> bool {
+        self.upload_gate.try_lock().is_err()
+    }
+
+    /// 追踪补传带着硬上限：到点就停手，剩下的留在磁盘队列里下一拍继续。
+    fn flush_traces_bounded(&self, cfg: &UploadConfig, retries: bool, started: Instant) {
+        loop {
+            if started.elapsed() >= UPLOAD_HARD_TIMEOUT {
+                crate::applog::warn(
+                    "追踪",
+                    format!(
+                        "补传超过 {}s 硬上限，已停在子阶段 {}，剩余留队下一拍",
+                        UPLOAD_HARD_TIMEOUT.as_secs(),
+                        probe_stage::label(probe_stage())
+                    ),
+                );
+                return;
+            }
+            if !self.flush_one_trace(cfg, retries) {
+                return;
+            }
+        }
     }
 
     /// 只发事件缓冲（不含运行日志 / 追踪队列）。
@@ -594,33 +736,43 @@ impl Telemetry {
     /// 剩下的留在队列里等下一拍（失败的那条退回队尾，不丢）。
     fn flush_traces(&self, cfg: &UploadConfig, retries: bool) {
         loop {
-            let Some(line) = self.take_trace_line() else {
-                return;
-            };
-            let mut trace: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(e) => {
-                    // 解析不了的坏行丢掉，避免永远卡在队头；接着发下一条。
-                    crate::applog::warn("追踪", format!("客户端追踪队列坏行已跳过：{e}"));
-                    continue;
-                }
-            };
-            if let Some(obj) = trace.as_object_mut() {
-                let t = now_ms();
-                obj.insert("transfer_ms".to_string(), serde_json::json!(t));
-            }
-            // 单条追踪补传：重试窗口内用同一个 trace_id 重发，服务端幂等去重。
-            let res = if retries {
-                send_trace_with_retry(cfg, &trace, std::thread::sleep)
-            } else {
-                uploader::send_batch_with_trace(cfg, &[], Some(&trace))
-            };
-            if let Err(e) = res {
-                let _ = self.trace_queue_push(&line);
-                crate::applog::warn("追踪", format!("客户端追踪补传失败，已留队：{e}"));
+            if !self.flush_one_trace(cfg, retries) {
                 return;
             }
         }
+    }
+
+    /// 发一条追踪。返回 `true` = 队列估计还有，调用方可以继续；`false` = 停手
+    /// （队列空了 / 发失败已留队 / 队列被别的线程占着）。
+    fn flush_one_trace(&self, cfg: &UploadConfig, retries: bool) -> bool {
+        set_probe_stage(probe_stage::FLUSH_TRACES);
+        let Some(line) = self.take_trace_line() else {
+            return false;
+        };
+        let mut trace: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                // 解析不了的坏行丢掉，避免永远卡在队头；接着发下一条。
+                crate::applog::warn("追踪", format!("客户端追踪队列坏行已跳过：{e}"));
+                return true;
+            }
+        };
+        if let Some(obj) = trace.as_object_mut() {
+            let t = now_ms();
+            obj.insert("transfer_ms".to_string(), serde_json::json!(t));
+        }
+        // 单条追踪补传：重试窗口内用同一个 trace_id 重发，服务端幂等去重。
+        let res = if retries {
+            send_trace_with_retry(cfg, &trace, std::thread::sleep)
+        } else {
+            uploader::send_batch_with_trace(cfg, &[], Some(&trace))
+        };
+        if let Err(e) = res {
+            let _ = self.trace_queue_push(&line);
+            crate::applog::warn("追踪", format!("客户端追踪补传失败，已留队：{e}"));
+            return false;
+        }
+        true
     }
 
     /// 补传运行日志：按批发，**发成功才从磁盘队列移走**（顺序不乱、一条不丢）。
@@ -633,17 +785,42 @@ impl Telemetry {
     /// * `drop_front` 先 Compact 再 rename，**写不进去就不移**——宁可下一拍
     ///   重复发一次（服务端能容忍重复），也不能在「发送成功、落盘失败」的
     ///   窗口里把日志从磁盘上抹掉。
-    fn flush_logs(&self, cfg: &UploadConfig, retries: bool) {
+    /// 带一个整体的开始时间：手动催发时从 `upload_once` 进入那一刻算，
+    /// 后台线程则从这一拍自己开始算。
+    fn flush_logs_inner(&self, cfg: &UploadConfig, retries: bool, started: Instant) {
         // 手动催发与后台补传线程会同时进来：整段「peek → 发送 → drop_front」
         // 必须串行，否则一个线程的 drop_front 会把另一个线程还没发出去的那批
-        // 从队头抹掉（见 `logs_in_flight` 字段注释）。锁中毒就放弃这一轮，
-        // 比带着坏状态动队列安全。
-        let Ok(_only_one) = self.logs_in_flight.lock() else {
+        // 从队头抹掉（见 `logs_in_flight` 字段注释）。
+        // 以前用 `lock()` 无上限地等；对端在重试退避里要几十秒，这边就死等，
+        // 看门狗只能反复打同一个 stage。现在最多等 [`LOCK_WAIT`]，拿不到就让这一拍。
+        set_probe_stage(probe_stage::WAIT_LOG_LOCK);
+        let Some(_only_one) = lock_bounded(&self.logs_in_flight, LOCK_WAIT) else {
+            crate::applog::warn(
+                "日志上报",
+                format!(
+                    "日志补传锁被占超过 {}s，这一拍跳过（日志都在磁盘上）",
+                    LOCK_WAIT.as_secs()
+                ),
+            );
             return;
         };
         loop {
+            if started.elapsed() >= UPLOAD_HARD_TIMEOUT {
+                crate::applog::warn(
+                    "日志上报",
+                    format!(
+                        "补传超过 {}s 硬上限，已停在子阶段 {}，剩余留队下一拍",
+                        UPLOAD_HARD_TIMEOUT.as_secs(),
+                        probe_stage::label(probe_stage())
+                    ),
+                );
+                return;
+            }
+            set_probe_stage(probe_stage::PEEK_QUEUE);
             let batch = {
-                let Ok(g) = self.inner.lock() else { return };
+                let Some(g) = lock_bounded(&self.inner, LOCK_WAIT) else {
+                    return;
+                };
                 let lines = g.log_queue.peek(cfg.max_batch);
                 if lines.is_empty() {
                     return;
@@ -656,12 +833,14 @@ impl Telemetry {
                 .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
                 .collect();
             if rows.is_empty() {
+                set_probe_stage(probe_stage::DROP_FRONT);
                 if !self.drop_log_front(total) {
                     return;
                 }
                 crate::applog::warn("日志上报", "运行日志队列里全是无法解析的行，已跳过");
                 continue;
             }
+            set_probe_stage(probe_stage::SEND_LOGS);
             let res = if retries {
                 send_logs_with_retry(cfg, &rows, std::thread::sleep)
             } else {
@@ -677,6 +856,7 @@ impl Telemetry {
                 return;
             }
             // 发成功：只移走真正发出去的那些行（坏行也一并移走，避免永远卡队头）。
+            set_probe_stage(probe_stage::DROP_FRONT);
             if !self.drop_log_front(total) {
                 // 服务端已收下，但本地队列没改掉（磁盘满 / 权限）：下一拍会重发
                 // 这一批。重复好过丢——后台按行内容去重是幂等的。

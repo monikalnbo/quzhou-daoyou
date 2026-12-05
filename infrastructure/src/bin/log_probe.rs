@@ -63,23 +63,30 @@ fn main() {
     );
 
     // 看门狗：主线程若卡在某个锁 / IO 上，整条 CI 步骤只能干等 run 级超时，
-    // 看不到卡在哪。起一个旁路线程，每 5 秒打一行「还在哪一步」；正常退出时
-    // 主线程拿到 0 直接 `_exit`，旁路线程不会拖住进程。
-    use std::sync::atomic::{AtomicU64, Ordering};
+    // 看不到卡在哪。起一个旁路线程，每 2 秒打一行「还在哪一步」——
+    // 阶段号细到 2a/2b/2c/2d/2e（等锁 / 读队列 / 发日志 / 改队列 / 补追踪），
+    // 再卡一次能一眼看出停在哪个子阶段。正常退出时主线程直接 `_exit`，
+    // 旁路线程不会拖住进程。
+    use sanguai_infrastructure::telemetry::{
+        probe_stage, probe_stage_label, probe_stage_value, set_probe_stage,
+    };
 
-    let stage = std::sync::Arc::new(AtomicU64::new(0));
     {
-        let stage = stage.clone();
         let t0 = Instant::now();
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let s = stage.load(Ordering::Relaxed);
-            println!("watchdog: stage={s} elapsed_ms={}", t0.elapsed().as_millis());
+            std::thread::sleep(Duration::from_secs(2));
+            let s = probe_stage_value();
+            println!(
+                "watchdog: stage={s}({}) busy={} elapsed_ms={}",
+                probe_stage_label(s),
+                tel.upload_busy(),
+                t0.elapsed().as_millis()
+            );
             let _ = std::io::Write::flush(&mut std::io::stdout());
         });
     }
 
-    stage.store(1, Ordering::Relaxed); // 1 = 写完三条日志，取队列长度
+    set_probe_stage(probe_stage::COUNT_QUEUE);
     let queue_before = tel.pending_logs_len();
     println!("queue_before={queue_before}");
     println!("app={app}");
@@ -103,9 +110,8 @@ fn main() {
         // 补传线程 30 秒一拍，这里主动催一次，让 CI 不用真等半分钟。
         // 单次发送、不在循环里指数退避重试：后台真没起来时 retries=true 会在
         // 这里睡满 1+2+4+8 秒，把 CI 的等待窗口整个吃掉，还没法每 300ms 看队列。
-        stage.store(2, Ordering::Relaxed); // 2 = 在 upload_once
         tel.upload_once(false);
-        stage.store(3, Ordering::Relaxed); // 3 = 回到循环顶部
+        set_probe_stage(probe_stage::DONE);
         attempts += 1;
         let sent = tel.logs_sent_total();
         if sent == last_sent {
