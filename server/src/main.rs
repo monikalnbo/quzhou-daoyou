@@ -16,7 +16,8 @@ use sanguai_application::SanGuaiServices;
 use sanguai_domain::*;
 use sanguai_infrastructure::openai::{call_chat_completion, OpenAiGateway};
 use sanguai_infrastructure::platform_admin::{
-    AuditEntry as AdminAuditEntry, EndpointConfig, ModelSource, PersonaConfig, PlatformAdmin,
+    default_control_layer_base, AuditEntry as AdminAuditEntry, EndpointConfig, ModelSource,
+    PersonaConfig, PlatformAdmin,
     RoutingConfig,
 };
 use sanguai_infrastructure::sled_store::SledPlatformStore;
@@ -695,6 +696,11 @@ impl eframe::App for AdminApp {
                     .rounding(egui::Rounding::same(10.0));
                     if ui.add_sized([152.0, 38.0], btn).clicked() {
                         self.view = view;
+                        // 进「集中端点」时从后台重新读一次，页面永远显示已保存的配置，
+                        // 而不是上次界面上没保存的残留。
+                        if view == View::Endpoints {
+                            self.endpoints = self.admin.endpoints();
+                        }
                     }
                     ui.add_space(4.0);
                 }
@@ -1125,7 +1131,9 @@ impl AdminApp {
             ui.checkbox(&mut ep.control_layer_enabled, "启用 Python 控制层（模型调用 / 限流 / 统计交给它）");
             ui.checkbox(&mut ep.control_layer_autostart, "启动时自动拉起控制层进程");
             kit::form_label(ui, "控制层地址");
-            kit::form_input(ui, &mut ep.control_layer_base, "http://127.0.0.1:8650", fw);
+            // 默认地址同时作为绑定值：hint 只是占位，不进状态，用户不改直接保存会撞校验。
+            let default_base = default_control_layer_base();
+            kit::form_input(ui, &mut ep.control_layer_base, &default_base, fw);
             if kit::primary_button(ui, "保存端点", kit::C_TEAL).clicked() {
                 self.do_save_endpoints();
             }

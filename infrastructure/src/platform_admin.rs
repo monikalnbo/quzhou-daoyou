@@ -207,6 +207,15 @@ pub struct PersonaConfig {
     pub enabled: bool,
 }
 
+/// 控制层默认地址（与控制层 / start.sh 的默认端口 8650 一致）。
+///
+/// 唯一来源：首次播种的端点配置、老配置迁移、后台「集中端点」页的预填值都用它。
+/// 以前界面把地址放在输入框的 hint 里，值其实是空字符串，用户不改直接保存就被
+/// 「启用控制层时必须填写控制层地址」拦下——预填值和保存校验必须是同一份状态。
+pub fn default_control_layer_base() -> String {
+    "http://127.0.0.1:8650".to_string()
+}
+
 /// 集中端点配置：四处客户端 + 控制层，全部由后台一处改。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct EndpointConfig {
@@ -331,7 +340,7 @@ impl AdminConfig {
             support_base: format!("http://127.0.0.1:{port}"),
             merchant_base: format!("http://127.0.0.1:{port}"),
             visitor_base: format!("http://127.0.0.1:{port}"),
-            control_layer_base: String::new(),
+            control_layer_base: default_control_layer_base(),
             control_layer_enabled: false,
             control_layer_autostart: false,
         };
@@ -390,6 +399,11 @@ impl PlatformAdmin {
             .unwrap_or_else(|| Self::seed_with_password(seed_password.clone().unwrap_or_else(demo_password)));
         if cfg.password_hash.is_empty() {
             cfg.password_hash = hash_password(&seed_password.unwrap_or_else(demo_password));
+        }
+        // 老配置里控制层地址可能是空串（那时界面只把默认地址画在 hint 里）。
+        // 读盘时补成默认地址，否则用户一启用控制层就撞校验。
+        if cfg.endpoints.control_layer_base.trim().is_empty() {
+            cfg.endpoints.control_layer_base = default_control_layer_base();
         }
         let store = Arc::new(Self {
             inner: Mutex::new(AdminInner {
@@ -705,7 +719,7 @@ impl PlatformAdmin {
         Ok(self.personas())
     }
 
-    pub fn set_endpoints(&self, actor: &str, endpoints: EndpointConfig) -> Result<EndpointConfig, ApiError> {
+    pub fn set_endpoints(&self, actor: &str, mut endpoints: EndpointConfig) -> Result<EndpointConfig, ApiError> {
         for (name, value) in [
             ("api_base", &endpoints.api_base),
             ("support_base", &endpoints.support_base),
@@ -719,8 +733,10 @@ impl PlatformAdmin {
                 ));
             }
         }
+        // 控制层地址两边空白去掉再存：界面回显与探测都按存下来的值走。
+        endpoints.control_layer_base = endpoints.control_layer_base.trim().to_string();
         if endpoints.control_layer_enabled {
-            let base = endpoints.control_layer_base.trim();
+            let base = endpoints.control_layer_base.as_str();
             if !(base.starts_with("http://") || base.starts_with("https://")) {
                 return Err(ApiError::bad_request(
                     code::BAD_REQUEST,
@@ -1026,6 +1042,58 @@ mod tests {
             ..list[0].clone()
         });
         assert!(a.save_sources("admin", round).is_err());
+    }
+
+    #[test]
+    fn endpoints_seed_fills_default_control_base() {
+        let a = admin();
+        assert_eq!(a.endpoints().control_layer_base, default_control_layer_base());
+    }
+
+    #[test]
+    fn endpoints_untouched_save_succeeds_and_roundtrips() {
+        // 界面打开时拿到的就是已保存的配置；用户只勾「启用控制层」不改地址，
+        // 直接保存必须成功（预填值与保存校验是同一份状态）。
+        let a = admin();
+        let mut ep = a.endpoints();
+        assert_eq!(ep.control_layer_base, "http://127.0.0.1:8650");
+        ep.control_layer_enabled = true;
+        let saved = a.set_endpoints("admin", ep.clone()).unwrap();
+        assert!(saved.control_layer_enabled);
+        assert_eq!(saved.control_layer_base, "http://127.0.0.1:8650");
+        assert_eq!(a.endpoints(), saved);
+    }
+
+    #[test]
+    fn endpoints_disabled_keeps_custom_base() {
+        // 控制层关着时允许留空或自定义地址，不能被默认值覆盖。
+        let a = admin();
+        let mut ep = a.endpoints();
+        ep.control_layer_base = "  http://10.0.0.5:8651  ".to_string();
+        let saved = a.set_endpoints("admin", ep).unwrap();
+        assert_eq!(saved.control_layer_base, "http://10.0.0.5:8651");
+    }
+
+    #[test]
+    fn open_migrates_empty_control_base() {
+        // 老配置里控制层地址是空串：读盘后补默认值，否则一启用就撞校验。
+        let dir = std::env::temp_dir().join(format!(
+            "sanguai-admin-migrate-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut old = AdminConfig::seed();
+        old.endpoints.control_layer_base = String::new();
+        {
+            let db = sled::open(&dir).unwrap();
+            db.insert("admin_config", serde_json::to_vec(&old).unwrap()).unwrap();
+            db.flush().unwrap();
+        }
+        let a = PlatformAdmin::open(dir.clone(), Some("admin123".to_string()));
+        assert_eq!(a.endpoints().control_layer_base, default_control_layer_base());
+        drop(a);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
