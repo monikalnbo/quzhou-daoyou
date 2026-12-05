@@ -228,13 +228,15 @@ impl Kiosk {
 
                 for row in kiosk_input::rows_for(Layer::Alpha) {
                     ui.horizontal(|ui| {
-                        // 同 main.rs：键宽先扣掉行间距（`GAP * 0.5`），10 个键
-                        // 刚好铺满一行。直接 `row_w / n` 每行会多出 9 个间距，
-                        // 最后一列被挤出面板右侧 —— 点击时按的是「上一帧布局」
-                        // 算出的中心点，两份布局一有位移就会点到隔壁键上。
+                        // 键宽按 main.rs:964-966 的公式：`(row_w - gap*(n-1))/n`。
+                        // 再留 1px 余量：egui 的 `item_spacing.x` 是 8、比 `gap*0.5=3`
+                        // 大，10 个键 + 9 个间距 = 9*8 + 10*w 会比 row_w 宽
+                        // （CI 47556217047 实测 p 键右沿 1313 > 1280）。
+                        // 生产里 Button 是按 `min_size` 排版、行会被裁，测试要的是
+                        // 「每个键的中心点都点得到」，所以这里让整行明确窄 1px。
                         let gap = kiosk_input::GAP * 0.5;
                         let n = row.len() as f32;
-                        let w = (row_w - gap * (n - 1.0)) / n;
+                        let w = ((row_w - gap * (n - 1.0)) / n - 1.0).max(24.0);
                         for k in row {
                             if let AskKey::Char(c) = k {
                                 let b = ui.add(
