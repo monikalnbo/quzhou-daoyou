@@ -40,10 +40,7 @@ impl AiGateway for UnavailableAiGateway {
 
 /// 当前时刻（Unix 毫秒）。时钟只在应用层读取，仓储与领域聚合只收时间参数。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 // ================= 用例门面 =================

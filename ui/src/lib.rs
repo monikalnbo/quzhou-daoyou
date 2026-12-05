@@ -1457,7 +1457,7 @@ pub fn chat_compose(
     action
 }
 
-fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage) {
+pub fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage) {
     // 气泡最多占阅读栏的 68%，长句自己折行；上下行距统一 SP3。
     let max_w = (ui.available_width() * 0.68).max(200.0);
     let bubble_shadow = egui::epaint::Shadow {
@@ -1538,6 +1538,19 @@ fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage)
         }
     }
     ui.add_space(SP3);
+}
+
+/// 气泡上方的说话人标签（人工客服坐席等场景在气泡外单独标人）。
+pub fn msg_label(ui: &mut egui::Ui, who: &str, mine: bool) {
+    let align = if mine {
+        egui::Align::RIGHT
+    } else {
+        egui::Align::LEFT
+    };
+    ui.with_layout(egui::Layout::top_down(align), |ui| {
+        ui.set_max_width(ui.available_width() * 0.68);
+        ui.label(RichText::new(who).size(11.0).color(C_GREY));
+    });
 }
 
 /// 渲染完整聊天区（消息流 + 推荐 chips + 快捷 chips + 输入行），返回用户动作。

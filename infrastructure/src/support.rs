@@ -266,10 +266,7 @@ struct SupportInner {
 pub const TOKEN_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 fn new_token() -> String {

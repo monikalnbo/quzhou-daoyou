@@ -622,10 +622,7 @@ fn monster_name(id: &str) -> String {
 
 /// UTC 毫秒（漏斗事件的 props.ts）。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 impl eframe::App for MerchantApp {

@@ -845,10 +845,7 @@ fn record_store_fault(ctx: &crate::trace::TraceCtx, err: &str) {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 /// 旧接口，保持 `Vec<WeeklyItem>` 响应形状；支持可选的店铺 / 天窗过滤。

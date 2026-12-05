@@ -47,13 +47,6 @@ impl OfflineStore {
         })
     }
 
-    fn now_ms() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    }
-
     fn day_of(at_ms: i64) -> String {
         chrono::Local
             .timestamp_millis_opt(at_ms)
@@ -143,7 +136,7 @@ impl SessionRepository for OfflineStore {
         if monster_by_id(&monster).id != monster {
             return Err(StoreError::invalid(format!("未知小妖：{monster}")));
         }
-        let now = Self::now_ms();
+        let now = sanguai_domain::now_ms();
         let day = Self::day_of(now);
         let mut list = self.sessions.lock().unwrap();
         if let Some(s) = list.iter_mut().find(|s| {
@@ -188,7 +181,7 @@ impl SessionRepository for OfflineStore {
         if !monster.trim().is_empty() {
             s.monster = monster.trim().to_string();
         }
-        s.last_active_ms = Self::now_ms();
+        s.last_active_ms = sanguai_domain::now_ms();
         s.turn_count += 1;
         Ok(s.clone())
     }
@@ -236,7 +229,7 @@ impl SessionRepository for OfflineStore {
 
 impl DeviceRepository for OfflineStore {
     fn upsert(&self, reg: &DeviceRegistration) -> Result<DeviceProfile, StoreError> {
-        let now = Self::now_ms();
+        let now = sanguai_domain::now_ms();
         let device_id = if reg.device_id.trim().is_empty() {
             new_id("dev")
         } else {

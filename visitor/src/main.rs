@@ -355,10 +355,7 @@ fn now_secs() -> f64 {
 
 /// UTC 毫秒（漏斗事件的 props.ts，与服务端补记的时间同一基准）。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 impl VisitorApp {

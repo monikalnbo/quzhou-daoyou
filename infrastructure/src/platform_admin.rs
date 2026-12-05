@@ -26,10 +26,7 @@ pub const ADMIN_TOKEN_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 pub const AUDIT_CAP: usize = 500;
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 /// 打码：保留前 3 位与后 4 位，中间固定 `****`。空 key 返回空串。
@@ -227,7 +224,10 @@ pub struct EndpointConfig {
     pub control_layer_base: String,
     #[serde(default)]
     pub control_layer_enabled: bool,
-    /// 是否由后台自动拉起控制层进程
+    /// 是否由后台自动拉起控制层进程。
+    ///
+    /// 保留字段只为兼容旧配置；后台**没有**实现自动拉起（生产代码里没有
+    /// `Command::new`），界面上也不再展示这个开关，避免"勾了却不生效"的空承诺。
     #[serde(default)]
     pub control_layer_autostart: bool,
 }
