@@ -1,5 +1,24 @@
 # 更新日志
 
+## v0.5.1（2026-12-06）
+
+修 v0.5.0 里 B 版分发包的**功能回退**，并把 Release 资产改成英文名：
+
+- **B 版 zip 不再缺东西**：v0.5.0 的 B 包只有 26 个条目，漏掉了 `README.md`、
+  `assets/`（三只小妖的动画帧与源视频）、`control_layer/`、`docs/`、`scripts/`、
+  `resource-manifest.txt`、`server/data/`（A 版和 v0.4.3 都有，共 103 个条目）。
+  这一版让 `build-windows-b.yml` 与 A 版走同一套资源暂存流程，并加文件数下限断言；
+  打包时现场下载控制层 artifact、跑一次 `--selftest` 再进包。
+  B 版省的仍然只是**输入法引擎**（`rime.dll` + 内嵌词库 + `rime_probe.exe`）。
+- **Release 资产改 ASCII 名**：`SanXiaoYao-Windows-A-embedded-ime-v<版本>.zip` /
+  `SanXiaoYao-Windows-B-system-ime-v<版本>.zip`。GitHub 发布页会把资产名里的中文
+  替换成 `-`（v0.5.0 实际落成 `SanXiaoYao-Windows-A-.-v0.5.0.zip`），
+  用户按文档里的名字找不到文件。Actions artifact 名保留中文、不变。
+- `change_page` 的语义按 librime 头文件修正（第二参是 `Bool backward`，不是页数差），
+  自检里补了「翻到第二页再翻回第一页」；`rime_probe.exe` 不再被误判为「弹黑窗的 GUI 包」；
+  Linux 打包脚本不再用 `tar | head`（pipefail 下会以 2 退出）。
+- 版本号 0.5.1 全量对齐（各 crate、`Cargo.lock`、`control_layer/main.py VERSION`、README）。
+
 ## v0.5.0（2026-12-05）
 
 游客端做成**两个可交付版本**，同一份 `main`，靠 Cargo 特性开关 + 两份独立的

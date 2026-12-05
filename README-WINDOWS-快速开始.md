@@ -8,11 +8,11 @@
 ## 第 1 步：从 GitHub Release 下载安装包
 
 1. 用浏览器打开发布页：`https://github.com/monikalnbo/quzhou-daoyou/releases`。
-2. 选最上面那个版本（标题形如 `三小妖上岗 v0.5.0`，版本号比这里写的更新就用新的）。
+2. 选最上面那个版本（标题形如 `三小妖上岗 v0.5.1`，版本号比这里写的更新就用新的）。
 3. 在页面下方 **Assets** 里按需要挑**一个** Windows 包下载：
-   - `SanXiaoYao-Windows-A-内嵌输入法-v<版本号>.zip`（**A 版**，推荐）：
+   - `SanXiaoYao-Windows-A-embedded-ime-v<版本号>.zip`（**A 版**，推荐）：
      包里自带拼音输入法引擎，**电脑什么都不用装**，游客就能打中文（整句、候选、翻页）。
-   - `SanXiaoYao-Windows-B-仅系统输入法-v<版本号>.zip`（**B 版**，省体积）：不带输入法引擎。
+   - `SanXiaoYao-Windows-B-system-ime-v<版本号>.zip`（**B 版**，省体积）：不带输入法引擎。
      中文完全靠电脑系统的中文输入法（Windows 自带的微软拼音即可）；
      **如果这台电脑没装任何中文输入法，B 版打不出中文**，只能打字母和数字。
    - 文件名里的版本号跟着发布走，以页面上的实际名字为准。
@@ -23,10 +23,14 @@
 > 页面最下面 **Artifacts** → `SanXiaoYao-Windows-A-内嵌输入法` /
 > `SanXiaoYao-Windows-B-仅系统输入法`。
 
+> 说明：Actions 的 artifact 名字带中文（`A-内嵌输入法` / `B-仅系统输入法`），
+> Release 里的 zip 文件名用英文（`A-embedded-ime` / `B-system-ime`）——GitHub 发布页会把
+> 中文文件名改成 `-`，英文名下载时才对得上。两种名字指的是同一个包。
+
 ## 第 2 步：解压
 
-1. 找到下载好的 Windows 包（`SanXiaoYao-Windows-A-内嵌输入法-….zip` 或
-   `SanXiaoYao-Windows-B-仅系统输入法-….zip`，一般在「下载」文件夹里）。
+1. 找到下载好的 Windows 包（`SanXiaoYao-Windows-A-embedded-ime-….zip` 或
+   `SanXiaoYao-Windows-B-system-ime-….zip`，一般在「下载」文件夹里）。
 2. 右键它，选 **全部解压缩…**（不要直接双击进压缩包再拖单个文件）。
 3. 解压到一个**全英文、没有空格的路径**，例如 `D:\sanxiaoyao`。
 4. 不要放在 `C:\Program Files` 下面，也不要放在网络盘或 OneDrive 同步目录里。

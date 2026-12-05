@@ -104,7 +104,10 @@ DDD 每一层各是一个 Rust `dylib`：`sanguai_domain.dll`、`sanguai_applica
 Windows 产物分**两个版本**，各自的 artifact 名字一眼可分：
 `SanXiaoYao-Windows-A-内嵌输入法`（自带拼音引擎，主机什么都不用装也能打中文）与
 `SanXiaoYao-Windows-B-仅系统输入法`（不打包引擎，中文靠主机自带输入法；
-主机没装中文输入法就打不出中文）。两个 artifact 解压后结构相同，
+主机没装中文输入法就打不出中文）。Release 里对应的 zip 用英文名
+`SanXiaoYao-Windows-A-embedded-ime-v<版本>.zip` / `SanXiaoYao-Windows-B-system-ime-v<版本>.zip`
+（GitHub 发布页会把资产名里的中文替换成 `-`，英文名下载稳定；两种名字是同一个包）。
+两个 artifact 解压后结构相同，
 **三个一级文件夹各装一个端**，每个文件夹都是「exe + 它运行所需的全部 dll + 一份怎么运行」
 的自包含组合（A 版游客端另带 `rime.dll` 与词库）：
 
@@ -215,8 +218,11 @@ Linux 发布包（`Build Linux` 工作流）固定在 **ubuntu-22.04** runner �
 GitHub Actions 在 windows-latest 上整 workspace 构建，把产物按端拆成 `visitor/`、
 `merchant/`、`server/` 三个一级文件夹（每个都带同一套 dll 与 std dll），连同资源与清单
 打成 artifact 上传：`.github/workflows/build-windows.yml` 出 **A 版**
-（`SanXiaoYao-Windows-A-内嵌输入法`），`.github/workflows/build-windows-b.yml` 出 **B 版**
-（`SanXiaoYao-Windows-B-仅系统输入法`，用 `--no-default-features` 编，不含引擎）。打包时会自检：任一端缺 exe / 三个业务 dll / std dll
+（artifact `SanXiaoYao-Windows-A-内嵌输入法`，Release zip `SanXiaoYao-Windows-A-embedded-ime-v<版本>.zip`），
+`.github/workflows/build-windows-b.yml` 出 **B 版**
+（artifact `SanXiaoYao-Windows-B-仅系统输入法`，Release zip `SanXiaoYao-Windows-B-system-ime-v<版本>.zip`，
+用 `--no-default-features` 编，不含引擎；资源/文档/控制层与 A 版一样带齐）。
+打包时会自检：任一端缺 exe / 三个业务 dll / std dll
 就直接让构建失败，不会上传残缺包。
 
 **Windows 用户不会命令行？** 先看 [`README-WINDOWS-快速开始.md`](README-WINDOWS-快速开始.md)：

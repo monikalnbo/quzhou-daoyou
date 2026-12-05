@@ -1704,14 +1704,14 @@ jobs:
           foreach ($p in (Get-ChildItem dist -Recurse -Directory -Filter "logs")) { throw "zip 里混进了日志目录：$($p.FullName)" }
           if (-not (Test-Path "dist/control_layer/sanguai-control.exe")) { throw "zip 里缺 control_layer/sanguai-control.exe" }
 
-          Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-A-内嵌输入法-${{ github.ref_name }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-A-embedded-ime-${{ github.ref_name }}.zip"
 
       # Windows 流水线也往同一个 release 挂它的 zip，body 与 Linux 流水线保持一致。
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SanXiaoYao-Windows-A-内嵌输入法-${{ github.ref_name }}.zip
+          files: SanXiaoYao-Windows-A-embedded-ime-${{ github.ref_name }}.zip
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           name: 三小妖上岗 ${{ github.ref_name }}
           body: |
@@ -1719,7 +1719,7 @@ jobs:
 
             ## 下载哪个
 
-            - **Windows（A 版 · 内嵌输入法）**：下 `SanXiaoYao-Windows-A-内嵌输入法-${{ github.ref_name }}.zip`，解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
+            - **Windows（A 版 · 内嵌输入法）**：下 `SanXiaoYao-Windows-A-embedded-ime-${{ github.ref_name }}.zip`，解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
             - **Linux**：下 `SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz`：
               ```bash
               tar -xzf SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz

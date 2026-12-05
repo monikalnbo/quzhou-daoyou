@@ -20,9 +20,60 @@ on:
 
 permissions:
   contents: write
+  # 打 tag 时要用 `gh run download` 取同一轮 control-layer job 上传的 artifact。
+  actions: read
 
 jobs:
+  # 控制层 exe（Python 打包成的单文件）。B 版和 v0.4.x 一样要随包带
+  # control_layer/，所以这里同样要有一个 job，不能只在 A 版里打。
+  control-layer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Syntax + selftest (source)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m py_compile control_layer/main.py
+          python control_layer/main.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "控制层自检失败" }
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build onefile exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pyinstaller --onefile --name sanguai-control --distpath control_layer/dist --workpath control_layer/build --specpath control_layer control_layer/main.py
+          if (-not (Test-Path control_layer/dist/sanguai-control.exe)) { throw "没生成 exe" }
+          Get-Item control_layer/dist/sanguai-control.exe | Format-List Name,Length
+
+      - name: Selftest (packaged exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & control_layer/dist/sanguai-control.exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "打包后的控制层自检失败" }
+
+      - name: Upload control layer
+        uses: actions/upload-artifact@v4
+        with:
+          name: SanXiaoYao-ControlLayer-B
+          path: |
+            control_layer/dist/sanguai-control.exe
+            control_layer/README.md
+          if-no-files-found: error
+
   build-windows-b:
+    needs: control-layer
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -129,6 +180,38 @@ jobs:
           Write-Host "==== B 版分发目录就绪：无 rime.dll、四端 GUI 子系统 ===="
           Get-ChildItem dist-b -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
 
+      # 和 A 版一样带齐「非引擎」的资源：动画源视频 / 帧图 / 抽帧脚本 /
+      # 契约与隐私说明 / README / 资源清单。B 版省的是**输入法引擎**，
+      # 不是把一个动画、文档、控制层全砍掉的残缺包。早先 v0.5.0 的 B zip
+      # 只有 26 个条目（A 和 v0.4.3 都是 103 个），属于功能回退。
+      - name: "Stage resources + manifest (B)"
+        shell: bash
+        run: |
+          mkdir -p dist-b/assets/videos
+          cp assets/videos/*.mp4 dist-b/assets/videos/
+          for d in dujiao baibu yaguai; do
+            mkdir -p "dist-b/assets/frames-$d"
+            cp assets/frames-$d/*.png "dist-b/assets/frames-$d/"
+          done
+          mkdir -p dist-b/scripts
+          cp scripts/extract_frames.sh scripts/gen_resource_manifest.sh dist-b/scripts/
+          mkdir -p dist-b/docs
+          cp docs/api-contract.md docs/telemetry.md docs/admin-console.md dist-b/docs/
+          cp README.md dist-b/
+          # 清单里也记「怎么运行.txt」之外的安装说明；先放再生成清单。
+          cp "README-WINDOWS-快速开始.md" dist-b/
+          bash scripts/gen_resource_manifest.sh dist-b
+          # 硬判：资源一个都不许少（这些正是 v0.5.0 的 B 包漏掉的）。
+          [ -s dist-b/resource-manifest.txt ] || { echo "MISSING dist-b/resource-manifest.txt"; exit 1; }
+          [ -s dist-b/docs/api-contract.md ] || { echo "MISSING dist-b/docs/api-contract.md"; exit 1; }
+          [ -s dist-b/docs/telemetry.md ] || { echo "MISSING dist-b/docs/telemetry.md"; exit 1; }
+          [ -s dist-b/docs/admin-console.md ] || { echo "MISSING dist-b/docs/admin-console.md"; exit 1; }
+          [ -s dist-b/README.md ] || { echo "MISSING dist-b/README.md"; exit 1; }
+          [ -s "dist-b/assets/videos/dujiao.mp4" ] || { echo "MISSING B 版动画视频"; exit 1; }
+          [ -s "dist-b/assets/frames-dujiao/f01.png" ] || { echo "MISSING B 版动画帧"; exit 1; }
+          [ -s dist-b/scripts/gen_resource_manifest.sh ] || { echo "MISSING dist-b/scripts"; exit 1; }
+          echo "==== B 版资源已随包（视频/帧图/脚本/文档/清单） ===="
+
       # 怎么运行.txt：B 版必须把「没有中文输入法就打不出中文」写在最显眼的位置。
       - name: "Per-folder notes (B: state the no-IME limitation up front)"
         shell: bash
@@ -197,19 +280,48 @@ jobs:
       - name: Package B zip
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
+          # 控制层与 A 版同一套：从本轮 control-layer job 下载，真跑一次自检再进包。
+          $dest = Join-Path $env:RUNNER_TEMP "ctrl-artifact-b"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name SanXiaoYao-ControlLayer-B --dir $dest
+          if ($LASTEXITCODE -ne 0) { throw "下载控制层 artifact 失败（SanXiaoYao-ControlLayer-B）" }
+          $ctrlExe = Get-ChildItem $dest -Recurse -Filter "sanguai-control.exe" | Select-Object -First 1
+          if (-not $ctrlExe) { throw "artifact 里没有 sanguai-control.exe" }
+          New-Item -ItemType Directory -Force "dist-b/control_layer" | Out-Null
+          Copy-Item $ctrlExe.FullName "dist-b/control_layer/sanguai-control.exe"
+          $ctrlReadme = Get-ChildItem $dest -Recurse -Filter "README.md" | Select-Object -First 1
+          if ($ctrlReadme) { Copy-Item $ctrlReadme.FullName "dist-b/control_layer/README.md" }
+          & "dist-b/control_layer/sanguai-control.exe" --selftest
+          if ($LASTEXITCODE -ne 0) { throw "包内控制层自检失败" }
+
+          # 清单在控制层之前生成，这里补一行，避免清单与实际包内容不一致。
+          $ctrlLen = (Get-Item "dist-b/control_layer/sanguai-control.exe").Length
+          $ctrlSha = (Get-FileHash "dist-b/control_layer/sanguai-control.exe" -Algorithm SHA256).Hash.ToLower()
+          Add-Content "dist-b/resource-manifest.txt" ("{0,-56} {1,10}  {2}  {3}" -f "control_layer/sanguai-control.exe", $ctrlLen, $ctrlSha, "[bundled] Python 打包的控制层单文件 exe")
+
           Copy-Item LICENSE dist-b/
-          if (Test-Path README-WINDOWS-快速开始.md) { Copy-Item README-WINDOWS-快速开始.md dist-b/ }
-          Compress-Archive -Path dist-b/* -DestinationPath "SanXiaoYao-Windows-B-仅系统输入法-${{ github.ref_name }}.zip"
-          $z = Get-Item "SanXiaoYao-Windows-B-仅系统输入法-${{ github.ref_name }}.zip"
+          foreach ($p in (Get-ChildItem dist-b -Recurse -Directory -Filter "sanguai*_db")) { throw "zip 里混进了本地库：$($p.FullName)" }
+          foreach ($p in (Get-ChildItem dist-b -Recurse -Directory -Filter "logs")) { throw "zip 里混进了日志目录：$($p.FullName)" }
+          if (Test-Path "dist-b/visitor/rime.dll") { throw "B 版混进了 rime.dll" }
+          # 中文文件名在 GitHub Release 上会被替换成 `-`，下载时对不上号；
+          # 用 ASCII 名字，中文说明只留在 README / release body 里。
+          Compress-Archive -Path dist-b/* -DestinationPath "SanXiaoYao-Windows-B-system-ime-${{ github.ref_name }}.zip"
+          $z = Get-Item "SanXiaoYao-Windows-B-system-ime-${{ github.ref_name }}.zip"
           Write-Host "B zip = $($z.Length) B"
+          $n = (Get-ChildItem dist-b -Recurse -File).Count
+          Write-Host "B zip 条目数（dist-b 文件数）= $n"
+          if ($n -lt 100) { throw "B 版分发目录只有 $n 个文件，资源没带齐（A 版同标准约 100+）" }
 
       - name: Publish B to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SanXiaoYao-Windows-B-仅系统输入法-${{ github.ref_name }}.zip
+          files: SanXiaoYao-Windows-B-system-ime-${{ github.ref_name }}.zip
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           name: 三小妖上岗 ${{ github.ref_name }}
           body: |
@@ -219,8 +331,11 @@ jobs:
 
             | 版本 | 文件名 | 打中文的条件 | 体积 |
             |------|--------|--------------|------|
-            | **A 版 · 内嵌输入法** | `SanXiaoYao-Windows-A-内嵌输入法-…zip` | 主机**什么都不用装**，自带 librime 引擎 + 65,125 条词库 | 比 B 大约 5 MB |
-            | **B 版 · 仅系统输入法** | `SanXiaoYao-Windows-B-仅系统输入法-…zip` | 主机必须**先装好中文输入法**（微软拼音即可）；没有就打不出中文 | 比 A 小约 5 MB |
+            | **A 版 · 内嵌输入法** | `SanXiaoYao-Windows-A-embedded-ime-…zip` | 主机**什么都不用装**，自带 librime 引擎 + 65,125 条词库 | 比 B 大约 5 MB |
+            | **B 版 · 仅系统输入法** | `SanXiaoYao-Windows-B-system-ime-…zip` | 主机必须**先装好中文输入法**（微软拼音即可）；没有就打不出中文 | 比 A 小约 5 MB |
+
+            （Release 资产文件名用英文是为了下载稳定：GitHub 发布页会把资产名里的中文替换成 `-`，
+            容易下错。Actions 里的 artifact 名仍带中文，两者同一个包。）
 
             B 版是「省体积版」：不打包输入法引擎，中文 100% 交给系统输入法。
             **如果公用机上没有中文输入法，B 版打不出中文**，这是已知代价，请按要求选版本。
