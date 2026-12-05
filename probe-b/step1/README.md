@@ -1,4 +1,7 @@
-# Step 1：libpinyin 2.10.2 官方数据版能否在 Linux 上自己编出来
+# 步骤 1：libpinyin 2.10.2（官方含数据 tarball）在 Ubuntu 22.04 自编
 
-本步只做一件事：从 release tarball（含模型数据）用 autotools 编译、安装，并列出装出来的
-`.so` 与数据文件清单。Rust 调用放 step 2。
+只做一件事：拉官方 release tarball、校验 SHA-256、autotools 编译安装（BerkeleyDB 后端），
+列出装出来的 `libpinyin.so*` 与 `share/libpinyin/data` 清单，并跑 `Makefile check` 里自带的
+词级用例不要；Rust 调用在 step2。
+
+真实 run 结论见 `docs/ime-probe-libpinyin.md` 报告。

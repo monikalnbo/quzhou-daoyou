@@ -49,12 +49,21 @@ jobs:
           make -j"$(nproc)"
           make install
           echo "=== installed ==="
-          find ../../install -maxdepth 3 -type f | sort
-          du -sh ../../install/lib/libpinyin.so* ../../install/share/libpinyin/data/*
+          find ../../install -maxdepth 4 -type f | sort
+          echo "=== sizes ==="
+          du -sh ../../install/lib/libpinyin.so* ../../install/lib/libpinyin/data
+          du -ah ../../install/lib/libpinyin/data | sort -h
+          echo "=== total lib+data ==="
+          du -sh ../../install/lib/libpinyin.so.15.0.0 ../../install/lib/libpinyin/data
 
-      - name: Build Rust probe (skeleton this step)
+      - name: Verify data files are loadable (table.conf + required bins)
         shell: bash
         run: |
           set -euo pipefail
-          ls probe-b/step1
-          echo "step1 placeholder"
+          D=build/install/lib/libpinyin/data
+          for f in table.conf gb_char.bin gbk_char.bin phrase_index.bin \
+                   pinyin_index.bin bigram.db merged.bin punct.bin; do
+            test -s "$D/$f" || { echo "missing or empty: $f"; exit 1; }
+            ls -l "$D/$f"
+          done
+          grep -E "database format|model data version" "$D/table.conf"

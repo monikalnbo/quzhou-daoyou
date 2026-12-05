@@ -1,0 +1,211 @@
+//! 分支 B 最小探针：Rust -> libpinyin 的 FFI 调用。
+//!
+//! 只声明用到的最小子集，不引第三方绑定 crate：
+//!   pinyin_init / pinyin_set_options / pinyin_alloc_instance /
+//!   pinyin_parse_more_full_pinyins / pinyin_guess_sentence /
+//!   pinyin_get_sentence / pinyin_guess_candidates /
+//!   pinyin_get_n_candidate / pinyin_get_candidate / pinyin_get_candidate_string
+//!
+//! 目标：给定一串拼音，拿到整句 + 候选词。
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_uint};
+
+#[repr(C)]
+struct PinyinContext {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct PinyinInstance {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct LookupCandidate {
+    _private: [u8; 0],
+}
+
+type PinyinOption = c_uint;
+
+// 取自 src/storage/pinyin_custom2.h
+const PINYIN_INCOMPLETE: PinyinOption = 1 << 3;
+const USE_DIVIDED_TABLE: PinyinOption = 1 << 7;
+const USE_RESPLIT_TABLE: PinyinOption = 1 << 8;
+const DYNAMIC_ADJUST: PinyinOption = 1 << 9;
+const PINYIN_CORRECT_ALL: PinyinOption = 0xFF << 21;
+// 取自 src/pinyin.h 的 sort_option_t
+const SORT_BY_PHRASE_LENGTH: c_uint = 0x4;
+const SORT_BY_FREQUENCY: c_uint = 0x10;
+
+#[link(name = "pinyin")]
+extern "C" {
+    fn pinyin_init(systemdir: *const c_char, userdir: *const c_char) -> *mut PinyinContext;
+    fn pinyin_fini(context: *mut PinyinContext);
+    fn pinyin_set_options(context: *mut PinyinContext, options: PinyinOption) -> bool;
+    fn pinyin_alloc_instance(context: *mut PinyinContext) -> *mut PinyinInstance;
+    fn pinyin_free_instance(instance: *mut PinyinInstance);
+    fn pinyin_parse_more_full_pinyins(
+        instance: *mut PinyinInstance,
+        pinyins: *const c_char,
+    ) -> usize;
+    fn pinyin_guess_sentence(instance: *mut PinyinInstance) -> bool;
+    fn pinyin_get_sentence(
+        instance: *mut PinyinInstance,
+        index: u8,
+        sentence: *mut *mut c_char,
+    ) -> bool;
+    fn pinyin_guess_candidates(
+        instance: *mut PinyinInstance,
+        offset: usize,
+        sort_option: c_uint,
+    ) -> bool;
+    fn pinyin_get_n_candidate(instance: *mut PinyinInstance) -> usize;
+    fn pinyin_get_candidate(
+        instance: *mut PinyinInstance,
+        index: usize,
+    ) -> *mut LookupCandidate;
+    fn pinyin_get_candidate_string(
+        instance: *mut PinyinInstance,
+        candidate: *const LookupCandidate,
+        candidate_string: *mut *mut c_char,
+    ) -> bool;
+    fn g_free(ptr: *mut std::os::raw::c_void);
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).expect("no interior nul")
+}
+
+/// 取一个 g_malloc 出来的 UTF-8 字符串，读完立即 g_free。
+unsafe fn take_glib_string(out: *mut c_char) -> Option<String> {
+    if out.is_null() {
+        return None;
+    }
+    let s = CStr::from_ptr(out).to_string_lossy().into_owned();
+    g_free(out as *mut _);
+    Some(s)
+}
+
+struct CaseResult {
+    input: String,
+    parsed: usize,
+    sentence: Option<String>,
+    candidates: Vec<String>,
+}
+
+/// 每轮新建 instance：context 复用，instance 用完即释放，避免 reset 语义问题。
+fn run_case(context: *mut PinyinContext, input: &str, max_candidates: usize) -> CaseResult {
+    let instance = unsafe { pinyin_alloc_instance(context) };
+    assert!(!instance.is_null(), "pinyin_alloc_instance returned NULL");
+
+    let parsed = unsafe { pinyin_parse_more_full_pinyins(instance, cstr(input).as_ptr()) };
+
+    let mut sentence = None;
+    if parsed > 0 && unsafe { pinyin_guess_sentence(instance) } {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        if unsafe { pinyin_get_sentence(instance, 0, &mut out) } {
+            sentence = unsafe { take_glib_string(out) };
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if parsed > 0 {
+        let ok = unsafe {
+            pinyin_guess_candidates(instance, 0, SORT_BY_PHRASE_LENGTH | SORT_BY_FREQUENCY)
+        };
+        if ok {
+            let n = unsafe { pinyin_get_n_candidate(instance) };
+            for i in 0..n.min(max_candidates) {
+                let cand = unsafe { pinyin_get_candidate(instance, i) };
+                if cand.is_null() {
+                    continue;
+                }
+                let mut out: *mut c_char = std::ptr::null_mut();
+                if unsafe { pinyin_get_candidate_string(instance, cand, &mut out) } {
+                    if let Some(s) = unsafe { take_glib_string(out) } {
+                        candidates.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe { pinyin_free_instance(instance) };
+
+    CaseResult {
+        input: input.to_string(),
+        parsed,
+        sentence,
+        candidates,
+    }
+}
+
+fn main() {
+    let data_dir =
+        std::env::var("LIBPINYIN_DATA").expect("set LIBPINYIN_DATA to libpinyin data dir");
+
+    println!("== libpinyin FFI probe (Rust -> libpinyin) ==");
+    println!("data dir: {data_dir}");
+
+    let data = cstr(&data_dir);
+    let context = unsafe { pinyin_init(data.as_ptr(), data.as_ptr()) };
+    if context.is_null() {
+        eprintln!("pinyin_init returned NULL (data dir wrong / data unreadable)");
+        std::process::exit(2);
+    }
+    println!("pinyin_init: OK");
+
+    let options: PinyinOption = PINYIN_INCOMPLETE
+        | PINYIN_CORRECT_ALL
+        | USE_DIVIDED_TABLE
+        | USE_RESPLIT_TABLE
+        | DYNAMIC_ADJUST;
+    let set = unsafe { pinyin_set_options(context, options) };
+    println!("pinyin_set_options: {set}");
+
+    // 词级 → 短句 → 长句，逐步加长；带空格和不带空格各测。
+    let cases: &[&str] = &[
+        "quzhou",                                // 词级：衢州
+        "ni hao",                                // 词级：你好
+        "wo xiang qu quzhou",                    // 短句：我想去衢州
+        "jintian tianqi zhende henhao",          // 句子：今天天气真的很好
+        "women mingtian qu jianglangshan wan ba", // 长句：我们明天去江郎山玩吧
+        "qing wen jianglangshan menpiao duoshao qian", // 更长：请问江郎山门票多少钱
+    ];
+
+    let mut results = Vec::new();
+    for case in cases {
+        results.push(run_case(context, case, 10));
+    }
+
+    unsafe { pinyin_fini(context) };
+
+    println!("\n========== 结果 ==========");
+    let mut sentence_ok = 0;
+    let mut cand_ok = 0;
+    for r in &results {
+        println!("\n--- input: {:?} ---", r.input);
+        println!("parsed keys: {}", r.parsed);
+        match &r.sentence {
+            Some(s) => {
+                println!("sentence   : {s}");
+                sentence_ok += 1;
+            }
+            None => println!("sentence   : <none>"),
+        }
+        if r.candidates.is_empty() {
+            println!("candidates : <none>");
+        } else {
+            println!("candidates : {}", r.candidates.join(" | "));
+            cand_ok += 1;
+        }
+    }
+
+    println!(
+        "\nsummary: sentence {sentence_ok}/{} cases, candidates {cand_ok}/{} cases",
+        results.len(),
+        results.len()
+    );
+    if sentence_ok == 0 && cand_ok == 0 {
+        std::process::exit(5);
+    }
+}
