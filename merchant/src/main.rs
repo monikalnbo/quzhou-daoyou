@@ -146,8 +146,11 @@ struct MerchantApp {
     // 套餐额度（第 22 项 + 单店自营改造）：套餐名 / 已用 / 剩余全部由后台算好，
     // 走 `/v1/merchant/quota`，前端一个数字都不硬编码。
     quota: Option<MerchantQuotaView>,
-    quota_rx: Receiver<MerchantQuotaView>,
-    quota_tx: Sender<MerchantQuotaView>,
+    /// 评审第 8 项：额度查过一次但没拿到（后台不在线 / 请求失败）。
+    /// 有它就不再一直显示「正在读取…」，改为给一句可讲清楚的状态。
+    quota_failed: bool,
+    quota_rx: Receiver<Result<MerchantQuotaView, String>>,
+    quota_tx: Sender<Result<MerchantQuotaView, String>>,
     next_quota_poll: std::time::Instant,
     /// 上次看到的额度：用尽那一刻只发一次 quota_exhausted，不刷屏。
     last_quota_remaining: Option<u64>,
@@ -237,6 +240,7 @@ impl MerchantApp {
             weekly: None,
             prefs: pf,
             quota: None,
+            quota_failed: false,
             quota_rx,
             quota_tx,
             next_quota_poll: std::time::Instant::now(),
@@ -284,6 +288,10 @@ impl MerchantApp {
         self.monster_cfg = None;
         self.monster_status.clear();
         self.next_ops_poll = std::time::Instant::now();
+        // 换店后额度是另一格：清掉上一家的数字与失败标记，立即重查。
+        self.quota = None;
+        self.quota_failed = false;
+        self.next_quota_poll = std::time::Instant::now();
     }
 
     fn ensure_shop_loaded(&mut self) {
@@ -337,7 +345,16 @@ impl MerchantApp {
 
     /// 第 22 项：后台算额度，客户端只查询展示。15 秒一轮，后台不在线就保留上次值。
     fn poll_quota(&mut self) {
-        while let Ok(q) = self.quota_rx.try_recv() {
+        while let Ok(res) = self.quota_rx.try_recv() {
+            let q = match res {
+                Ok(q) => q,
+                Err(_) => {
+                    // 评审第 8 项：一次没取到就标失败，界面按真实状态显示，
+                    // 不再永远停在「正在读取套餐额度…」。
+                    self.quota_failed = true;
+                    continue;
+                }
+            };
             // 用尽：商家端记一次 quota_exhausted（不刷屏）。套餐标识 / 总数 / 已用
             // 现在都由后台的 `/v1/merchant/quota` 一并给出，不再留空。
             if q.quota_remaining == 0 && self.last_quota_remaining != Some(0) {
@@ -349,6 +366,7 @@ impl MerchantApp {
                 applog::info("额度", format!("{} 今日额度已用完", q.plan_name));
             }
             self.last_quota_remaining = Some(q.quota_remaining);
+            self.quota_failed = false;
             self.quota = Some(q);
         }
         let now = std::time::Instant::now();
@@ -360,9 +378,10 @@ impl MerchantApp {
                 let tx = self.quota_tx.clone();
                 std::thread::spawn(move || {
                     // 单店自营视图：套餐名 + 已用 + 剩余，一个接口全给。
-                    if let Ok(q) = HttpBackendClient::new(&conn).merchant_quota(&shop_id) {
-                        let _ = tx.send(q);
-                    }
+                    let q = HttpBackendClient::new(&conn)
+                        .merchant_quota(&shop_id)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(q);
                 });
             }
         }
@@ -667,6 +686,21 @@ impl eframe::App for MerchantApp {
                     if q.quota_remaining == 0 {
                         ui.label(RichText::new("升级套餐后即可恢复").size(kit::T_AUX).color(kit::C_RED));
                     }
+                    ui.add_space(6.0);
+                } else if self.bound.is_none() {
+                    // 未绑定店铺：没有店就没有额度可查，直接说清楚，不显示「正在读取」。
+                    ui.label(
+                        RichText::new("绑定店铺后显示本店套餐额度")
+                            .size(kit::T_AUX)
+                            .color(kit::C_GREY),
+                    );
+                    ui.add_space(6.0);
+                } else if self.quota_failed {
+                    ui.label(
+                        RichText::new("套餐额度暂未取到（后台未连接，恢复后自动刷新）")
+                            .size(kit::T_AUX)
+                            .color(kit::C_RED),
+                    );
                     ui.add_space(6.0);
                 } else {
                     ui.label(RichText::new("正在读取套餐额度…").size(kit::T_AUX).color(kit::C_GREY));
