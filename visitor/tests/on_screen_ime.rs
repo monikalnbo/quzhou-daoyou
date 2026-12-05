@@ -180,18 +180,11 @@ impl Kiosk {
                 );
                 let row_w = ui.available_width();
 
-                // 候选条（同 `draw_cn_candidates`：左「中/英」、拼音回显、候选按钮）。
+                // 候选条（同 `draw_cn_candidates`：拼音回显、候选按钮）。
+                // 「中/英」键不在这里 —— 见下面功能行；界面上只有**一个**中/英键。
                 if self.cn_zh_builtin() {
                     let h = kiosk_input::CAND_H;
                     ui.horizontal(|ui| {
-                        let lang = ui.add(
-                            egui::Button::new(phase_label(self.phase))
-                                .min_size(egui::vec2(56.0, h)),
-                        );
-                        if lang.clicked() {
-                            pressed = Some(AskKey::Lang);
-                        }
-                        self.lang_rect = Some(lang.rect);
                         let typed = self.cn_typed();
                         let echo = if typed.is_empty() { "中".to_string() } else { typed };
                         ui.add_sized([140.0, h], egui::Label::new(echo));
@@ -297,6 +290,25 @@ fn phase_label(p: Phase) -> &'static str {
     p.label()
 }
 
+/// 进程里 librime 的 `initialize/finalize` 是**全局**的：测试线程是同一个进程，
+/// 一个用例里的引擎还活着时，另一个用例再 `setup + initialize` 会把前一个
+/// 引擎的会话一起搅乱（CI 上表现为第二个用例拿不到候选）。
+/// `--test-threads=1` 只保证串行，不保证前一个用例把引擎 Drop 干净 ——
+/// 所以两个用例共用这一把锁，且锁活到用例结束（`Drop` 之后才释放）。
+static RIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 拿全局锁 + 开一套真引擎；拿不到真引擎直接 panic（不许用自带词库蒙混）。
+fn engine_kiosk() -> (std::sync::MutexGuard<'static, ()>, Kiosk) {
+    let guard = RIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let k = Kiosk::new();
+    assert_eq!(
+        k.cn.mode().label(),
+        "引擎词库",
+        "CI 上必须真的开起 librime 引擎（不是自带词库）"
+    );
+    (guard, k)
+}
+
 fn screen(w: f32, h: f32) -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))
 }
@@ -399,12 +411,7 @@ fn type_pinyin(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, pinyin: &str
 fn mouse_on_screen_keyboard_types_and_sends_a_full_chinese_sentence() {
     let ctx = egui::Context::default();
     let scr = screen(1280.0, 800.0);
-    let mut k = Kiosk::new();
-    assert_eq!(
-        k.cn.mode().label(),
-        "引擎词库",
-        "CI 上必须真的开起 librime 引擎（不是自带词库）"
-    );
+    let (_engine_guard, mut k) = engine_kiosk();
 
     // 第一帧排出键盘，切到中文（屏幕键盘上的「中/英」键）。
     idle(&ctx, &mut k, scr);
@@ -481,7 +488,7 @@ fn space_and_digit_keys_select_candidates_like_a_real_ime() {
     // 生产习惯：组字时「空格」上屏首选、「1..9」选第 n 个 —— 都是屏幕键盘上的键。
     let ctx = egui::Context::default();
     let scr = screen(1280.0, 800.0);
-    let mut k = Kiosk::new();
+    let (_engine_guard, mut k) = engine_kiosk();
     idle(&ctx, &mut k, scr);
     let lang = k.lang_rect.expect("键盘上要有中/英键");
     click_pos(&ctx, &mut k, scr, lang.center());
