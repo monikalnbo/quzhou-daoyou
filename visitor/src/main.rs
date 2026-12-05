@@ -1700,7 +1700,68 @@ impl eframe::App for VisitorApp {
                 });
         }
 
-        // ① 底部：胶囊输入条。先声明，中间区域吃剩余高度。
+        // 顶部头像栏用到的数据先取好：吸顶栏和中间消息流共用同一份。
+        let screen = ctx.screen_rect();
+        let narrow = screen.width() < kit::WIDE_MIN;
+        let monster = monster_by_id(&self.cur);
+        let presence = self.presence();
+        let avatar = self.assets.avatar(&self.cur).cloned();
+        let empty = self.is_empty_chat();
+
+        // ① 顶部吸顶栏（评审第 1 项）：不透明米白底，独占一条高度，
+        //    消息流从它下方开始滚。原来它是浮在消息之上的 Foreground 浮层，
+        //    第一条欢迎消息的上沿被头像和「在线」压掉一截。
+        let top_d = kit::H_CTRL;
+        let avatar_d = if narrow { kit::SP6 + kit::SP1 } else { kit::SP7 + kit::SP2 };
+        egui::TopBottomPanel::top("visitor-topbar")
+            .exact_height(avatar_d + kit::SP2 * 2.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(kit::C_BG)
+                    .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP2)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // 左：设置（三条杠）→ 左侧抽屉
+                    if kit::circle_button(ui, kit::CircleIcon::Bars, self.drawer_open, top_d)
+                        .clicked()
+                    {
+                        self.toggle_drawer(ctx);
+                    }
+                    // 中：圆头像 + 名字 + 状态；按剩余宽度居中，窄窗口也压不到左右按钮。
+                    let avatar_w = avatar_d + kit::SP3 + 110.0;
+                    let gap = ((ui.available_width() - avatar_w) * 0.5).max(kit::SP2);
+                    ui.add_space(gap);
+                    kit::floating_avatar_animated(
+                        ui,
+                        &self.assets,
+                        &monster,
+                        presence,
+                        self.thinking,
+                        self.anim_on,
+                        self.switch_t,
+                        avatar_d,
+                    );
+                    // 右：只留全屏切换。退出入口在设置抽屉里（要管理员密码）。
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if kit::circle_button(
+                                ui,
+                                kit::CircleIcon::Fullscreen,
+                                self.fullscreen,
+                                top_d,
+                            )
+                            .clicked()
+                            {
+                                self.toggle_fullscreen(ctx);
+                            }
+                        },
+                    );
+                });
+            });
+
+        // ② 底部：胶囊输入条。先声明，中间区域吃剩余高度。
         let mut action = None;
         let sess = self.cur_sess.clone();
         egui::TopBottomPanel::bottom("visitor-compose")
@@ -1809,11 +1870,7 @@ impl eframe::App for VisitorApp {
             None => {}
         }
 
-        // ② 中间：消息流 / 空态。不套卡片——气泡本身就是卡片。
-        let monster = monster_by_id(&self.cur);
-        let presence = self.presence();
-        let avatar = self.assets.avatar(&self.cur).cloned();
-        let empty = self.is_empty_chat();
+        // ③ 中间：消息流 / 空态。不套卡片——气泡本身就是卡片。
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1843,67 +1900,12 @@ impl eframe::App for VisitorApp {
                 });
             });
 
-        let screen = ctx.screen_rect();
-        let narrow = screen.width() < kit::WIDE_MIN;
-
-        // ③ 抽屉打开时：主区压暗（全屏 scrim，顺带吃掉误触主区的点击）。
+        // ④ 抽屉打开时：主区压暗（全屏 scrim，顺带吃掉误触主区的点击）。
         if self.drawer_anim > 0.001 {
             if kit::scrim(ctx, self.drawer_anim) {
                 self.close_drawer(ctx);
             }
         }
-
-        // ④ 顶部浮层：左上圆形设置按钮 + 居中的圆头像（名字 + 状态）+ 右上全屏/退出。
-        //    这一层是 Foreground，浮在消息流之上，不占布局高度（不是整条顶栏）。
-        let top_d = kit::H_CTRL;
-        let top_y = screen.top() + kit::SP4;
-        // 头像直径：窄窗口缩小一点，保证左右按钮不挤到它。
-        let avatar_d = if narrow { kit::SP6 + kit::SP1 } else { kit::SP7 + kit::SP2 };
-
-        // 左上：设置（三条杠）→ 左侧抽屉
-        egui::Area::new(egui::Id::new("top-left"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(screen.left() + kit::SP4, top_y))
-            .show(ctx, |ui| {
-                if kit::circle_button(ui, kit::CircleIcon::Bars, self.drawer_open, top_d)
-                    .clicked()
-                {
-                    self.toggle_drawer(ctx);
-                }
-            });
-
-        // 居中：圆头像窗（名字 + 状态在右侧）
-        let avatar_w = avatar_d + kit::SP3 + 110.0;
-        egui::Area::new(egui::Id::new("top-center"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(
-                (screen.center().x - avatar_w * 0.5).max(screen.left() + kit::SP4 + top_d + kit::SP2),
-                top_y,
-            ))
-            .show(ctx, |ui| {
-                kit::floating_avatar_animated(
-                    ui,
-                    &self.assets,
-                    &monster,
-                    presence,
-                    self.thinking,
-                    self.anim_on,
-                    self.switch_t,
-                    avatar_d,
-                );
-            });
-
-        // 右上：只留全屏切换。退出入口收进设置抽屉（不显眼），鼠标退出必须过密码。
-        egui::Area::new(egui::Id::new("top-right"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(screen.right() - kit::SP4 - top_d, top_y))
-            .show(ctx, |ui| {
-                if kit::circle_button(ui, kit::CircleIcon::Fullscreen, self.fullscreen, top_d)
-                    .clicked()
-                {
-                    self.toggle_fullscreen(ctx);
-                }
-            });
 
         // ⑤ 左侧滑出抽屉（设置从左上圆形按钮滑出）：宽度 400 上限。
         if self.drawer_anim > 0.001 {
