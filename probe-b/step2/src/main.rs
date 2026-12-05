@@ -194,7 +194,9 @@ fn main() {
     let mut cand_ok = 0;
     for r in &results {
         println!("\n--- input: {:?} ---", r.input);
-        println!("parsed keys: {}", r.parsed);
+        // pinyin_parse_more_full_pinyins 的返回值是「已解析的拼音字符数」，
+        // 不是音节数（例如 "quzhou" -> 6 个字符 -> 2 个音节）。
+        println!("parsed chars: {}", r.parsed);
         match &r.sentence {
             Some(s) => {
                 println!("sentence   : {s}");
