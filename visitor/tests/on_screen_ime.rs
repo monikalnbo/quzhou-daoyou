@@ -50,6 +50,8 @@ struct Kiosk {
     lang_rect: Option<egui::Rect>,
     /// 「发送」键矩形。
     send_rect: Option<egui::Rect>,
+    /// 最近一次 `snapshot()` 拿到的组字原文（只在测试里用于诊断空候选）。
+    preedit: String,
 }
 
 impl Kiosk {
@@ -73,6 +75,7 @@ impl Kiosk {
             key_rects: Vec::new(),
             lang_rect: None,
             send_rect: None,
+            preedit: String::new(),
         }
     }
 
@@ -154,6 +157,7 @@ impl Kiosk {
             let typed = self.cn_typed();
             self.cn.sync(&typed);
             let snap = self.cn.snapshot();
+            self.preedit = snap.preedit.clone();
             self.composing = !snap.candidates.is_empty();
             self.candidates = snap.candidates;
             self.has_prev = snap.has_prev;
@@ -163,6 +167,7 @@ impl Kiosk {
             self.candidates.clear();
             self.has_prev = false;
             self.has_next = false;
+            self.preedit.clear();
         }
 
         let target_h = kiosk_input::panel_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H);
@@ -558,7 +563,14 @@ fn space_and_digit_keys_select_candidates_like_a_real_ime() {
 
     // 空格上屏首选：换个词，避免上一段候选状态影响。
     type_pinyin(&ctx, &mut k, scr, "menpiao");
-    assert!(k.candidates.iter().any(|c| c.text == "门票"), "候选缺「门票」");
+    assert!(
+        k.candidates.iter().any(|c| c.text == "门票"),
+        "候选缺「门票」：text={:?} typed={:?} preedit={:?} 候选={:?}",
+        k.text,
+        k.cn_typed(),
+        k.preedit,
+        k.candidates.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+    );
     assert!(click_key(&ctx, &mut k, scr, "空格"), "屏幕键盘上要有空格键");
     assert!(k.text.ends_with("门票"), "空格应上屏「门票」：{:?}", k.text);
 }
