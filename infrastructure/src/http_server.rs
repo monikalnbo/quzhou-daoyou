@@ -552,12 +552,20 @@ async fn chat(
                 crate::applog::warn("追踪", format!("额度失败链路落盘失败：{e}"));
             }
             // 客户端回执随后到，会把这条记录合并成一条更完整的 trace。
-            // 只回人话，不回显 `code=40201` —— 客户端靠状态码判断用尽，
-            // 界面上不该出现错误码这类技术信息。
-            return Err((
-                StatusCode::PAYMENT_REQUIRED,
-                "今天的免费次数用完了，明天再来吧".to_string(),
-            ));
+            // message 只给人话（「本套餐额度已用尽」），不拼堆栈 / 诊断信息。
+            //
+            // 注意：`Err((status, 字符串))` 走的是 axum 默认的纯文本响应，
+            // 外壳中间件会按状态码补一个通用 code，402 不在 `from_status`
+            // 的显式映射里，会被归成 40001。所以这里自己把契约外壳拼好：
+            // 状态码 402、`code=40201`，message 仍是给游客看的那句人话
+            // （与 `/quota/consume` 返回的错误码一致，只是文案面向游客）。
+            let body = serde_json::to_vec(&crate::api_contract::Envelope::err(
+                crate::api_contract::code::QUOTA_EXHAUSTED,
+                "今天的免费次数用完了，明天再来吧",
+                &trace_id,
+            ))
+            .unwrap_or_default();
+            return Ok((StatusCode::PAYMENT_REQUIRED, axum::body::Body::from(body)).into_response());
         }
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
     }
