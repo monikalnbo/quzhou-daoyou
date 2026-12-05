@@ -89,6 +89,31 @@ fn main() -> ExitCode {
         }
     }
 
+    // ---- 3b. 词条覆盖抽查：这些词「有没有」决定整句质量 ----
+    for w in ["mingzi", "quzhou", "daoyou", "juhui", "jianglangshan", "zhouyou"] {
+        let c = dict.lookup(w);
+        println!("[cover] {w:>10} -> {:?}", c.iter().take(4).collect::<Vec<_>>());
+    }
+
+    // ---- 3c. 若真接进产品：逐键组句要上层自己驱动（Session 不做组句）----
+    {
+        let mut s = Session::new(&engine);
+        println!("\n[integrate] 逐键输入并调用 top_k_compositions（这是产品里必须自己写的那层）");
+        let mut last = String::new();
+        for ch in "mingtianwomenyaoquzhou".chars() {
+            s.input_char(ch);
+            let best = dict
+                .top_k_compositions(s.input(), 1)
+                .into_iter()
+                .next()
+                .map(|(_, sent)| sent)
+                .unwrap_or_else(|| "(无)".into());
+            println!("   {:>22} -> {}", s.input(), best);
+            last = best;
+        }
+        println!("   final -> {last}");
+    }
+
     // ---- 4. 对照库 pinyin：只做汉字→拼音，做不了输入法 ----
     {
         use pinyin::ToPinyin;
