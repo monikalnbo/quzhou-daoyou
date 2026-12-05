@@ -20,7 +20,7 @@ use sanguai_application::*;
 use sanguai_domain::{
     AggregateQuery, ConsultationQuery, DeviceRegistration, SchemaInfo, SessionStart,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::api_contract::{
     envelope_bytes, new_request_id, AcceptHandoff, ApiError, CreateOrderRequest, EventBatch,

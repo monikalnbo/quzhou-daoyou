@@ -103,7 +103,9 @@ fn stop(child: &mut Child, name: &str, log: &std::path::Path) -> String {
                 let _ = child.kill();
                 panic!("{name} 收到停机信号后 20 秒没退出");
             }
-            None => std::thread::sleep(Duration::from_millis(100));
+            None => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
     std::fs::read_to_string(log).unwrap_or_default()
@@ -189,6 +191,8 @@ fn state_survives_real_process_restart_on_same_data_dir() {
         "第 1 次启动 60 秒内没有就绪"
     );
 
+    // 额度：POST /v1/quota/consume?shop_id=...（带客服 token，走 billing_admin_routes）。
+    // 先把 token 拿到手，再按真实接线调用。
     let (st, login) = post(
         port1,
         "/v1/support/login",
@@ -224,9 +228,10 @@ fn state_survives_real_process_restart_on_same_data_dir() {
     assert_eq!(claimed["data"]["state"], "human", "接单后状态不对：{claimed}");
     assert_eq!(claimed["data"]["assigned_to"], "kefu");
 
-    let (st, quota) = post(
+    let (st, quota) = post_support(
         port1,
         &format!("/v1/quota/consume?shop_id={shop_id}"),
+        &token,
         serde_json::json!({}),
     );
     assert_eq!(st, 200, "消耗额度失败：{quota}");
