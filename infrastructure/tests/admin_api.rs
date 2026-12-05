@@ -376,3 +376,38 @@ fn audit_has_no_plaintext_secret() {
         "审计里应有改密记录：{audit_text}"
     );
 }
+
+#[test]
+fn endpoints_untouched_save_succeeds_and_roundtrips() {
+    // 回归：控制层地址以前只画在输入框 hint 里，值是空串。用户打开「集中端点」、
+    // 勾上「启用控制层」、不改地址直接保存，会被「必须填写控制层地址」拦下。
+    let ctx = start("endpoints");
+    wait_ready(&ctx.base);
+    let token = login(&ctx.base);
+
+    let (code, v) = req("GET", &format!("{}/v1/admin/endpoints", ctx.base), Some(&token), None);
+    assert_eq!(code, 200, "读端点配置失败：{v}");
+    let mut ep = data(&v)["endpoints"].clone();
+    assert_eq!(
+        ep["control_layer_base"], "http://127.0.0.1:8650",
+        "预填值与保存校验必须是同一份：{ep}"
+    );
+
+    // 只勾启用、地址原样回存
+    ep["control_layer_enabled"] = serde_json::json!(true);
+    let (code, v) = req(
+        "PUT",
+        &format!("{}/v1/admin/endpoints", ctx.base),
+        Some(&token),
+        Some(ep.clone()),
+    );
+    assert_eq!(code, 200, "不改控制层地址直接保存应成功，实际报错：{v}");
+
+    // 回读：开关和地址都存住了
+    let (code, v) = req("GET", &format!("{}/v1/admin/endpoints", ctx.base), Some(&token), None);
+    assert_eq!(code, 200);
+    let back = data(&v)["endpoints"].clone();
+    assert_eq!(back["control_layer_enabled"], serde_json::json!(true));
+    assert_eq!(back["control_layer_base"], "http://127.0.0.1:8650");
+    assert_eq!(back["api_base"], ep["api_base"]);
+}
