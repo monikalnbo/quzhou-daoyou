@@ -1,0 +1,204 @@
+name: IME Probe A (librime)
+
+# 分支A · librime FFI 最小探针，只在本分支上手动触发（workflow_dispatch），
+# 不在 push 时跑：本仓库的 Build Windows / Build Linux / Build Windows B 用的是
+# `branches: "**"`，任何 push 都会拉起那三条重构建，和「一次 Actions 只做一件事」
+# 冲突，所以本分支上那三条已被改成 workflow_dispatch 占位（见同提交）。
+#
+# 四个 phase，每次只做一件事：
+#   download —— 只下载官方 1.18.0 msvc-x64 包，核 SHA-256 / 读 PE 头 / 导入表，不编译
+#   link     —— 下载 + 用 rime.lib 编探针 + 查 exe 的导入表里是否真有 rime.dll，不运行
+#   call     —— 下载 + 编译 + 真跑探针（setup/initialize/部署/session/选方案/组字/上屏）
+#   measure  —— 量分支A 相对分支B 的压缩包体积增量（rime.dll + 内嵌数据实测压缩）
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: '单次只做一件事（download / link / call / measure）'
+        required: true
+        default: download
+        type: choice
+        options:
+          - download
+          - link
+          - call
+          - measure
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout (this branch)
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        if: inputs.phase != 'download'
+        uses: dtolnay/rust-toolchain@stable
+
+      # ---------------------------------------------------------------------
+      # phase 1 的实体：把官方 release 包拉下来，只做「真实性」核对。
+      # ---------------------------------------------------------------------
+      - name: Fetch librime archive (SHA-256 pinned)
+        id: fetch
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "1.18.0"
+          $url = "https://github.com/rime/librime/releases/download/$ver/rime-$ver-Windows-msvc-x64.7z"
+          $sha = "a10f0adabbe4aff889ce9555f9ebea9857d2ce565e25246efe9c9d878d3cbad7"
+          New-Item -ItemType Directory -Force "vendor\rime" | Out-Null
+          $t0 = Get-Date
+          Invoke-WebRequest -Uri $url -OutFile "vendor\rime\rime.7z"
+          $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+          $got = (Get-FileHash "vendor\rime\rime.7z" -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item "vendor\rime\rime.7z").Length
+          Write-Host "url      = $url"
+          Write-Host "bytes    = $size"
+          Write-Host "sha256   = $got"
+          Write-Host "下载耗时 = $sec s"
+          if ($got -ne $sha) { throw "librime 压缩包 SHA-256 不匹配：期望 $sha，实得 $got" }
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+          & $sevenZip x "vendor\rime\rime.7z" "-ovendor\rime\x" -y "dist/lib/rime.dll" "dist/lib/rime.lib" "dist/include/rime_api.h" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "解压失败（7z exit $LASTEXITCODE）" }
+          New-Item -ItemType Directory -Force "vendor\rime\lib" | Out-Null
+          Copy-Item "vendor\rime\x\dist\lib\rime.dll"     "vendor\rime\lib\rime.dll"
+          Copy-Item "vendor\rime\x\dist\lib\rime.lib"     "vendor\rime\lib\rime.lib"
+          Copy-Item "vendor\rime\x\dist\include\rime_api.h" "vendor\rime\lib\rime_api.h"
+          foreach ($f in @("rime.dll", "rime.lib", "rime_api.h")) {
+            $p = "vendor\rime\lib\$f"
+            if (-not (Test-Path $p)) { throw "解压后缺 $f" }
+            $h = (Get-FileHash $p -Algorithm SHA256).Hash.ToLower()
+            Write-Host ("{0,-11} {1,10} B  sha256={2}" -f $f, (Get-Item $p).Length, $h)
+          }
+          # PE 头：0x8664 = x86-64，0x14c = x86（这条分支必须是前者）
+          $fs = [System.IO.File]::OpenRead("vendor\rime\lib\rime.dll")
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()
+            $fs.Position = $peOff + 4
+            $machine = $br.ReadUInt16()
+            Write-Host ("PE machine = 0x{0:X}" -f $machine)
+            if ($machine -ne 0x8664) { throw "rime.dll 不是 x86-64" }
+          } finally { $fs.Dispose() }
+          # 版本资源里读 ProductVersion（不依赖 dumpbin）
+          $vi = (Get-Item "vendor\rime\lib\rime.dll").VersionInfo
+          Write-Host "rime.dll ProductVersion = $($vi.ProductVersion)"
+          Write-Host "PROBE-FETCH-OK $sha $size"
+
+      # ---------------------------------------------------------------------
+      # phase 2 的实体：编得过 + exe 的导入表里真有 rime.dll。
+      # ---------------------------------------------------------------------
+      - name: Build link probe (rime.lib via build.rs)
+        if: inputs.phase == 'link' || inputs.phase == 'call' || inputs.phase == 'measure'
+        timeout-minutes: 20
+        env:
+          RIME_LIB_DIR: ${{ github.workspace }}\vendor\rime\lib
+        run: |
+          $ErrorActionPreference = "Stop"
+          $t0 = Get-Date
+          cargo build --release --manifest-path probe/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "探针编译失败（cargo exit $LASTEXITCODE）" }
+          $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+          $exe = "probe\target\release\rime-link-probe.exe"
+          if (-not (Test-Path $exe)) { throw "没有产出 $exe" }
+          Write-Host ("探针 exe = {0} B，编译耗时 {1} s" -f (Get-Item $exe).Length, $sec)
+          Write-Host "PROBE-LINK-OK"
+
+      - name: "Check exe imports rime.dll (dumpbin)"
+        if: inputs.phase == 'link' || inputs.phase == 'call' || inputs.phase == 'measure'
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "找不到 vswhere，无法定位 dumpbin" }
+          $vs = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw "找不到 dumpbin.exe" }
+          $exe = "probe\target\release\rime-link-probe.exe"
+          $out = & $dumpbin.FullName /DEPENDENTS $exe
+          $out | Where-Object { $_ -match "\.dll" -or $_ -match "Image has" }
+          if (-not ($out -match "rime\.dll")) { throw "exe 的导入表里没有 rime.dll：静态链接没接上" }
+          Write-Host "PROBE-IMPORT-OK exe 的导入表含 rime.dll"
+
+      # ---------------------------------------------------------------------
+      # phase 3 的实体：真跑。数据（方案/词典）用仓库里 visitor/data/rime/。
+      # ---------------------------------------------------------------------
+      - name: Run probe against real rime.dll
+        if: inputs.phase == 'call'
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "rime-probe-root"
+          Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$root\shared" | Out-Null
+          Copy-Item "visitor\data\rime\*" "$root\shared\" -Force
+          Get-ChildItem "$root\shared" | ForEach-Object { Write-Host ("shared/{0} {1} B" -f $_.Name, $_.Length) }
+          $exeDir = "probe\target\release"
+          Copy-Item "vendor\rime\lib\rime.dll" "$exeDir\rime.dll" -Force
+          # 把 exe 拷到独立运行目录，确保「exe 同目录就是 rime.dll」这条规则成立
+          $rundir = Join-Path $env:RUNNER_TEMP "rime-probe-run"
+          Remove-Item -Recurse -Force $rundir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $rundir | Out-Null
+          Copy-Item "$exeDir\rime-link-probe.exe" $rundir
+          Copy-Item "$exeDir\rime.dll" $rundir
+          $t0 = Get-Date
+          & "$rundir\rime-link-probe.exe" $root 2>&1 | Tee-Object -Variable log
+          $code = $LASTEXITCODE
+          $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+          Write-Host "探针退出码 = $code，耗时 $sec s"
+          if ($code -ne 0) { throw "探针失败（exit $code）" }
+          if (-not ($log -match "PROBE-OK")) { throw "没看到 PROBE-OK" }
+          # 部署产物落盘证据
+          $build = "$root\user\build"
+          if (Test-Path $build) {
+            Get-ChildItem $build | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          } else {
+            Write-Host "（没有 user\build 目录，部署可能直接写到了 shared 或预编译数据）"
+          }
+
+      # ---------------------------------------------------------------------
+      # phase 4 的实体：体积增量。A 的增量 = rime.dll + 内嵌进 exe 的方案数据，
+      # 两者都在 Workflow 里真压一遍（Deflate，与 Compress-Archive 同算法）。
+      # ---------------------------------------------------------------------
+      - name: Measure zip size increment (A payload vs empty)
+        if: inputs.phase == 'measure'
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = "Stop"
+          $work = Join-Path $env:RUNNER_TEMP "rime-size"
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$work\a\rime" | Out-Null
+          New-Item -ItemType Directory -Force "$work\b" | Out-Null
+          Copy-Item "vendor\rime\lib\rime.dll" "$work\a\rime\rime.dll"
+          Copy-Item "visitor\data\rime\*" "$work\a\rime\" -Force
+          "" | Out-File "$work\b\.keep"
+          $a = "$work\a.zip"; $b = "$work\b.zip"
+          Compress-Archive -Path "$work\a\*" -DestinationPath $a -CompressionLevel Optimal
+          Compress-Archive -Path "$work\b\*" -DestinationPath $b -CompressionLevel Optimal
+          $raw = (Get-Item "$work\a\rime\rime.dll").Length
+          $rawData = (Get-ChildItem "$work\a\rime" -File | Where-Object { $_.Name -ne "rime.dll" } | Measure-Object Length -Sum).Sum
+          $sa = (Get-Item $a).Length; $sb = (Get-Item $b).Length
+          $inc = $sa - $sb
+          Write-Host ("rime.dll 原始       = {0} B" -f $raw)
+          Write-Host ("方案数据原始       = {0} B" -f $rawData)
+          Write-Host ("A payload zip      = {0} B" -f $sa)
+          Write-Host ("空 zip 基线        = {0} B" -f $sb)
+          Write-Host ("压缩后净增量       = {0} B = {1} MB" -f $inc, [math]::Round($inc / 1MB, 2))
+          Write-Host "SIZE-OK $inc"
+
+      - name: Phase summary
+        if: always()
+        run: |
+          Write-Host "phase = ${{ inputs.phase }}"
+          Write-Host "job status = ${{ job.status }}"

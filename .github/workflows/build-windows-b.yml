@@ -14,6 +14,8 @@ on:
   push:
     branches:
       - '**'
+      # 同 build-windows.yml：分支A 探针分支不跑整包构建。
+      - '!feat/ime-probe-librime'
     tags:
       - 'v*'
   workflow_dispatch:

@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - '**'
+      # 分支A 探针分支只跑 .github/workflows/ime-probe-librime.yml，
+      # 不让每次 push 都拉起 15 分钟以上的整包构建（本分支不合并、不动产品代码）。
+      - '!feat/ime-probe-librime'
     tags:
       - 'v*'
   workflow_dispatch:

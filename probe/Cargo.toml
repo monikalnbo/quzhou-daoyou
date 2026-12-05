@@ -1,0 +1,18 @@
+# 探针是独立 workspace：仓库根 workspace 不列它，CI 里用
+# `cargo build --manifest-path probe/Cargo.toml` 单独编，不牵扯产品代码。
+[workspace]
+
+[package]
+name = "rime-link-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "分支A最小探针：验证 librime 能否被 Rust 链接并调到真实函数（只在 GitHub Actions 上构建运行）"
+
+# 静态链接方式：extern "C" 声明 + build.rs 里 cargo:rustc-link-lib 指向
+# 从官方 release 下载到的 rime.lib（导入库，运行时仍加载 rime.dll）。
+# 不依赖任何 Rust crate，避免探针被 third-party 代码干扰。
+[dependencies]
+
+[profile.release]
+opt-level = 2
