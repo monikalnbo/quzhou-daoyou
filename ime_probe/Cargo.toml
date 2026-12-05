@@ -1,3 +1,6 @@
+# 独立 workspace：不属于上层 main 的 workspace（不去改上层 Cargo.toml）。
+[workspace]
+
 [package]
 name = "sanguai-ime-probe"
 version = "0.1.0"
