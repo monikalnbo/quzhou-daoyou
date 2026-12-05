@@ -2340,13 +2340,16 @@ impl eframe::App for VisitorApp {
                         let te_w = (ui.available_width() - send_w - kit::SP2).max(120.0);
                         // `id_salt` 固定输入框的 Id：自绘键盘改完文本后要按这个 Id
                         // 把光标位置写回去（`store_ask_cursor`），否则下一帧光标会跳回末尾。
+                        // 先把提示语算出来：`singleline(&mut self.ask_text)` 已对 self 做可变借用，
+                        // 后面就不能再调 `self.builtin_input()` 读 self（借用冲突）。
+                        let hint = if self.builtin_input() {
+                            "点这里打字问小妖"
+                        } else {
+                            "点这里，用系统键盘打字问小妖"
+                        };
                         let out = egui::TextEdit::singleline(&mut self.ask_text)
                             .id_salt("visitor-ask-input")
-                            .hint_text(if self.builtin_input() {
-                                "点这里打字问小妖"
-                            } else {
-                                "点这里，用系统键盘打字问小妖"
-                            })
+                            .hint_text(hint)
                             .font(egui::TextStyle::Body)
                             .margin(egui::vec2(kit::SP3, kit::SP2))
                             .char_limit(kiosk_input::MAX_ASK_LEN)
