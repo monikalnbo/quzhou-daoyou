@@ -1307,7 +1307,7 @@ impl MerchantApp {
                                         ts: now_ms(),
                                     },
                                 ));
-                                self.qa_status = "已保存到后台，本店客服即时生效。".to_string();
+                                self.qa_status = "已保存 ✓ 已写入后台，本店客服即时生效。".to_string();
                                 self.qa_q.clear();
                                 self.qa_k.clear();
                                 self.qa_a.clear();
@@ -1326,7 +1326,7 @@ impl MerchantApp {
             });
             if !self.qa_status.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new(&self.qa_status).size(13.0).color(kit::C_TEAL));
+                ui.label(RichText::new(&self.qa_status).size(13.0).strong().color(kit::C_TEAL));
             }
         });
         ui.add_space(16.0);

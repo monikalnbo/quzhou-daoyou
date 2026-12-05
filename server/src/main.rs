@@ -291,6 +291,14 @@ struct AdminApp {
     admin_status: String,
     /// 登录表单里的即时错误（评审第 7 项：紧贴输入框显示）。
     login_error: Option<String>,
+    /// 评审第 11 项：保存成功就在按钮旁边显示「已保存 ✓」（2 秒），
+    /// 不再让人去页面底部找状态行。每页一个，互不串台。
+    fb_models: kit::SaveFeedback,
+    fb_personas: kit::SaveFeedback,
+    fb_quota: kit::SaveFeedback,
+    fb_endpoints: kit::SaveFeedback,
+    fb_platform: kit::SaveFeedback,
+    fb_ai: kit::SaveFeedback,
     // ---- 全链路追踪 ----
     traces: Arc<sanguai_infrastructure::trace::TraceStore>,
     trace_cfg: sanguai_infrastructure::trace::TraceConfig,
@@ -383,6 +391,12 @@ impl AdminApp {
             new_pwd: String::new(),
             admin_status: String::new(),
             login_error: None,
+            fb_models: Default::default(),
+            fb_personas: Default::default(),
+            fb_quota: Default::default(),
+            fb_endpoints: Default::default(),
+            fb_platform: Default::default(),
+            fb_ai: Default::default(),
             traces,
             trace_cfg,
             tr_trace_id: String::new(),
@@ -457,7 +471,7 @@ impl AdminApp {
         }
     }
 
-    fn do_save_sources(&mut self) {
+    fn do_save_sources(&mut self, now: f64) {
         if !self.require_login() {
             return;
         }
@@ -465,13 +479,17 @@ impl AdminApp {
         match self.admin.save_sources(&actor, self.sources.clone()) {
             Ok(list) => {
                 self.sources = list;
-                self.admin_status = "模型来源已保存：下一次提问即生效（不用重启）。".to_string();
+                self.admin_status.clear();
+                self.fb_models.ok(now);
             }
-            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+            Err(e) => {
+                self.fb_models.clear();
+                self.admin_status = format!("保存失败：{}", e.message);
+            }
         }
     }
 
-    fn do_save_routing(&mut self) {
+    fn do_save_routing(&mut self, now: f64) {
         if !self.require_login() {
             return;
         }
@@ -479,13 +497,17 @@ impl AdminApp {
         match self.admin.set_routing(&actor, self.routing.clone()) {
             Ok(r) => {
                 self.routing = r;
-                self.admin_status = "路由已保存：全局默认 + 每只小妖单独指定已生效。".to_string();
+                self.admin_status.clear();
+                self.fb_models.ok(now);
             }
-            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+            Err(e) => {
+                self.fb_models.clear();
+                self.admin_status = format!("保存失败：{}", e.message);
+            }
         }
     }
 
-    fn do_save_personas(&mut self) {
+    fn do_save_personas(&mut self, now: f64) {
         if !self.require_login() {
             return;
         }
@@ -493,13 +515,17 @@ impl AdminApp {
         match self.admin.set_personas(&actor, self.personas.clone()) {
             Ok(p) => {
                 self.personas = p;
-                self.admin_status = "小妖人设已保存：名字 / 提示词 / 可用模型已生效。".to_string();
+                self.admin_status.clear();
+                self.fb_personas.ok(now);
             }
-            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+            Err(e) => {
+                self.fb_personas.clear();
+                self.admin_status = format!("保存失败：{}", e.message);
+            }
         }
     }
 
-    fn do_save_endpoints(&mut self) {
+    fn do_save_endpoints(&mut self, now: f64) {
         if !self.require_login() {
             return;
         }
@@ -507,13 +533,17 @@ impl AdminApp {
         match self.admin.set_endpoints(&actor, self.endpoints.clone()) {
             Ok(ep) => {
                 self.endpoints = ep;
-                self.admin_status = "端点配置已保存（客户端下次重启读取新地址）。".to_string();
+                self.admin_status.clear();
+                self.fb_endpoints.ok(now);
             }
-            Err(e) => self.admin_status = format!("保存失败：{}", e.message),
+            Err(e) => {
+                self.fb_endpoints.clear();
+                self.admin_status = format!("保存失败：{}", e.message);
+            }
         }
     }
 
-    fn do_save_quota(&mut self) {
+    fn do_save_quota(&mut self, now: f64) {
         if !self.require_login() {
             return;
         }
@@ -523,8 +553,10 @@ impl AdminApp {
         let plan = self.quota_plan_input.trim().to_string();
         let used = self.quota_used_input.trim().parse::<u64>();
         let total = self.quota_total_input.trim().parse::<u32>();
+        self.fb_quota.clear();
         if let Ok(u) = used {
             if let Err(e) = self.billing.set_quota_used(&shop, u) {
+                self.fb_quota.clear();
                 self.admin_status = format!("改已用失败：{}", e.message);
                 return;
             }
@@ -541,17 +573,19 @@ impl AdminApp {
                     .admin
                     .audit(&actor, "quota.update", &plan, format!("套餐总量改为 {t}")),
                 Err(e) => {
+                    self.fb_quota.clear();
                     self.admin_status = format!("改套餐总量失败：{}", e.message);
                     return;
                 }
             }
         }
         if let Err(e) = self.billing.change_plan(&plan) {
+            self.fb_quota.clear();
             self.admin_status = format!("改套餐失败：{}", e.message);
             return;
         }
-        self.admin_status =
-            "额度/套餐已保存：商家端 15 秒内轮询 /merchant/quota 就能拉到新值。".to_string();
+        self.admin_status.clear();
+        self.fb_quota.ok(now);
     }
 
     fn do_change_password(&mut self) {
@@ -627,13 +661,14 @@ impl AdminApp {
         }
     }
 
-    fn save_platform(&mut self) {
+    fn save_platform(&mut self, now: f64) {
         self.store.save_advertise_addr(self.advertise_addr.trim());
         self.store.save_app_token(self.token.trim());
-        self.status = "已保存：对外地址与应用 Token 已更新（API 鉴权立即生效）。".to_string();
+        self.status.clear();
+        self.fb_platform.ok(now);
     }
 
-    fn save_ai(&mut self) {
+    fn save_ai(&mut self, now: f64) {
         let settings = AiSettings {
             base_url: self.base_url.trim().to_string(),
             api_key: self.api_key.trim().to_string(),
@@ -641,7 +676,8 @@ impl AdminApp {
             ai_enabled: self.ai_enabled,
         };
         self.store.save_ai_settings(&settings);
-        self.status = "已保存：AI 配置已写入后台数据库，游客端/商家端下一次提问即生效。".to_string();
+        self.status.clear();
+        self.fb_ai.ok(now);
     }
 
     fn test_ai(&mut self) {
@@ -671,6 +707,21 @@ fn monster_name(id: &str) -> String {
 
 impl eframe::App for AdminApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 保存成功字会在 2 秒后自己消失：有字亮着就让界面按 200ms 重画，到点自然清掉。
+        let now = ctx.input(|i| i.time);
+        for fb in [
+            &self.fb_models,
+            &self.fb_personas,
+            &self.fb_quota,
+            &self.fb_endpoints,
+            &self.fb_platform,
+            &self.fb_ai,
+        ] {
+            if fb.just_saved(now) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+
         egui::SidePanel::left("admin-nav")
             .exact_width(168.0)
             .show(ctx, |ui| {
@@ -950,8 +1001,9 @@ impl AdminApp {
             }
         });
         ui.add_space(10.0);
-        if kit::primary_button(ui, "保存全部来源", kit::C_TEAL).clicked() {
-            self.do_save_sources();
+        let now = ui.input(|i| i.time);
+        if kit::save_button(ui, "保存全部来源", "已保存 ✓", self.fb_models.just_saved(now), kit::C_TEAL) {
+            self.do_save_sources(now);
         }
         ui.add_space(16.0);
         kit::card_frame().show(ui, |ui| {
@@ -967,8 +1019,8 @@ impl AdminApp {
             for (id, name) in names {
                 self.routing_monster_row(ui, &id, &name);
             }
-            if kit::primary_button(ui, "保存路由", kit::C_TEAL).clicked() {
-                self.do_save_routing();
+            if kit::save_button(ui, "保存路由", "已保存 ✓", self.fb_models.just_saved(now), kit::C_TEAL) {
+                self.do_save_routing(now);
             }
         });
         ui.add_space(16.0);
@@ -1098,8 +1150,9 @@ impl AdminApp {
             });
             ui.add_space(10.0);
         }
-        if kit::primary_button(ui, "保存人设", kit::C_TEAL).clicked() {
-            self.do_save_personas();
+        let now = ui.input(|i| i.time);
+        if kit::save_button(ui, "保存人设", "已保存 ✓", self.fb_personas.just_saved(now), kit::C_TEAL) {
+            self.do_save_personas(now);
         }
         if !self.admin_status.is_empty() {
             ui.add_space(8.0);
@@ -1131,8 +1184,9 @@ impl AdminApp {
             kit::form_input(ui, &mut self.quota_used_input, "0", fw);
             kit::form_label(ui, "该套餐总量（每店同额）");
             kit::form_input(ui, &mut self.quota_total_input, "20", fw);
-            if kit::primary_button(ui, "保存额度与套餐", kit::C_TEAL).clicked() {
-                self.do_save_quota();
+            let now = ui.input(|i| i.time);
+            if kit::save_button(ui, "保存额度与套餐", "已保存 ✓", self.fb_quota.just_saved(now), kit::C_TEAL) {
+                self.do_save_quota(now);
             }
             if !usage.is_empty() {
                 ui.add_space(8.0);
@@ -1181,8 +1235,9 @@ impl AdminApp {
             // 默认地址同时作为绑定值：hint 只是占位，不进状态，用户不改直接保存会撞校验。
             let default_base = default_control_layer_base();
             kit::form_input(ui, &mut ep.control_layer_base, &default_base, fw);
-            if kit::primary_button(ui, "保存端点", kit::C_TEAL).clicked() {
-                self.do_save_endpoints();
+            let now = ui.input(|i| i.time);
+            if kit::save_button(ui, "保存端点", "已保存 ✓", self.fb_endpoints.just_saved(now), kit::C_TEAL) {
+                self.do_save_endpoints(now);
             }
         });
         ui.add_space(12.0);
@@ -1287,8 +1342,9 @@ impl AdminApp {
             kit::form_input(ui, &mut self.advertise_addr, "例如 100.88.12.34", fw);
             kit::form_label(ui, "应用 Token（X-App-Token，三端一致）");
             kit::form_input(ui, &mut self.token, "sanguai-demo", fw);
-            if kit::primary_button(ui, "保存地址与 Token", kit::C_TEAL).clicked() {
-                self.save_platform();
+            let now = ui.input(|i| i.time);
+            if kit::save_button(ui, "保存地址与 Token", "已保存 ✓", self.fb_platform.just_saved(now), kit::C_TEAL) {
+                self.save_platform(now);
             }
             if !self.status.is_empty() {
                 ui.add_space(8.0);
@@ -1319,8 +1375,9 @@ impl AdminApp {
             kit::form_label(ui, "模型");
             kit::form_input(ui, &mut self.model, "gpt-4o-mini", fw);
             ui.horizontal(|ui| {
-                if kit::primary_button(ui, "保存配置", kit::C_TEAL).clicked() {
-                    self.save_ai();
+                let now = ui.input(|i| i.time);
+                if kit::save_button(ui, "保存配置", "已保存 ✓", self.fb_ai.just_saved(now), kit::C_TEAL) {
+                    self.save_ai(now);
                 }
                 if kit::ghost_button(ui, "测试连接").clicked() {
                     self.test_ai();
