@@ -822,10 +822,16 @@ pub fn default_plans() -> Vec<Plan> {
 
 struct BillingInner {
     plan_id: String,
-    quota_used: u64,
+    /// 每店各记各的已用次数：键是 `shop_id`，值是这家店今天已用几次。
+    /// 不带的店（游客纯导览提问、后台没给店铺的请求）统一落空串键，
+    /// 这样「跨店不再互相占用额度」——A 店打满不影响 B 店。
+    used_by_shop: HashMap<String, u64>,
     orders: HashMap<String, Order>,
     order_seq: u64,
 }
+
+/// 请求没带店铺时统一用它归账（与记录落库时的空串口径一致）。
+pub const UNBOUND_SHOP: &str = "";
 
 #[derive(Clone)]
 struct Order {
@@ -854,6 +860,16 @@ impl Order {
     }
 }
 
+/// 店铺键归一：去掉首尾空白；没带店铺的统一落空串，与落库口径一致。
+fn shop_key(shop_id: &str) -> String {
+    shop_id.trim().to_string()
+}
+
+/// 某店已用次数（没记过就是 0）。
+fn used_of(g: &BillingInner, shop_id: &str) -> u64 {
+    g.used_by_shop.get(&shop_key(shop_id)).copied().unwrap_or(0)
+}
+
 /// 计费上下文存储（内存；额度在服务端，已用次数只增不减）。
 pub struct BillingStore {
     /// 套餐表（后台可改总量 / 名称，用锁保护）。
@@ -867,7 +883,7 @@ impl BillingStore {
             plans: Mutex::new(plans),
             inner: Mutex::new(BillingInner {
                 plan_id: "free".to_string(),
-                quota_used: 0,
+                used_by_shop: HashMap::new(),
                 orders: HashMap::new(),
                 order_seq: 0,
             }),
@@ -961,37 +977,39 @@ impl BillingStore {
         Ok(())
     }
 
-    /// 当前套餐 + 额度。
-    pub fn quota(&self) -> Result<QuotaView, ApiError> {
+    /// 当前套餐 + **这家店**的额度（每店各算各的）。
+    pub fn quota(&self, shop_id: &str) -> Result<QuotaView, ApiError> {
         let g = self.lock()?;
         let p = self.current_plan(&g);
+        let used = used_of(&g, shop_id);
         Ok(QuotaView {
             plan_id: p.plan_id,
             quota_total: p.quota_total,
-            quota_used: g.quota_used,
-            quota_remaining: p.quota_total.saturating_sub(g.quota_used),
+            quota_used: used,
+            quota_remaining: p.quota_total.saturating_sub(used),
         })
     }
 
-    pub fn plan_view(&self) -> Result<PlanView, ApiError> {
+    pub fn plan_view(&self, shop_id: &str) -> Result<PlanView, ApiError> {
         let g = self.lock()?;
         let p = self.current_plan(&g);
+        let used = used_of(&g, shop_id);
         Ok(PlanView {
             plan_id: p.plan_id,
             name: p.name,
             quota_total: p.quota_total,
-            quota_used: g.quota_used,
-            quota_remaining: p.quota_total.saturating_sub(g.quota_used),
+            quota_used: used,
+            quota_remaining: p.quota_total.saturating_sub(used),
             price_cents: p.price_cents,
         })
     }
 
-    pub fn all_plans(&self) -> Vec<PlanView> {
+    pub fn all_plans(&self, shop_id: &str) -> Vec<PlanView> {
         let g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return Vec::new(),
         };
-        let used = g.quota_used;
+        let used = used_of(&g, shop_id);
         let plans = match self.plans_guard() {
             Ok(g) => g.clone(),
             Err(_) => Vec::new(),
@@ -1009,31 +1027,59 @@ impl BillingStore {
             .collect()
     }
 
-    /// 消耗一次额度：用尽返回 [`code::QUOTA_EXHAUSTED`]（**先判断后自增，锁内完成**）。
-    pub fn consume_one(&self) -> Result<QuotaView, ApiError> {
+    /// **这家店**消耗一次额度：用尽返回 [`code::QUOTA_EXHAUSTED`]
+    /// （**先判断后自增，锁内完成**）。只动本店那一格，别家不受影响。
+    pub fn consume_one(&self, shop_id: &str) -> Result<QuotaView, ApiError> {
         let mut g = self.lock()?;
         let p = self.current_plan(&g);
-        if g.quota_used >= p.quota_total {
+        let used = used_of(&g, shop_id);
+        if used >= p.quota_total {
             return Err(ApiError::new(
                 402,
                 code::QUOTA_EXHAUSTED,
-                format!("本套餐额度已用尽（{} / {}）", g.quota_used, p.quota_total),
+                format!("本套餐额度已用尽（{} / {}）", used, p.quota_total),
             ));
         }
-        g.quota_used += 1;
+        let now_used = used + 1;
+        g.used_by_shop.insert(shop_key(shop_id), now_used);
         Ok(QuotaView {
             plan_id: p.plan_id,
             quota_total: p.quota_total,
-            quota_used: g.quota_used,
-            quota_remaining: p.quota_total.saturating_sub(g.quota_used),
+            quota_used: now_used,
+            quota_remaining: p.quota_total.saturating_sub(now_used),
         })
     }
 
-    /// 直接设额度已用（单测 / 演示把额度打满用）。
-    pub fn set_quota_used(&self, used: u64) -> Result<(), ApiError> {
+    /// 直接设**这家店**的额度已用（单测 / 演示把额度打满用）。
+    pub fn set_quota_used(&self, shop_id: &str, used: u64) -> Result<(), ApiError> {
         let mut g = self.lock()?;
-        g.quota_used = used;
+        g.used_by_shop.insert(shop_key(shop_id), used);
         Ok(())
+    }
+
+    /// 所有有记录的店各用了多少（后台展示用；空串键代表未绑定店铺）。
+    ///
+    /// 按店铺 id 排序返回，界面/日志每次顺序一致。
+    pub fn usage_by_shop(&self) -> Vec<serde_json::Value> {
+        let g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let mut rows: Vec<(String, u64)> = g
+            .used_by_shop
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.into_iter()
+            .map(|(shop_id, used)| {
+                serde_json::json!({
+                    "shop_id": shop_id,
+                    "label": if shop_id.is_empty() { "未绑定店铺" } else { &shop_id },
+                    "quota_used": used,
+                })
+            })
+            .collect()
     }
 
     /// 创建订单：`pending`。金额必须为正整数分；省略则取套餐定价。
@@ -1111,8 +1157,9 @@ impl BillingStore {
                 let view = order.view();
                 let next_plan = order.plan_id.clone();
                 // 升级到订单里的套餐（额度重置语义：换套餐即按新套餐上限重新计）。
+                // 套餐是全平台级的，所以这里所有店铺的已用一起归零。
                 g.plan_id = next_plan;
-                g.quota_used = 0;
+                g.used_by_shop.clear();
                 return Ok((view, true));
             }
             other => {
@@ -1159,7 +1206,7 @@ impl BillingStore {
         Ok(order.view())
     }
 
-    /// 切换套餐（演示）：换到 free 会清空已用额度。
+    /// 切换套餐（演示）：换套餐会清空所有店铺的已用额度（套餐是全平台级的）。
     pub fn change_plan(&self, plan_id: &str) -> Result<PlanView, ApiError> {
         let plan = self
             .plan(plan_id)
@@ -1167,7 +1214,7 @@ impl BillingStore {
             .clone();
         let mut g = self.lock()?;
         g.plan_id = plan.plan_id.clone();
-        g.quota_used = 0;
+        g.used_by_shop.clear();
         Ok(PlanView {
             plan_id: plan.plan_id,
             name: plan.name,
@@ -1462,13 +1509,37 @@ mod tests {
     #[test]
     fn billing_quota_exhausts_with_central_code() {
         let b = BillingStore::demo();
-        assert_eq!(b.quota().unwrap().quota_remaining, 20);
+        assert_eq!(b.quota("shop-a").unwrap().quota_remaining, 20);
         for _ in 0..20 {
-            b.consume_one().unwrap();
+            b.consume_one("shop-a").unwrap();
         }
-        let e = b.consume_one().unwrap_err();
+        let e = b.consume_one("shop-a").unwrap_err();
         assert_eq!(e.code, code::QUOTA_EXHAUSTED);
         assert_eq!(e.status, 402);
+    }
+
+    /// 额度按店记：A 店打满不影响 B 店；没带店铺的落未绑定那一格。
+    #[test]
+    fn billing_quota_is_per_shop() {
+        let b = BillingStore::demo();
+        for _ in 0..20 {
+            b.consume_one("shop-a").unwrap();
+        }
+        assert_eq!(b.consume_one("shop-a").unwrap_err().status, 402);
+        // B 店还是整份额度。
+        assert_eq!(b.quota("shop-b").unwrap().quota_remaining, 20);
+        assert_eq!(b.consume_one("shop-b").unwrap().quota_remaining, 19);
+        // 未绑定店铺另算一格，也不受 A 店影响。
+        assert_eq!(b.quota("").unwrap().quota_remaining, 20);
+        assert_eq!(b.consume_one("").unwrap().quota_remaining, 19);
+        // 首尾空白按同一家店归账。
+        b.set_quota_used(" shop-b ", 5).unwrap();
+        assert_eq!(b.quota("shop-b").unwrap().quota_used, 5);
+        // 各店用量能一次列出来。
+        let usage = b.usage_by_shop();
+        assert_eq!(usage.len(), 3, "应有三格：{usage:?}");
+        assert_eq!(usage[0]["shop_id"], "");
+        assert_eq!(usage[0]["quota_used"], 19);
     }
 
     #[test]
@@ -1487,7 +1558,7 @@ mod tests {
         assert_eq!(again1.status, "paid");
         assert_eq!(again2.status, "paid");
         // 入账后套餐已是 pro、额度 0 已用。
-        let q = b.quota().unwrap();
+        let q = b.quota("shop-a").unwrap();
         assert_eq!(q.plan_id, "pro");
         assert_eq!(q.quota_used, 0);
     }

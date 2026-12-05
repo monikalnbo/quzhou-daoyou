@@ -639,7 +639,8 @@ fn merchant_endpoints_write_back_to_backend() {
     assert_eq!(v["data"]["monster"], "baibu");
 
     // 2) 商家额度：套餐名 / 总额 / 已用 / 剩余都来自后台计费存储。
-    let (s, v) = get(&srv.addr, "/v1/merchant/quota");
+    //    额度按店记，所以商家端带本店 id 拉。
+    let (s, v) = get(&srv.addr, &format!("/v1/merchant/quota?shop_id={shop_id}"));
     assert_eq!(s, 200, "{v}");
     let total = v["data"]["quota_total"].as_u64().unwrap();
     let used = v["data"]["quota_used"].as_u64().unwrap();
@@ -766,4 +767,89 @@ fn merchant_endpoints_write_back_to_backend() {
     assert!(!VisitorClient::allows_path(&format!(
         "/v1/merchant/shops/{shop_id}/session"
     )));
+}
+
+/// 额度按店拆分：A 店把额度打满后，B 店照样能问，
+/// 两家的「已用」各记各的——这是「跨店不再互相占用额度」的证据。
+#[test]
+fn quota_is_isolated_between_shops() {
+    let srv = start_server("quota_per_shop");
+    // 两家店各注册一次。
+    let mut ids = Vec::new();
+    for name in ["跨店验证甲铺", "跨店验证乙铺"] {
+        let (s, v) = post(
+            &srv.addr,
+            "/v1/shops",
+            serde_json::json!({
+                "name": name,
+                "type": "特产零售",
+                "monster": "baibu",
+                "phone": "0570-0000000",
+                "questions": ["几点开门"]
+            }),
+        );
+        assert_eq!(s, 200, "注册店铺失败：{v}");
+        ids.push(v["data"]["id"].as_str().unwrap().to_string());
+    }
+    let (shop_a, shop_b) = (ids[0].clone(), ids[1].clone());
+
+    // A 店连着提问，直到额度用完（演示套餐每店 20 次）。
+    let mut a_ok = 0;
+    let mut exhausted = None;
+    for i in 0..40 {
+        let (s, v) = post(
+            &srv.addr,
+            "/v1/chat",
+            serde_json::json!({
+                "context": "shop",
+                "shop_id": shop_a,
+                "monster": "baibu",
+                "message": format!("几点开门（第 {} 次）", i + 1)
+            }),
+        );
+        if s == 200 {
+            a_ok += 1;
+        } else {
+            exhausted = Some((s, v));
+            break;
+        }
+    }
+    let (es, ev) = exhausted.expect("A 店额度应该有打满的时候");
+    assert_eq!(es, 402, "额度用尽应回 402：{ev}");
+    assert_eq!(ev["code"].as_u64().unwrap(), code::QUOTA_EXHAUSTED as u64);
+    assert_eq!(a_ok, 20, "每店每天 20 次：A 店应正好问满 20 次，实际 {a_ok}");
+
+    // A 店已用 20、剩余 0。
+    let (s, v) = get(&srv.addr, &format!("/v1/merchant/quota?shop_id={shop_a}"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["quota_used"], 20, "A 店应记满 20 次：{v}");
+    assert_eq!(v["data"]["quota_remaining"], 0);
+
+    // B 店没问过：额度一点没被占，仍然能正常提问。
+    let (s, v) = get(&srv.addr, &format!("/v1/merchant/quota?shop_id={shop_b}"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["quota_used"], 0, "B 店不应被 A 店占额度：{v}");
+    assert_eq!(
+        v["data"]["quota_remaining"], 20,
+        "B 店额度应完整保留：{v}"
+    );
+    let (s, v) = post(
+        &srv.addr,
+        "/v1/chat",
+        serde_json::json!({
+            "context": "shop",
+            "shop_id": shop_b,
+            "monster": "baibu",
+            "message": "几点开门"
+        }),
+    );
+    assert_eq!(s, 200, "A 店打满后 B 店必须还能问：{v}");
+    let (s, v) = get(&srv.addr, &format!("/v1/merchant/quota?shop_id={shop_b}"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["quota_used"], 1, "B 店只该记自己这 1 次：{v}");
+
+    // A 店还是满的，不会被 B 店「蹭」出额度。
+    let (s, v) = get(&srv.addr, &format!("/v1/merchant/quota?shop_id={shop_a}"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["data"]["quota_used"], 20, "A 店应保持 20：{v}");
 }
