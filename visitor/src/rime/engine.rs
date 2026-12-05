@@ -117,22 +117,22 @@ impl RimeEngine {
         // 只记警告以上，别把 librime 的 INFO 日志灌进 kiosk 的控制台。
         traits.min_log_level = 2;
 
-        api.setup(&mut *traits);
-        api.initialize(&mut *traits);
+        (api.setup)(&mut *traits);
+        (api.initialize)(&mut *traits);
         // 全量部署（第一次 ~0.9s，之后 ~0.15s）：我们不在运行时下载任何东西，
         // 词库就在 binary 里，部署只是把它编译成引擎要的格式。
-        api.start_maintenance(1);
-        api.join_maintenance_thread();
+        (api.start_maintenance)(1);
+        (api.join_maintenance_thread)();
 
-        let sid = api.create_session();
+        let sid = (api.create_session)();
         if sid == 0 {
-            api.finalize();
+            (api.finalize)();
             return Err("librime 创建会话失败".into());
         }
-        if api.select_schema(sid, c_str(SCHEMA_ID).as_ptr()) == 0 {
+        if (api.select_schema)(sid, c_str(SCHEMA_ID).as_ptr()) == 0 {
             // 部署没成功的典型表现：schema_list 里没有方案，或数据目录不完整。
-            api.destroy_session(sid);
-            api.finalize();
+            (api.destroy_session)(sid);
+            (api.finalize)();
             return Err(format!(
                 "librime 没加载到方案 {SCHEMA_ID}（部署失败或词库缺失）"
             ));
@@ -157,21 +157,21 @@ impl RimeEngine {
     /// 同一个字符串无论之前引擎里是什么状态，结果都一样。
     pub fn set_input(&mut self, input: &str) {
         let api = self.api();
-        api.clear_composition(self.sid);
+        (api.clear_composition)(self.sid);
         for ch in input.chars() {
             // 空格在引擎里是「选第一个候选」，不是分隔符；输入框里若混进空格
             // （粘贴 / 实体键盘），重放时必须换成方案里的分隔符 `'`，
             // 否则会在重放中途把候选提交掉，preedit 和输入框对不上。
             let key = if ch == ' ' { '\'' } else { ch };
             if key.is_ascii() {
-                api.process_key(self.sid, key as c_int, 0);
+                (api.process_key)(self.sid, key as c_int, 0);
             }
         }
     }
 
     /// 清空组字（输入框里没有拼音时调）。
     pub fn clear(&mut self) {
-        self.api().clear_composition(self.sid);
+        (self.api().clear_composition)(self.sid);
     }
 
     /// 读当前页。
@@ -179,7 +179,7 @@ impl RimeEngine {
         let api = self.api();
         let mut ctx = RimeContext::default();
         // SAFETY: ctx 的 data_size 按 RIME_STRUCT_INIT 填好。
-        if api.get_context(self.sid, &mut ctx) == 0 {
+        if (api.get_context)(self.sid, &mut ctx) == 0 {
             return Snapshot::default();
         }
         let mut out = Snapshot {
@@ -203,7 +203,7 @@ impl RimeEngine {
                 });
             }
         }
-        api.free_context(&mut ctx);
+        (api.free_context)(&mut ctx);
         out
     }
 
@@ -214,10 +214,10 @@ impl RimeEngine {
         // 的是 librime 1.7.3，表里没有它。表够长就调它，否则退回 Page_Up /
         // Page_Down 按键（navigator 从 1.0 起就处理翻页），两边行为一致。
         if super::ffi::has_member(api, super::ffi::offset_of_change_page()) {
-            api.change_page(self.sid, delta);
+            (api.change_page)(self.sid, delta);
         } else {
             let key = if delta < 0 { keysym::PAGE_UP } else { keysym::PAGE_DOWN };
-            api.process_key(self.sid, key, 0);
+            (api.process_key)(self.sid, key, 0);
         }
     }
 
@@ -227,16 +227,16 @@ impl RimeEngine {
     /// 可提交时返回 `None`（例如候选在重组的过程中变了）。
     pub fn commit_index(&mut self, index: usize) -> Option<String> {
         let api = self.api();
-        if api.select_candidate_on_current_page(self.sid, index) == 0 {
+        if (api.select_candidate_on_current_page)(self.sid, index) == 0 {
             return None;
         }
-        api.commit_composition(self.sid);
+        (api.commit_composition)(self.sid);
         let mut commit = RimeCommit::new();
-        if api.get_commit(self.sid, &mut commit) == 0 {
+        if (api.get_commit)(self.sid, &mut commit) == 0 {
             return None;
         }
         let text = cstr_to_string(commit.text);
-        api.free_commit(&mut commit);
+        (api.free_commit)(&mut commit);
         if text.is_empty() {
             None
         } else {
@@ -247,11 +247,11 @@ impl RimeEngine {
     /// 把整段 composition 原样上屏（空格 / 回车时兜底用，返回 preedit 原文）。
     pub fn commit_raw(&mut self, input: &str) -> String {
         let api = self.api();
-        api.commit_composition(self.sid);
+        (api.commit_composition)(self.sid);
         let mut commit = RimeCommit::new();
-        let text = if api.get_commit(self.sid, &mut commit) != 0 {
+        let text = if (api.get_commit)(self.sid, &mut commit) != 0 {
             let t = cstr_to_string(commit.text);
-            api.free_commit(&mut commit);
+            (api.free_commit)(&mut commit);
             t
         } else {
             String::new()
@@ -267,7 +267,7 @@ impl RimeEngine {
     pub fn schema_ids(&self) -> Vec<String> {
         let api = self.api();
         let mut list = RimeSchemaList { size: 0, list: std::ptr::null_mut() };
-        if api.get_schema_list(&mut list) == 0 {
+        if (api.get_schema_list)(&mut list) == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -276,21 +276,21 @@ impl RimeEngine {
             let info = unsafe { &*list.list.add(i) };
             out.push(cstr_to_string(info.schema_id));
         }
-        api.free_schema_list(&mut list);
+        (api.free_schema_list)(&mut list);
         out
     }
 
     /// 引擎版本（日志里写清楚现场在用哪个 librime）。
     pub fn version(&self) -> String {
-        cstr_to_string(self.api().get_version())
+        cstr_to_string((self.api().get_version)())
     }
 }
 
 impl Drop for RimeEngine {
     fn drop(&mut self) {
         let api = self.api();
-        api.destroy_session(self.sid);
-        api.finalize();
+        (api.destroy_session)(self.sid);
+        (api.finalize)();
     }
 }
 
