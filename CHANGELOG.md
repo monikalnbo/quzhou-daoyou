@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.5.4（2026-12-06）
+
+接着 v0.5.3 把 B 版 zip 没发出来的问题一次修干净：
+
+- v0.5.3 只清了 `dist-b/control_layer` 和 cwd，漏了真正落库的地方：
+  「运行闸门」会真起 `dist-b/server/sanguai-server.exe`，数据目录默认就落在
+  exe 旁边的 `data/`，于是 `dist-b/server/data/sanguai_admin_db` 被带进 zip 前检查。
+- 修法：`Package B zip` 打包前对**整个 dist-b 递归**扫 `sanguai*_db` / `logs` / `*.log`，
+  逐条打印后删除，清不掉直接 throw；原有断言保留。
+- 版本号 0.5.4 全量对齐（各 crate、`Cargo.lock`、`control_layer/main.py VERSION`、README），
+  让 tag 资产内的版本号与 tag 一致（v0.5.3 tag 打在版本号提交之前，内部仍报 0.5.2）。
+
 ## v0.5.3（2026-12-06）
 
 修 v0.5.2 打 tag 时 **B 版 zip 没发出来**的问题（B 版本身运行没问题，是打包步骤红）：
