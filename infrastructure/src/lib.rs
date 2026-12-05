@@ -78,6 +78,33 @@ pub fn db_path(dir_name: &str) -> PathBuf {
     PathBuf::from(dir_name)
 }
 
+/// 服务端数据目录的环境变量（绝对路径优先；相对路径按当前工作目录解析）。
+pub const DATA_DIR_ENV: &str = "SANXIAOYAO_DATA_DIR";
+
+/// 数据根目录（**服务端**库文件的唯一落点）：
+///
+/// 1. 设了 [`DATA_DIR_ENV`] → 用它；
+/// 2. 否则 `<可执行文件目录>/data/`；
+/// 3. 目录不存在就自动创建（失败只记日志，交给 sled 打开时报出真实错误）。
+///
+/// 路径规则只在**这里**写一份：`server/src/main.rs` 与文档都指向本函数，
+/// 不在别处再拼一个 "data/" 字面量。
+pub fn data_dir() -> PathBuf {
+    let dir = match std::env::var_os(DATA_DIR_ENV) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => db_path("data"),
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::applog::warn("启动", format!("数据目录 {} 创建失败：{e}", dir.display()));
+    }
+    dir
+}
+
+/// 数据目录下的某个库路径（与 [`data_dir`] 同一套规则，带自动建目录）。
+pub fn data_path(dir_name: &str) -> PathBuf {
+    data_dir().join(dir_name)
+}
+
 pub fn db_get_json<T: for<'de> Deserialize<'de>>(db: &sled::Db, key: &str) -> Option<T> {
     db.get(key)
         .ok()

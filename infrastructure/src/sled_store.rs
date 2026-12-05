@@ -63,6 +63,15 @@ impl SledPlatformStore {
         store
     }
 
+    /// 同一个库的句柄（sled 内部是 Arc，clone 很便宜）。
+    ///
+    /// 客服 / 计费 / 商家 / 工单这几块状态要和平台业务数据落在**同一个库文件**里，
+    /// 所以由服务端开一次库，再把句柄交给 [`crate::support::SupportStore::open_db`] 等。
+    /// sled 同一路径不能开两次（会锁失败），必须共用这一个句柄。
+    pub fn db(&self) -> &sled::Db {
+        &self.db
+    }
+
     pub fn seed_if_empty(&self) {
         if self.db.contains_key("seeded").unwrap_or(false) {
             return;

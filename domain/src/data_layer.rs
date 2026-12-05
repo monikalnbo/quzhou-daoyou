@@ -688,9 +688,14 @@ pub fn aggregate_records(records: &[ConsultationRecord], q: &AggregateQuery) -> 
 
 // ================= 迁移元信息 =================
 
-/// 当前数据层 schema 版本（阶段 2 = 2）。
-/// 迁移幂等：`p2_meta.schema_version >= 2` 时直接跳过，不删除任何旧键。
-pub const SCHEMA_VERSION: u32 = 2;
+/// 当前数据层 schema 版本。
+///
+/// * 2：阶段 2 的命名树 + 有序键（会话 / 日志 / 设备 / 店铺 / 计数）。
+/// * 3：客服 / 计费 / 商家 / 工单状态落进同一个库（`svc_*` / `bill_*` / `mch_*` / `ho_*`），
+///   见 `infrastructure/src/support.rs`。只新增键，不动旧键。
+///
+/// 迁移幂等：`p2_meta.schema_version >= SCHEMA_VERSION` 时直接跳过，不删除任何旧键。
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// 存储 schema 概览（后台/运维查看迁移状态）。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
