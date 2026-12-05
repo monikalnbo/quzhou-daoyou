@@ -26,7 +26,7 @@ lsb_release -d ; ldd --version | head -1
 3. 也可以在终端下（版本号换成页面上的实际版本）：
 
 ```bash
-curl -LO https://github.com/monikalnbo/quzhou-daoyou/releases/download/v0.2.2/SanXiaoYao-Linux-v0.2.2.tar.gz
+curl -LO https://github.com/monikalnbo/quzhou-daoyou/releases/download/v0.2.3/SanXiaoYao-Linux-v0.2.3.tar.gz
 ```
 
 ## 第 2 步：装两个基础包（白板机必做）
