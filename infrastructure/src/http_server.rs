@@ -559,11 +559,13 @@ async fn chat(
             // 的显式映射里，会被归成 40001。所以这里自己把契约外壳拼好：
             // 状态码 402、`code=40201`，message 仍是给游客看的那句人话
             // （与 `/quota/consume` 返回的错误码一致，只是文案面向游客）。
-            let body = serde_json::to_vec(&crate::api_contract::Envelope::err(
-                crate::api_contract::code::QUOTA_EXHAUSTED,
-                "今天的免费次数用完了，明天再来吧",
-                &trace_id,
-            ))
+            let body = serde_json::to_vec(
+                &crate::api_contract::Envelope::<serde_json::Value>::err(
+                    crate::api_contract::code::QUOTA_EXHAUSTED,
+                    "今天的免费次数用完了，明天再来吧",
+                    trace_id.as_str(),
+                ),
+            )
             .unwrap_or_default();
             return Ok((StatusCode::PAYMENT_REQUIRED, axum::body::Body::from(body)).into_response());
         }
