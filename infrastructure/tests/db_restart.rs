@@ -58,6 +58,17 @@ fn wait_healthy(port: u16, timeout: Duration) -> bool {
     }
 }
 
+/// 读子进程输出前三行：起不来时把原因带进断言，别只留一句「没就绪」。
+fn log_text(log: &std::path::Path) -> String {
+    let raw = std::fs::read_to_string(log).unwrap_or_else(|_| "<没有输出文件>".to_string());
+    let tail: String = raw.lines().take(5).collect::<Vec<_>>().join("\n");
+    if tail.trim().is_empty() {
+        "<空>".to_string()
+    } else {
+        tail
+    }
+}
+
 /// 起一个 `sanguai-server --headless`，数据目录固定、端口随机。
 /// 输出写文件而不是管道：进程先写满管道缓冲区再退出会卡死。
 fn boot(exe: &str, data_dir: &std::path::Path, port: u16, log: &std::path::Path) -> Child {
@@ -67,6 +78,12 @@ fn boot(exe: &str, data_dir: &std::path::Path, port: u16, log: &std::path::Path)
         .arg("--headless")
         .env("SANGUAI_PORT", port.to_string())
         .env("SANXIAOYAO_DATA_DIR", data_dir)
+        // `cargo test` 会给**测试进程**设 `LD_LIBRARY_PATH=target/debug/deps`，
+        // 子进程会继承它，于是分发包里的 exe 去加载 debug 版 `libsanguai_*.so`，
+        // 和 release 版二进制混搭后起不来（CI 上表现为「60 秒没就绪」且日志为空）。
+        // 分发包的 exe 本来就靠 rpath（`$ORIGIN`）找同目录 .so，这里显式清掉即可。
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
         .spawn()
@@ -188,7 +205,8 @@ fn state_survives_real_process_restart_on_same_data_dir() {
     let mut srv = boot(&exe, &data_dir, port1, &log1);
     assert!(
         wait_healthy(port1, Duration::from_secs(60)),
-        "第 1 次启动 60 秒内没有就绪"
+        "第 1 次启动 60 秒内没有就绪；子进程输出：\n{}",
+        log_text(&log1)
     );
 
     // 额度：POST /v1/quota/consume?shop_id=...（带客服 token，走 billing_admin_routes）。
@@ -267,7 +285,8 @@ fn state_survives_real_process_restart_on_same_data_dir() {
     let mut srv2 = boot(&exe, &data_dir, port2, &log2);
     assert!(
         wait_healthy(port2, Duration::from_secs(60)),
-        "第 2 次启动 60 秒内没有就绪（同目录重启失败）"
+        "第 2 次启动 60 秒内没有就绪（同目录重启失败）；子进程输出：\n{}",
+        log_text(&log2)
     );
 
     // 1) 登录态：原 token 仍有效，且对应账号还是 kefu。
@@ -317,7 +336,8 @@ fn state_survives_real_process_restart_on_same_data_dir() {
     let mut srv3 = boot(&exe, &data_dir, port3, &log3);
     assert!(
         wait_healthy(port3, Duration::from_secs(60)),
-        "第 3 次启动失败（迁移不幂等？）"
+        "第 3 次启动失败（迁移不幂等？）；子进程输出：\n{}",
+        log_text(&log3)
     );
     // 数据仍在（说明第 2 次启动没有把库重建 / 清空）。
     let (st, again) = get_support(port3, &format!("/v1/support/{session_key}"), &token);
