@@ -10,3 +10,7 @@ crate-type = ["dylib"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# 只用于测试「旧配置缺字段时按默认补齐」这条迁移兼容性。
+serde_json = "1"

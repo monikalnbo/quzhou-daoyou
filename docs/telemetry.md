@@ -54,7 +54,7 @@
 | `app_exit` | 端退出 | `site`, `uptime_ms` |
 | `role_select` | 切换 / 首次选中小妖（相同角色不重复记） | `role`, `previous` |
 | `chat_send` | 用户发出消息 | `role`, `channel`, `length`, `offline` |
-| `chat_reply_received` | 收到一答 | `role`, `source`(ai/local), `length`, `latency_ms`, `offline` |
+| `chat_reply_received` | 收到一答 | `role`, `source`(kb/ai/fallback，离线直答为 local), `length`, `latency_ms`, `offline` |
 | `handoff_to_human_requested` | 游客请求转人工 | `role`, `shop_id`, `session_id`, `ts` |
 | `handoff_accepted` | 商家接受工单 | `ticket_id`, `shop_id`, `session_id`, `ts` |
 | `merchant_reply_sent` | 商家发出回复 | `shop_id`, `length`, `session_id`(商家端店铺问答为空串), `ts` |
@@ -72,7 +72,7 @@
 
 - `site` 取值：`visitor` / `merchant` / `server` / `support`。
 - `role` 取值：`visitor` / `shop`（`role` 专指会话角色，`site` 是端）。
-- `source` 取值：`ai` / `local`。
+- `source` 取值：`kb` / `ai` / `fallback`（v0.3.0 起；离线模式本地直答仍上报 `local`）。
 - `session_end.reason` 取值：`role_switch` / `user_clear` / `delete_session`。
 - 属性结构体在 `telemetry/event.rs`，字段类型用 `serde` 序列化，不允许出现自由文本。
 

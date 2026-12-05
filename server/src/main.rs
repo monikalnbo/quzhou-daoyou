@@ -273,6 +273,8 @@ struct AdminApp {
     base_url: String,
     api_key: String,
     model: String,
+    /// 知识库命中阈值（0–100）：越高越保守，拿不准就交给 AI 或兜底。
+    conf_threshold: i64,
     status: String,
     /// 实际监听地址（由 `http_server::resolve_addr()` 算出，界面只显示不写死）。
     api_addr: String,
@@ -380,6 +382,7 @@ impl AdminApp {
             base_url: settings.base_url.clone(),
             api_key: settings.api_key.clone(),
             model: settings.model.clone(),
+            conf_threshold: settings.answer_confidence_threshold,
             services,
             store,
             assets: kit::Assets::load(ctx),
@@ -659,6 +662,7 @@ impl AdminApp {
             api_key: real,
             model: src.model.clone(),
             ai_enabled: true,
+            answer_confidence_threshold: self.conf_threshold,
         };
         match call_chat_completion(&settings, "你是一个连通性测试助手。", "请只回复：连接成功") {
             Ok(text) => {
@@ -690,6 +694,7 @@ impl AdminApp {
             api_key: self.api_key.trim().to_string(),
             model: self.model.trim().to_string(),
             ai_enabled: self.ai_enabled,
+            answer_confidence_threshold: self.conf_threshold,
         };
         self.store.save_ai_settings(&settings);
         self.status.clear();
@@ -702,6 +707,7 @@ impl AdminApp {
             api_key: self.api_key.trim().to_string(),
             model: self.model.trim().to_string(),
             ai_enabled: true,
+            answer_confidence_threshold: self.conf_threshold,
         };
         match call_chat_completion(&settings, "你是一个连通性测试助手。", "请只回复：连接成功") {
             Ok(text) => {
@@ -1390,6 +1396,15 @@ impl AdminApp {
             kit::form_input(ui, &mut self.api_key, "sk-…", fw);
             kit::form_label(ui, "模型");
             kit::form_input(ui, &mut self.model, "gpt-4o-mini", fw);
+            kit::form_label(ui, "知识库命中阈值（0–100，越高越保守）");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.conf_threshold).range(0..=100));
+                ui.label(
+                    RichText::new("默认 30：分数不够就交给 AI，AI 关着就回兜底，不硬凑知识")
+                        .size(12.5)
+                        .color(kit::C_GREY),
+                );
+            });
             ui.horizontal(|ui| {
                 let now = ui.input(|i| i.time);
                 if kit::save_button(ui, "保存配置", "已保存 ✓", self.fb_ai.just_saved(now), kit::C_TEAL) {
@@ -2254,7 +2269,12 @@ impl AdminApp {
                         rec.ts,
                         where_txt,
                         monster_name(&rec.monster),
-                        if rec.source == "ai" { "AI增强" } else { "本地知识库" }
+                        match rec.source.as_str() {
+                            "ai" => "AI增强",
+                            "fallback" => "未命中·兜底",
+                            "quota" => "额度提示",
+                            _ => "本地知识库",
+                        }
                     ))
                     .size(kit::FS_SUB)
                     .color(kit::C_GREY),

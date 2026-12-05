@@ -1155,12 +1155,15 @@ impl VisitorApp {
             self.thinking = false;
             self.offline_now = p.offline;
             let sess = p.sess;
+            // 上报来源与服务端保持同一套词：kb / ai / fallback（离线本地直答仍是 local）。
             let source = if p.offline {
                 "local"
             } else if p.resp.source == "ai" {
                 "ai"
+            } else if p.resp.source == "fallback" {
+                "fallback"
             } else {
-                "local"
+                "kb"
             };
             telemetry::track(EventProps::ChatReplyReceived(ChatReplyReceivedProps {
                 role: "visitor".to_string(),
@@ -1191,6 +1194,8 @@ impl VisitorApp {
                 "额度提示"
             } else if p.resp.source == "ai" {
                 "AI增强"
+            } else if p.resp.source == "fallback" {
+                "未命中·不硬答"
             } else {
                 "本地知识库"
             };

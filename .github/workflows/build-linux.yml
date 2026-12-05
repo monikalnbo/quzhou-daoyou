@@ -358,9 +358,9 @@ jobs:
           assert rec.get("fault_stage"), "详情里没有故障分段"
           src=rec.get("answer_source")
           calls=rec.get("model_calls")
-          assert src=="local", f"没配模型源时 answer_source 应为 local，实际 {src}"
+          assert src=="kb", f"没配模型源时「胡柚」应命中本地知识库，answer_source 应为 kb，实际 {src}"
           assert isinstance(calls,list) and len(calls)==0, f"没配模型源时 model_calls 应为空数组，实际 {calls}"
-          print("==== 追踪详情通过（无模型源）：answer_source=local 且 model_calls 为空数组 ====")
+          print("==== 追踪详情通过（无模型源）：answer_source=kb 且 model_calls 为空数组 ====")
           PY
 
           echo "==== Linux 日志回传端到端通过（断网落盘 → 补传清空 → 后台可查 → trace 贯穿），环境已清理 ===="
@@ -370,13 +370,32 @@ jobs:
         run: |
           set -uo pipefail
           set +e
-          cargo test -p sanguai-infrastructure --test model_detail_stub --features http-server -- --test-threads=1 --nocapture 2>&1 | tee /tmp/model_detail_stub.log
+          cargo test -p sanguai-infrastructure --test model_detail_stub --test answer_chain --features http-server -- --test-threads=1 --nocapture 2>&1 | tee /tmp/model_detail_stub.log
           code=${PIPESTATUS[0]}
           set -e
           if [ "$code" -ne 0 ]; then echo "桩模型调用明细测试失败（退出码 $code），原文见上" >&2; exit 1; fi
           out="$(cat /tmp/model_detail_stub.log)"
           grep -q 'stub_model_source_produces_full_model_call_detail' <<<"$out"
+          grep -q 'answer_chain_never_invents_facts' <<<"$out"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+
+      # 知识库打分 / 置信度阈值 / 旧配置迁移的纯领域单测（不依赖网络）。
+      - name: "Unit tests (domain answer policy)"
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-domain -- --test-threads=1 --nocapture 2>&1 | tee /tmp/domain_answer_policy.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "领域层问答策略单测失败（退出码 $code），原文见上" >&2; exit 1; fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/domain_answer_policy.log
+          for c in unrelated_questions_never_answer_from_kb real_questions_hit_with_confidence \
+            raising_threshold_turns_hits_into_misses answer_text_comes_only_from_the_top_hit \
+            old_ai_settings_without_threshold_gets_default; do
+            grep -q "$c" /tmp/domain_answer_policy.log || { echo "领域层用例没出现在输出里：$c" >&2; exit 1; }
+          done
+          echo "==== 领域层问答策略单测通过 ===="
 
       - name: "Unit tests (fault segments / classify_fault)"
         timeout-minutes: 25
@@ -423,7 +442,7 @@ jobs:
             --test funnel_order --test funnel_metrics --test redact_counter \
             --test routes_contract --test port_config --test three_process_chain \
             --test db_restart --test admin_api --test traces --test model_detail_stub \
-            --features http-server --no-run
+            --test answer_chain --features http-server --no-run
 
       - name: "Integration tests on Linux (api_contract / support_billing / funnel / redact / routes / port / admin / traces)"
         timeout-minutes: 30

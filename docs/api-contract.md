@@ -100,7 +100,7 @@
 | 方法 | 路径（相对） | 说明 | `data` |
 | --- | --- | --- | --- |
 | GET | `/ping` | 连通性 | `{ok, service}` |
-| POST | `/chat` | 提问 `{context: visitor\|shop, shop_id?, monster, message}` | `{answer, source: local\|ai, suggestions}` |
+| POST | `/chat` | 提问 `{context: visitor\|shop, shop_id?, monster, message}` | `{answer, source: kb\|ai\|fallback, suggestions}` |
 | GET | `/shops` | 店铺公开列表 | `[ShopSummary]` |
 | POST | `/shops` | 雇小妖注册 | `Shop` |
 | GET | `/shops/{id}` | 一家店的完整数据 | `Shop` |
@@ -260,7 +260,7 @@
     "question_ms": 1764672000000,
     "received_ms": 1764672000512,
     "timings": { "model_ms": 0, "server_ms": 512 },
-    "answer_source": "client_echo:local",
+    "answer_source": "kb",
     "answer": "早上十点到晚上十点。",
     "failed": false,
     "error": "",

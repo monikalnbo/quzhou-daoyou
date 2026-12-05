@@ -37,9 +37,11 @@ const STUB_KEY: &str = "sk-stub-0123456789abcdef";
 const STUB_MODEL: &str = "stub-thinking-model";
 const STUB_REASONING: &str = "用户问的是胡柚保存，先想温度：常温、阴凉通风；再看湿度：别闷袋。";
 const STUB_ANSWER: &str = "胡柚放在阴凉通风处，别装进密封袋，能多存两三周。";
-/// 必须命中内置知识库的条目：应用层只有在本地答上来之后才会把提问交给
-/// 模型网关（见 `ask_inner`）。这条是 `assets/kb.json` 里现成的胡柚问答。
-const QUESTION: &str = "胡柚什么时候买最好？";
+/// 必须**不命中**内置知识库的提问：v0.3.0 起应用层只在本地没答上来时才把提问
+/// 交给模型网关（见 `ask_inner`），命中知识库时模型只做润色、来源仍是 `kb`。
+/// 这条问句不含任何 KB 关键词、也没有够格的二字片段重合（score = 0），
+/// 所以会走到 AI 作答，来源是 `ai`。
+const QUESTION: &str = "你们店几点关门？";
 
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
@@ -127,6 +129,7 @@ fn wire(tag: &str) -> (String, Arc<TraceStore>, Arc<PlatformAdmin>) {
         api_key: STUB_KEY.to_string(),
         model: STUB_MODEL.to_string(),
         ai_enabled: true,
+        answer_confidence_threshold: sanguai_domain::DEFAULT_CONFIDENCE_THRESHOLD,
     });
     let config: Arc<dyn ConfigRepository> = store.clone();
     // 密码定死成本文件里的 ADMIN_PWD：不读环境变量 / 磁盘上的密码文件，
