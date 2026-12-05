@@ -667,7 +667,7 @@ impl eframe::App for MerchantApp {
 
         // ① 顶部固定区：页眉 / 页签（聊天页再加头像台），不随消息滚动。
         egui::TopBottomPanel::top("merchant-top")
-            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 12.0)))
+            .frame(kit::header_frame())
             .show(ctx, |ui| {
                 kit::header(ui, "三小妖上岗 · 商家端", "小妖替你守店", "商家上下文");
                 // 第 22 项 / 需求②：顶部常驻「套餐名 · 今日剩余 N 次（已用 M / 共 T）」。
@@ -766,7 +766,7 @@ impl eframe::App for MerchantApp {
 
         // ② 底部固定区：快捷 chips + 输入行。
         egui::TopBottomPanel::bottom("merchant-compose")
-            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(24.0, 10.0)))
+            .frame(egui::Frame::none().fill(kit::C_BG).inner_margin(egui::Margin::symmetric(kit::HEADER_PAD_X, kit::SP3)))
             .show(ctx, |ui| self.view_chat_compose(ui));
 
         // ③ 中间：消息区自己滚动，头像台始终固定在顶部。
@@ -780,7 +780,7 @@ impl MerchantApp {
     fn bind_hint(&mut self, ui: &mut egui::Ui) {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("先绑定你的店铺").size(19.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("先绑定你的店铺").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
             ui.add_space(4.0);
             ui.label(
                 RichText::new("商家端只访问本店数据。已有店铺就从下面选一家绑定；还没有就去「雇小妖」注册一家。")
@@ -835,7 +835,8 @@ impl MerchantApp {
         let monster = monster_by_id(&shop.monster);
         // 头像台直接落在页面米白上：只有一个圆框，外面没有卡片/底板。
         // 它和上方页眉/页签一起在 TopBottomPanel::top 里固定，不随消息滚动。
-        kit::avatar_stage2(
+        // 评审第 13 项：值班页用精简圆径（104），把省下来的高度让给消息与今日数据条。
+        kit::avatar_stage_sized(
             ui,
             &self.assets,
             &monster,
@@ -843,10 +844,45 @@ impl MerchantApp {
             true,
             -1.0,
             Some(&format!("{} · 值班中", shop.name)),
+            kit::STAGE_COMPACT_R,
         );
+        // 评审第 13 项：今日咨询量 / 剩余额度 / 未转人工 → 顶部数据条（一行三格），
+        // 数据全部来自已有的 stats / quota / session 轮询，不新增请求。
+        self.duty_data_bar(ui);
         // 需求⑤：本店值班小妖选择。三只小妖由后台 `/monster` 接口给出（不写死
         // 名字），选中即写回后台店铺聚合，下次拉取以后台为准。
         self.view_monster_picker(ui, &shop);
+    }
+
+    /// 值班页顶部数据条（评审第 13 项）：今日咨询量 / 剩余额度 / 待人工会话。
+    /// 三格都复用已有轮询结果，没有数据的那格显示「—」，不额外发请求。
+    fn duty_data_bar(&mut self, ui: &mut egui::Ui) {
+        let today = match &self.stats {
+            Some(s) => match s.shop_total {
+                Some(n) => format!("{n} 次"),
+                None => format!("{} 次", s.total),
+            },
+            None if !self.stats_status.is_empty() => "暂时取不到".to_string(),
+            None => "—".to_string(),
+        };
+        let remaining = match &self.quota {
+            Some(q) => format!("{} / {}", q.quota_remaining, q.quota_total),
+            None if self.quota_failed => "暂时取不到".to_string(),
+            None => "—".to_string(),
+        };
+        let pending = match self.session.as_ref().map(|s| s.state.as_str()) {
+            Some("waiting_human") => "1 个".to_string(),
+            _ => "0 个".to_string(),
+        };
+        kit::data_bar(
+            ui,
+            &[
+                ("今日咨询量", today, kit::C_INK),
+                ("套餐剩余额度", remaining, kit::C_TEAL),
+                ("未转人工", pending, kit::C_RED),
+            ],
+        );
+        ui.add_space(kit::SP2);
     }
 
     /// 小妖选择行：当前值班 + 候选（id/名字都来自后台）。
@@ -907,7 +943,7 @@ impl MerchantApp {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("自动回复记录").size(19.0).strong().color(kit::C_TEAL));
+                ui.label(RichText::new("自动回复记录").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
                 ui.add_space(8.0);
                 if kit::ghost_button(ui, "立即刷新").clicked() {
                     self.next_ops_poll = std::time::Instant::now();
@@ -1180,7 +1216,7 @@ impl MerchantApp {
     fn view_register(&mut self, ui: &mut egui::Ui) {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("雇小妖上岗").size(19.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("雇小妖上岗").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
             ui.add_space(4.0);
             ui.label(
                 RichText::new("填完提交到后台，小妖当场上岗。老板的问题会先生成占位答案，之后在「问答管理」里补成正式答案。")
@@ -1257,7 +1293,7 @@ impl MerchantApp {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(if self.qa_editing.is_some() { "修改问答" } else { "新增问答" })
-                    .size(19.0)
+                    .size(kit::FS_SECTION)
                     .strong()
                     .color(kit::C_TEAL),
             );
@@ -1335,7 +1371,7 @@ impl MerchantApp {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(format!("本店问答（{} 条）", shop.qa.len()))
-                    .size(17.0)
+                    .size(kit::FS_SECTION)
                     .strong()
                     .color(kit::C_TEAL),
             );
@@ -1384,7 +1420,7 @@ impl MerchantApp {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("本店今日咨询")
-                            .size(19.0)
+                            .size(kit::FS_SECTION)
                             .strong()
                             .color(kit::C_TEAL),
                     );
