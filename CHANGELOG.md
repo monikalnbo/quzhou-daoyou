@@ -1,5 +1,16 @@
 # 更新日志
 
+## v0.5.5（2026-12-06）
+
+把 v0.5.4 清理步骤自己的 bug 修掉（B 版 zip 仍没发出来）：
+
+- v0.5.4 的清理会先把 `dist-b/server/logs` 整个目录删掉，同一批里还排着
+  `dist-b/server/logs/server-*.log`；`$ErrorActionPreference = "Stop"` 下
+  再删一个已不存在的文件就抛 `Cannot find path`，打包步骤红在清理语句上。
+- 修法：按路径深度从浅到深删，删前 `Test-Path` 跳过已随父目录消失的条目，
+  删除本身加 `-ErrorAction SilentlyContinue`；复查断言把 `*.log` 也算上。
+- 版本号 0.5.5 全量对齐（各 crate、`Cargo.lock`、`control_layer/main.py VERSION`、README）。
+
 ## v0.5.4（2026-12-06）
 
 接着 v0.5.3 把 B 版 zip 没发出来的问题一次修干净：

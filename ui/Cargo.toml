@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-ui"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 description = "三小妖上岗 — 共享 egui 设计系统与聊天组件（接口层共用，不进动态库）"
 
