@@ -775,8 +775,15 @@ fn merchant_endpoints_write_back_to_backend() {
 fn quota_is_isolated_between_shops() {
     let srv = start_server("quota_per_shop");
     // 两家店各注册一次。
+    //
+    // 注意：`POST /v1/shops` 生成的店铺 id 精确到秒（`custom-<年月日时分秒>`），
+    // 同一秒内注册两家会拿到同一个 id，后面的店直接覆盖前面的店——那样测的
+    // 就不是「两家店」了。这里故意跨过一秒再注册第二家，确保确实是两家店。
     let mut ids = Vec::new();
-    for name in ["跨店验证甲铺", "跨店验证乙铺"] {
+    for (i, name) in ["跨店验证甲铺", "跨店验证乙铺"].iter().enumerate() {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
         let (s, v) = post(
             &srv.addr,
             "/v1/shops",
@@ -789,9 +796,14 @@ fn quota_is_isolated_between_shops() {
             }),
         );
         assert_eq!(s, 200, "注册店铺失败：{v}");
+        assert_eq!(v["data"]["name"], *name, "返回的应是刚注册的这家店：{v}");
         ids.push(v["data"]["id"].as_str().unwrap().to_string());
     }
     let (shop_a, shop_b) = (ids[0].clone(), ids[1].clone());
+    assert_ne!(
+        shop_a, shop_b,
+        "两家店必须拿到不同的 id，否则这条用例证明不了「跨店隔离」"
+    );
 
     // A 店连着提问，直到额度用完（演示套餐每店 20 次）。
     let mut a_ok = 0;
