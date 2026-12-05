@@ -18,6 +18,8 @@ SANGUAI_PORT="${SANGUAI_PORT:-8642}"
 CONTROL_PORT="${SANGUAI_CONTROL_PORT:-8650}"
 CTRL_BIN="$HERE/control_layer/sanguai-control"
 CTRL_PY="$HERE/control_layer/main.py"
+# 控制层配置固定落在包内，重启后配置与 token 都还在。
+CTRL_CONFIG="$HERE/control_layer/config.json"
 export SANGUAI_PORT
 
 say() { printf '%s\n' "$*"; }
@@ -36,11 +38,14 @@ run_binary() {
 }
 
 control_run() {
+  # 配置固定写在包内 control_layer/config.json，显式传 --config 双保险：
+  # 控制层单文件版运行时会解压到 /tmp/_MEI*，不指定的话老版本会把配置写进临时目录，
+  # 进程一退配置和 token 就没了。
   # 优先用打进包里的独立二进制（不要求用户装 Python）
   if [ -x "$CTRL_BIN" ]; then
-    "$CTRL_BIN" "$@"
+    "$CTRL_BIN" --config "$CTRL_CONFIG" "$@"
   elif command -v python3 >/dev/null 2>&1; then
-    python3 "$CTRL_PY" "$@"
+    python3 "$CTRL_PY" --config "$CTRL_CONFIG" "$@"
   else
     say "提示：这个包里的控制层二进制起不来，系统也没有 python3；聊天仍可用（Rust 后台自带本地兜底）。"
     return 127

@@ -19,6 +19,10 @@
   python main.py --port 8651          # 临时换端口
   python main.py --selftest           # CI 自检：临时端口起服 → /healthz → 退出码
 打包：GitHub Actions 里用 PyInstaller --onefile 产 `sanguai-control.exe`。
+
+配置文件位置：**始终在控制层程序自己所在的目录**（config.json，权限 0600）。
+PyInstaller 单文件版也一样——它虽然运行时会解压到系统临时目录，但配置不会写进
+那里（否则进程一退出配置和 token 就没了），而是写回用户点击的那个可执行文件旁边。
 """
 
 import argparse
@@ -46,7 +50,20 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+def app_dir():
+    """控制层程序自己所在的目录（配置就落在它旁边）。
+
+    不能用常量 HERE：PyInstaller --onefile 会把程序解压到 /tmp/_MEI*（Windows 是
+    %TEMP%\\_MEI*），此时 __file__ 指向那个临时目录，进程退出就被删掉，配置和
+    管理 token 跟着一起没。frozen 时 sys.executable 才是用户真正点击的那份程序。
+    """
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+HERE = app_dir()
+# 配置（含各模型源的 api_key 与管理 token）固定写在程序同目录，不落临时目录。
 CONFIG_PATH = os.path.join(HERE, "config.json")
 
 # 默认配置：不含任何密钥；key 一律留空，由后台 / 配置文件填。
@@ -157,6 +174,14 @@ class State:
     def apply(self, new_cfg, actor, action, detail):
         """先校验、再整体替换：校验失败时线上配置一点不动。"""
         self.validate(new_cfg)
+        # 管理 token 由控制层自己持有，不跟整批配置走：GET /config 返回的是打码后的
+        # "****"，界面把它原样 PUT 回来时不能把线上 token 覆盖掉，否则重启后 load_config
+        # 发现 token 是 "****"/空，会另生成一个，用户之前记的 token 就全失效了。
+        # 首次启动（无 token）时允许调用方指定。
+        if not (self.cfg.get("control_token") or ""):
+            new_cfg["control_token"] = new_cfg.get("control_token") or os.urandom(12).hex()
+        else:
+            new_cfg["control_token"] = self.cfg["control_token"]
         with self.lock:
             self.cfg = new_cfg
             self._audit(actor, action, "config", detail)
@@ -164,13 +189,20 @@ class State:
         self.save()
 
     def save(self):
+        """原子写 + 收紧权限：配置文件里有 api_key 和 control_token，不能让同机
+        其他用户读到。先写 0600 的 .tmp，再 os.replace 换上去（替换保留权限）。"""
         try:
             with self.lock:
                 data = json.dumps(self.cfg, ensure_ascii=False, indent=2)
             tmp = CONFIG_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, CONFIG_PATH)
+            if hasattr(os, "chmod"):
+                os.chmod(CONFIG_PATH, 0o600)
         except OSError as e:
             log(f"配置写盘失败（内存里已生效）：{e}")
 
