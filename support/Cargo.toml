@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-support"
-version = "1.0.0"
+version = "0.2.3"
 edition = "2021"
 description = "三小妖上岗 — 客服端（人工客服上下文）：登录 / 待接待列表 / 会话详情与回复，与商家账号权限隔离"
 
