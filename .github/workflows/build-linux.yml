@@ -53,6 +53,10 @@ jobs:
           done
           # 让 target/release/ 本身也自包含：libstd 拷到 exe 同目录和 deps/，
           # 这样把整个 target/release 拷到别处也能直接跑（$ORIGIN 与 $ORIGIN/deps）。
+          # 缓存还原后 target/release/deps 有时不是目录（run 47472267758 报
+          # `cp: cannot create regular file 'target/release/deps/': Not a directory`），
+          # 先确认它真的是目录再往里放。
+          if [ ! -d target/release/deps ]; then rm -rf target/release/deps; mkdir -p target/release/deps; fi
           cp "$STD_SO" target/release/
           cp "$STD_SO" target/release/deps/
           find dist-linux -maxdepth 2 -type f | sort
