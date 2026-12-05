@@ -77,8 +77,9 @@ jobs:
           export LIBPINYIN_PREFIX="$PWD/build/install"
           export LD_LIBRARY_PATH="$LIBPINYIN_PREFIX/lib:${LD_LIBRARY_PATH:-}"
           cargo build --release --manifest-path probe-b/step2/Cargo.toml -v
-          echo "=== linked libs ==="
-          ldd probe-b/step2/target/release/libpinyin-probe | grep -E "pinyin|glib|db" || true
+          echo "=== linked libs (with sysroot on path) ==="
+          LD_LIBRARY_PATH="$LIBPINYIN_PREFIX/lib:$(rustc --print sysroot)/lib" \
+            ldd probe-b/step2/target/release/libpinyin-probe | grep -E "pinyin|glib|db|libstd" || true
 
       - name: Run Rust probe (real candidates)
         shell: bash
@@ -88,7 +89,9 @@ jobs:
           # 仓库根 .cargo/config.toml 设了 -C prefer-dynamic，可执行文件依赖 rustup
           # 工具链 sysroot 下的 libstd-*.so；rpath 只写了 $ORIGIN/deps，CI 里必须
           # 显式把 sysroot/lib 加进 LD_LIBRARY_PATH。
-          export LD_LIBRARY_PATH="$PWD/build/install/lib:$(rustc --print sysroot)/lib:${LD_LIBRARY_PATH:-}"
+          STD_SO=$(find "$(rustc --print sysroot)" /home/runner/.rustup -name 'libstd-*.so' 2>/dev/null | head -1)
+          echo "libstd located at: ${STD_SO:-<not found>}"
+          export LD_LIBRARY_PATH="$PWD/build/install/lib:$(dirname "${STD_SO:-/usr/lib}"):${LD_LIBRARY_PATH:-}"
           echo "=== systemdir check ==="
           ls "$LIBPINYIN_DATA" | head -20
           probe-b/step2/target/release/libpinyin-probe | tee probe-out.txt
