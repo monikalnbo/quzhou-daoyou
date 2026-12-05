@@ -1,0 +1,60 @@
+name: IME probe B (libpinyin)
+
+# 分支 B 最小探针：只在 ubuntu-latest 验证「libpinyin 能否被 Rust 链接并真实调用」。
+# 与主构建 workflow 完全分离，推本分支只触发这一个。
+on:
+  push:
+    branches:
+      - feat/ime-probe-libpinyin
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04   # 与既有 Linux 构建同一基线（glibc 2.35）
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install probe toolchain (apt)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config libglib2.0-dev libdb++-dev sqlite3
+          pkg-config --modversion glib-2.0
+          g++ --version | head -1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build libpinyin 2.10.2 from official tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/libpinyin
+          cd build/libpinyin
+          # 2.10.2 release tarball 自带完整模型数据（data/*.table + interpolation2.text），
+          # 不需要联网下载 model20.text。
+          curl -sSL -o libpinyin-2.10.2.tar.gz \
+            https://github.com/libpinyin/libpinyin/releases/download/2.10.2/libpinyin-2.10.2.tar.gz
+          echo "2c29d9dfd1e0dc521fa654b300cc5560bad82d6bed42e4b3ec9d71098fb26d80  libpinyin-2.10.2.tar.gz" \
+            | sha256sum -c -
+          tar xzf libpinyin-2.10.2.tar.gz
+          cd libpinyin-2.10.2
+          ./configure --prefix="$PWD/../../install" --with-dbm=BerkeleyDB \
+            CXXFLAGS="-O2 -fPIC"
+          make -j"$(nproc)"
+          make install
+          echo "=== installed ==="
+          find ../../install -maxdepth 3 -type f | sort
+          du -sh ../../install/lib/libpinyin.so* ../../install/share/libpinyin/data/*
+
+      - name: Build Rust probe (skeleton this step)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls probe-b/step1
+          echo "step1 placeholder"
