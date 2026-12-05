@@ -395,7 +395,7 @@ jobs:
 
             ## 不用另装 Python
 
-            Linux 包里的控制层是打包好的单文件程序（`control_layer/sanguai-control`），Windows 包同样自带，用户不需要装 Python。控制层只是模型调用 / 路由那一层，起不来也不影响后台自带兜底回复。
+            Windows 包里的控制层是 `control_layer/sanguai-control.exe`，Linux 包里是 `control_layer/sanguai-control`，都是打包好的单文件程序，用户不需要装 Python。它负责模型调用 / 路由 / 限流 / 统计；不启动它，后台自带本地兜底回复，聊天照样能用。
 
             ## 配置
 

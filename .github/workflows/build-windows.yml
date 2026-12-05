@@ -1186,15 +1186,25 @@ jobs:
       - name: Strip CI run state from dist
         shell: bash
         run: |
-          # 前面几步都在 dist/ 里真跑过 exe：运行日志、本地存储库（sanguai_*_db）
-          # 都是「这台机器上跑出来的用户数据」，不能跟着分发包走。
-          # 用户在第一次双击时会自己生成，不用我们带。
-          find dist -maxdepth 3 \( -name "logs" -o -name "*.log" -o -name "sanguai_*_db" \) -print -exec rm -rf {} + 2>/dev/null || true
-          left=$(find dist -maxdepth 3 \( -name "logs" -o -name "*.log" -o -name "sanguai_*_db" \) -print)
+          # 前面几步都在 dist/ 里真跑过 exe：运行日志、本地存储库都是
+          # 「这台机器上跑出来的用户数据」，不能跟着分发包走。
+          # 三端客户端用 sanguai_visitor_db / sanguai_merchant_db / sanguai_support_db，
+          # 后台用 sanguai_db / sanguai_admin_db —— 共同特征是都以 sanguai 开头、
+          # 以 _db 结尾，统一按这个名字收（以前只写 sanguai_*_db，后台的
+          # sanguai_db 匹配不上，带着 demo 知识库和设置进了 v0.2.0 的 zip。
+          # 用户第一次双击时程序会自己重建空库并灌内置知识库，不用我们带）。
+          find dist -maxdepth 3 \( -name "logs" -o -name "*.log" -o -name "sanguai*_db" \) -print -exec rm -rf {} + 2>/dev/null || true
+          left=$(find dist -maxdepth 3 \( -name "logs" -o -name "*.log" -o -name "sanguai*_db" \) -print)
           if [ -n "$left" ]; then
             echo "dist 里仍有运行残留："; echo "$left"; exit 1
           fi
-          echo "==== dist 已清理：无 logs / *.log / sanguai_*_db ===="
+          # 逐目录硬判：库里一个目录都不许剩（防止 find 的 -exec 在某些平台上静默失败）。
+          for d in visitor merchant server support; do
+            for p in dist/$d/sanguai*_db; do
+              if [ -e "$p" ]; then echo "STILL PRESENT: $p"; exit 1; fi
+            done
+          done
+          echo "==== dist 已清理：无 logs / *.log / sanguai*_db ===="
 
       - name: Stage resources + manifest
         shell: bash
@@ -1290,9 +1300,10 @@ jobs:
           [ -s dist/docs/telemetry.md ] || { echo "MISSING dist/docs/telemetry.md"; fail=1; }
           [ -s "dist/README-WINDOWS-快速开始.md" ] || { echo "MISSING dist/README-WINDOWS-快速开始.md"; fail=1; }
           [ "$fail" = "0" ] || { echo "分发自检失败"; exit 1; }
-          # 日志目录绝对不能进包：运行日志是用户机器上的东西，不该跟着分发。
-          if find dist -maxdepth 3 \( -name "*.log" -o -name "logs" -o -name "sanguai_*_db" \) | grep -q .; then
-            echo "dist 里混进了 logs/、*.log 或 sanguai_*_db，必须排除"
+          # 日志目录和本地库绝对不能进包：都是用户机器上的东西，不该跟着分发。
+          # 库名一律 sanguai*_db（含后台的 sanguai_db），不是 sanguai_*_db。
+          if find dist -maxdepth 3 \( -name "*.log" -o -name "logs" -o -name "sanguai*_db" \) | grep -q .; then
+            echo "dist 里混进了 logs/、*.log 或 sanguai*_db，必须排除"
             exit 1
           fi
           # 不许弹黑色控制台窗口：从 PE 头直接读，exe 必须是 GUI 子系统（2），
@@ -1339,8 +1350,36 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
+          # 控制层 exe 由上一个 job（control-layer）在 Windows 上打好并上传成
+          # artifact SanXiaoYao-ControlLayer。v0.2.0 漏下了这一步，zip 里没有
+          # control_layer/，release 说明却写着「Windows 包同样自带」，属于不实描述。
+          # 这里真下载、放进去，漏了就让打包失败，而不是发一个缺件的包。
+          $dest = Join-Path $env:RUNNER_TEMP "ctrl-artifact"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name SanXiaoYao-ControlLayer --dir $dest
+          if ($LASTEXITCODE -ne 0) { throw "下载控制层 artifact 失败（SanXiaoYao-ControlLayer）" }
+          $ctrlExe = Get-ChildItem $dest -Recurse -Filter "sanguai-control.exe" | Select-Object -First 1
+          if (-not $ctrlExe) { throw "artifact 里没有 sanguai-control.exe" }
+          New-Item -ItemType Directory -Force "dist/control_layer" | Out-Null
+          Copy-Item $ctrlExe.FullName "dist/control_layer/sanguai-control.exe"
+          $ctrlReadme = Get-ChildItem $dest -Recurse -Filter "README.md" | Select-Object -First 1
+          if ($ctrlReadme) { Copy-Item $ctrlReadme.FullName "dist/control_layer/README.md" }
+
+          # 打进包之前先跑一次控制层自检，确认拷进来的这份能跑。
+          & "dist/control_layer/sanguai-control.exe" --selftest
+          if ($LASTEXITCODE -ne 0) { throw "包内控制层自检失败" }
+
           Copy-Item LICENSE dist/
           if (Test-Path README-WINDOWS-快速开始.md) { Copy-Item README-WINDOWS-快速开始.md dist/ }
+
+          # 再扫一遍：库目录 / 运行日志不许混进 zip。
+          foreach ($p in (Get-ChildItem dist -Recurse -Directory -Filter "sanguai*_db")) { throw "zip 里混进了本地库：$($p.FullName)" }
+          foreach ($p in (Get-ChildItem dist -Recurse -Directory -Filter "logs")) { throw "zip 里混进了日志目录：$($p.FullName)" }
+          if (-not (Test-Path "dist/control_layer/sanguai-control.exe")) { throw "zip 里缺 control_layer/sanguai-control.exe" }
+
           Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-${{ github.ref_name }}.zip"
 
       # Windows 流水线也往同一个 release 挂它的 zip，body 与 Linux 流水线保持一致。
@@ -1370,7 +1409,7 @@ jobs:
 
             ## 不用另装 Python
 
-            Linux 包里的控制层是打包好的单文件程序（`control_layer/sanguai-control`），Windows 包同样自带，用户不需要装 Python。控制层只是模型调用 / 路由那一层，起不来也不影响后台自带兜底回复。
+            Windows 包里的控制层是 `control_layer/sanguai-control.exe`，Linux 包里是 `control_layer/sanguai-control`，都是打包好的单文件程序，用户不需要装 Python。它负责模型调用 / 路由 / 限流 / 统计；不启动它，后台自带本地兜底回复，聊天照样能用。
 
             ## 配置
 

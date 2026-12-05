@@ -5,16 +5,16 @@
 
 ---
 
-## 第 1 步：从 GitHub Actions 下载安装包
+## 第 1 步：从 GitHub Release 下载安装包
 
-1. 用浏览器打开仓库页面：`https://github.com/monikalnbo/quzhou-daoyou`。
-2. 点页面上方的 **Actions** 标签。
-3. 在左侧点 **Build Windows**。
-4. 在列表最上面选**最新一次带绿色对勾**的运行记录，点进去。
-5. 页面拉到最下面，找到 **Artifacts** 区域。
-6. 点 **SanXiaoYao-Windows** 下载，浏览器会得到一个 `SanXiaoYao-Windows.zip`。
+1. 用浏览器打开发布页：`https://github.com/monikalnbo/quzhou-daoyou/releases`。
+2. 选最新那个版本（例如 `三小妖上岗 v0.2.0`）。
+3. 在页面下方 **Assets** 里点 `SanXiaoYao-Windows-v0.2.0.zip` 下载。
+   - 文件名里的版本号跟着发布走，以页面上的实际名字为准。
+   - 仓库是公开的，不需要登录 GitHub。
 
-> 没有绿色对勾的那次不要下，说明打包失败了。
+> 想从 Actions 下也可以（需要登录 GitHub，产物会过期）：Actions → **Build Windows** →
+> 最新一次带绿色对勾的运行 → 页面最下面 **Artifacts** → `SanXiaoYao-Windows`。
 
 ## 第 2 步：解压
 
@@ -45,6 +45,9 @@ SanXiaoYao-Windows\
 ├── support\        客服端
 │   ├── sanguai-support.exe        ← 双击这个
 │   ├── （同样三个 dll + std dll + 怎么运行.txt）
+├── control_layer\  （Python 控制层单文件程序，自愿使用）
+│   ├── sanguai-control.exe
+│   └── README.md
 ├── assets\         （资源，复现用，不影响运行）
 ├── scripts\
 ├── resource-manifest.txt          （资源清单，带 sha256）
@@ -76,6 +79,16 @@ SanXiaoYao-Windows\
 
 > 只想让后台在后台跑、不显示窗口：在 `server\` 文件夹的地址栏输入 `cmd` 回车，
 > 再执行 `sanguai-server.exe --headless`。这个黑色窗口同样不要关。
+
+**不想装 Python 也能用；想用完整的模型调用层，再启动控制层（可跳过）**
+
+包里的 `control_layer\sanguai-control.exe` 是打包好的单文件程序，不依赖 Python。
+它负责「调上游大模型 / 路由 / 限流 / 统计」；不启动它，后台自带本地兜底回复，聊天照样能用。
+
+1. 在 `control_layer\` 文件夹的地址栏输入 `cmd` 回车。
+2. 执行 `sanguai-control.exe`（默认监听 `127.0.0.1:8650`）；停止就关掉这个黑窗口或按 `Ctrl+C`。
+3. 到后台界面的「端点 / 模型」设置里，把控制层打开、地址填 `http://127.0.0.1:8650`。
+   （控制层连不上时，后台会自动回退到内置路由，不会让聊天挂掉。）
 
 ## 第 5 步：放行 Windows 防火墙（局域网 / 手机访问才需要）
 
