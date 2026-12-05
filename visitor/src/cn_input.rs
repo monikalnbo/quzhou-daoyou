@@ -343,10 +343,13 @@ mod tests {
 
     #[test]
     fn exact_full_pinyin_comes_first() {
+        // 全拼完全相等的词一定排第一，哪怕词库里还有更长的前缀命中
+        // （`cesuo` 也有「厕所在哪里 / 厕所在哪」两档前缀，先给「厕所」）。
         let c = lookup("menpiao", 8);
         assert_eq!(c.first().map(|e| e.word), Some("门票"));
         let c = lookup("cesuo", 8);
         assert_eq!(c.first().map(|e| e.word), Some("厕所"));
+        assert_eq!(c.first().map(|e| e.pinyin), Some("cesuo"));
     }
 
     #[test]
