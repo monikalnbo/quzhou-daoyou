@@ -1,0 +1,150 @@
+# 三小妖上岗 · 游客端自绘拼音词库（Linux 用，Windows 走系统输入法）
+# 格式：拼音<TAB>词<TAB>声母缩写<TAB>常用度
+#   - 拼音：全小写、不带声调、不带空格；声母缩写的字母数必须等于词的汉字数。
+#   - 常用度：1 最常用（候选里排前面），9 最少用。同一档里短词优先。
+#   - 只收景区场景口语词：问路、门票、时间、厕所、美食、价格、投诉、求助等。
+#   - 这是给公用机游客点的词库，刻意做小做准；冷僻字、人名、方言词打不出。
+#
+# —— 基本问答 ——
+nihao	你好	nh	1
+xiexie	谢谢	xx	1
+qingwen	请问	qw	1
+zaijian	再见	zj	2
+duibuqi	对不起	dbq	2
+keyi	可以	ky	2
+bukeyi	不可以	bky	2
+youmeiyou	有没有	ymy	2
+xuyao	需要	xy	2
+yaobuyao	要不要	yby	2
+bangzhu	帮助	bz	2
+bangmang	帮忙	bm	2
+#
+# —— 问路 / 方位 ——
+zenmezou	怎么走	zmz	1
+zenmequ	怎么去	zmq	1
+nali	哪里	nl	2
+zainali	在哪里	znl	1
+zainalimai	在哪里买	znlm	2
+chukou	出口	ck	2
+rukou	入口	rk	2
+ditu	地图	dt	2
+daohang	导航	dh	2
+duoyuan	多远	dy	2
+zuoche	坐车	zc	2
+gongjiaoche	公交车	gjc	2
+dache	打车	dc	2
+buxing	步行	bx	2
+fujin	附近	fj	2
+luxian	路线	lx	2
+tingchechang	停车场	tcc	2
+#
+# —— 景区 / 门票 ——
+jingqu	景区	jq	1
+menpiao	门票	mp	1
+menpiaoduoshaoqian	门票多少钱	mpdsq	1
+duoshaoqian	多少钱	dsq	1
+duoshaoqianyizhang	多少钱一张	dsqyz	1
+shoupiaochu	售票处	spc	1
+xueshengpiao	学生票	xsp	1
+laorenpiao	老人票	lrp	1
+ertongpiao	儿童票	etp	1
+mianpiao	免票	mp	2
+keyijinma	可以进吗	kyjm	2
+youkezhongxin	游客中心	ykzx	2
+daoyou	导游	dy	2
+jiangjie	讲解	jj	2
+jicun	寄存	jc	2
+xingli	行李	xl	2
+#
+# —— 时间 / 开放 ——
+shijian	时间	sj	1
+jidiankaimen	几点开门	jdkm	1
+jidianguanmen	几点关门	jdgm	1
+yingyeshijian	营业时间	yysj	1
+kaifangshijian	开放时间	kfsj	1
+kaimen	开门	km	2
+guanmen	关门	gm	2
+zaoshang	早上	zs	2
+wanshang	晚上	ws	2
+jintian	今天	jt	1
+mingtian	明天	mt	1
+xianzai	现在	xz	1
+yingyezhong	营业中	yyz	3
+#
+# —— 厕所 / 配套 ——
+xishoujian	洗手间	xsj	1
+cesuozainali	厕所在哪里	csznl	1
+cesuozaina	厕所在哪	cszn	1
+fujinyoucesuo	附近有厕所	fjycs	1
+shangdian	商店	sd	2
+jinianpin	纪念品	jnp	2
+techan	特产	tc	2
+chongdian	充电	cd	2
+reshui	热水	rs	2
+heshui	喝水	hs	2
+maishui	卖水	ms	3
+lunyi	轮椅	ly	2
+yingerche	婴儿车	yec	2
+wuzhangai	无障碍	wza	3
+zhusu	住宿	zs	2
+jiudian	酒店	jd	2
+minsu	民宿	ms	2
+#
+# —— 美食 ——
+chifan	吃饭	cf	1
+nalichifan	哪里吃饭	nlcf	1
+haochi	好吃	hc	2
+meishi	美食	ms	1
+tese	特色	ts	2
+xiaochi	小吃	xc	2
+canting	餐厅	ct	2
+fandian	饭店	fd	2
+#
+# —— 价格 / 优惠 ——
+jiage	价格	jg	1
+pianyi	便宜	py	2
+pianyidian	便宜点	pyd	1
+taiguile	太贵了	tgl	1
+youhui	优惠	yh	2
+dazhe	打折	dz	2
+#
+# —— 投诉 / 求助 ——
+tousu	投诉	ts	1
+woyaotousu	我要投诉	wyts	1
+fuwubuhao	服务不好	fwbh	2
+taidubuhao	态度不好	tdbh	2
+tuikuan	退款	tk	2
+qiuzhu	求助	qz	2
+jinji	紧急	jj	2
+jingcha	警察	jc	2
+yiyuan	医院	yy	2
+yaodian	药店	yd	2
+yinhang	银行	yh	3
+#
+# —— 游玩 / 安全 ——
+haowan	好玩	hw	2
+fengjing	风景	fj	2
+tuijian	推荐	tj	2
+paizhao	拍照	pz	2
+nalipaizhao	哪里拍照	nlpz	2
+zhaopian	照片	zp	2
+xiaohai	小孩	xh	2
+laoren	老人	lr	2
+anquan	安全	aq	2
+weixian	危险	wx	2
+xiaoxin	小心	xx	2
+jinzhi	禁止	jz	2
+paidui	排队	pd	2
+renduo	人多	rd	2
+xiayu	下雨	xy	2
+tianqi	天气	tq	2
+#
+# —— 单字（打首个音就能选到，兜底用）——
+men	门	m	1
+che	车	c	1
+ren	人	r	2
+shui	水	s	2
+fan	饭	f	2
+#
+# —— 补充高频组合 ——
+menkou	门口	mk	2

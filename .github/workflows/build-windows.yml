@@ -229,6 +229,50 @@ jobs:
           }
           Write-Host "游客端输入框/上滑键盘集成测试通过：$n 个"
 
+      # Linux 自绘中文输入法的纯逻辑：`visitor/data/pinyin_common.tsv` 词库加载、
+      # 全拼 / 前缀 / 声母缩写三级匹配与优先级、以及「拼音串 → 光标处替换成词」。
+      # 词库用 `include_str!` 编进 lib，所以这一步在 Windows runner 上也能跑
+      # （它不是赶 Windows 的代码路径，但没有平台 API 依赖）。
+      - name: Unit tests (visitor self-drawn pinyin input dictionary + matching)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --lib cn_input -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "自绘拼音输入法单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 18) { throw "自绘拼音输入法单测只跑了 $n 个，少于预期的 18 个" }
+          foreach ($need in @("dict_loads_and_covers_scenic_scenes", "dict_entries_are_well_formed", "exact_full_pinyin_comes_first", "abbreviation_matches", "class_priority_exact_then_prefix_then_abbr", "commit_replaces_typed_pinyin_at_cursor", "enter_commits_pending_pinyin_before_sending")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "自绘拼音输入法纯逻辑单测通过：$n 个"
+
+      # Windows 原生输入法：这里不装 IME，而是把 winit 转给 egui 的那串
+      # `egui::Event::Ime(Preedit/Commit)` 原样喂进 `TextEdit`，验证 egui 的真实行为：
+      # 组字时 preedit 渲染成光标处的高亮选区、Commit 插在光标不在末尾、
+      # 组字中退格不删已上屏汉字、组字中回车不发送。
+      # 注意：这是 egui 输入管线层面的验证，真机 IME 的皮肤/候选窗仍需在
+      # Windows 桌面上人工点一次（报告里如实写了这一条）。
+      - name: Integration test (Windows IME preedit/commit through egui)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --test ime_input -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "系统输入法集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 7) { throw "系统输入法集成测试只跑了 $n 个，少于预期的 7 个" }
+          foreach ($need in @("preedit_is_rendered_as_selection_highlight_at_cursor", "ime_commit_inserts_at_cursor_not_at_end", "backspace_during_composition_does_not_delete_committed_hanzi", "enter_during_composition_does_not_send_pinyin")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "系统输入法 preedit/commit 集成测试通过：$n 个"
+
       - name: Integration test (ESC force-exit through egui input pipeline)
         timeout-minutes: 15
         shell: pwsh

@@ -298,6 +298,18 @@ struct VisitorApp {
     kbd_rect: Option<egui::Rect>,
     /// 提问键盘的大小写开关（和退出密码键盘的 `vk_shift` 分开，互不影响）。
     ask_shift: bool,
+    /// 输入框的光标位置（字符下标）。键盘 / 候选按它插字，
+    /// 每帧从 `TextEdit` 的 state 读出、写回，见 [`Self::apply_ask_key`]。
+    ask_cursor: usize,
+    /// 系统中文输入法是否正在组字（由 winit 的 `Ime::Preedit` 带出来）：
+    /// 组字中按回车不发送、不收起键盘，免得把半截拼音发出去。
+    ime_composing: bool,
+    /// 输入框的 egui id：键盘改完文本要把光标写回它的 state。
+    ask_te_id: Option<egui::Id>,
+    /// Linux 自绘拼音输入的中/英模式（Windows 恒为 En，中文交给系统输入法）。
+    cn_phase: CnPhase,
+    /// 这一帧的候选列表（Linux 中文模式，按光标前的拼音算，绘制时同步算好）。
+    cn_candidates: Vec<&'static cn_input::Entry>,
     exit_tx: Sender<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     exit_rx: Receiver<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     /// 上一次真正应用过的正文字号：滑条变化时才重排界面、落盘。
@@ -360,7 +372,14 @@ pub use sanguai_visitor::idle::{idle_limit_secs as context_idle_reset_secs, RESE
 
 use sanguai_visitor::idle::should_archive as context_should_archive;
 use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
+use sanguai_visitor::cn_input::{self, Phase as CnPhase};
 use sanguai_visitor::kiosk_input::{self, AskKey, Layer as AskLayer};
+
+/// 自绘中文输入（Linux 线）只在 Linux 上开：Windows 走系统输入法，
+/// 自己在键盘上加「中」只会和微软拼音抢键盘。
+fn cn_panel_enabled() -> bool {
+    cfg!(target_os = "linux")
+}
 
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
@@ -526,6 +545,11 @@ impl VisitorApp {
             compose_rect: None,
             kbd_rect: None,
             ask_shift: false,
+            ask_cursor: 0,
+            ime_composing: false,
+            ask_te_id: None,
+            cn_phase: CnPhase::En,
+            cn_candidates: Vec::new(),
             exit_tx,
             exit_rx,
             last_font: pf.font_body,
@@ -777,8 +801,18 @@ impl VisitorApp {
     /// 这里只负责画和收点击，返回被按下的键。`kbd_h` 是**动画中的**面板高度：
     /// 按键按目标高度排版、整块从面板底部推上来，所以滑出的过程是连续的。
     fn draw_ask_keyboard(&mut self, ui: &mut egui::Ui) -> Option<AskKey> {
-        let target_h = kiosk_input::panel_height(ui.ctx().screen_rect().height(), self.kbd_layer);
+        let screen_h = ui.ctx().screen_rect().height();
+        let extra = self.ask_extra_h();
+        let target_h = kiosk_input::panel_height_with(screen_h, self.kbd_layer, extra);
         let mut pressed = None;
+        // Linux 中文模式：先按光标前的拼音算好候选，候选条和点击都用这一份。
+        let cands = if self.cn_phase == CnPhase::Zh {
+            cn_input::lookup(&self.cn_typed(), cn_input::MAX_CANDIDATES)
+        } else {
+            Vec::new()
+        };
+        self.cn_candidates = cands;
+        let mut cand_click = None;
         // 面板高度是动画中的 kbd_h，内容却按完整的 target_h 排版、贴面板底往上长：
         // 面板还矮的时候上半截被裁掉，看上去就是从底边连续推上来的。
         let panel = ui.max_rect();
@@ -817,10 +851,14 @@ impl VisitorApp {
                 let row_w = ui.available_width();
                 // 行高按当前屏幕能给的键盘高度算：矮屏（被 45% 上限压下来）时
                 // 字符行会矮一点，但「发送 / 收起」等功能键永远完整可点。
-                let key_h = kiosk_input::key_row_height(
-                    ui.ctx().screen_rect().height(),
-                    layer,
-                );
+                let key_h = kiosk_input::key_row_height_with(screen_h, layer, extra);
+                // Linux 中文：候选条放在字符键上面（键盘最上一行）。
+                if cn_panel_enabled() && self.cn_phase == CnPhase::Zh {
+                    if let Some(i) = self.draw_cn_candidates(ui, row_w) {
+                        cand_click = Some(i);
+                    }
+                    ui.add_space(kiosk_input::GAP);
+                }
                 for row in kiosk_input::rows_for(layer) {
                     ui.horizontal(|ui| {
                         match layer {
@@ -860,9 +898,12 @@ impl VisitorApp {
                     ui.add_space(kiosk_input::GAP);
                 }
                 // ── 功能行：层切换 / 大写 / 空格 / 退格 / 清空 / 收起 / 发送 ──
+                // Linux 上再多一个「中/英」键，功能行切成 9 个键位。
                 let can_send = !self.thinking && !self.input_offline()
                     && !self.ask_text.trim().is_empty();
-                let w = (row_w - kiosk_input::GAP * 7.0) / 8.0;
+                let cn = cn_panel_enabled();
+                let n_func = if cn { 9.0 } else { 8.0 };
+                let w = (row_w - kiosk_input::GAP * (n_func - 1.0)) / n_func;
                 ui.horizontal(|ui| {
                     let fh = kiosk_input::FUNC_H;
                     let alpha_label = if self.kbd_layer == AskLayer::Symbol { "字母" } else { "符号" };
@@ -871,6 +912,9 @@ impl VisitorApp {
                     }
                     if key(ui, "常用词", self.kbd_layer == AskLayer::Word, w, fh) {
                         pressed = Some(AskKey::Word);
+                    }
+                    if cn && key(ui, self.cn_phase.label(), false, w, fh) {
+                        pressed = Some(AskKey::Lang);
                     }
                     if key(ui, if self.ask_shift { "小写" } else { "大写" }, false, w, fh) {
                         pressed = Some(AskKey::Shift);
@@ -892,7 +936,143 @@ impl VisitorApp {
                     }
                 });
             });
+        // 候选条被点中时，在这里直接上屏（要改输入框文本和光标，键盘绘制函数只认得键）。
+        if let Some(pos) = cand_click {
+            if let Some(word) = self.cn_candidates.get(pos).map(|e| e.word) {
+                let ctx = ui.ctx().clone();
+                self.commit_cn_candidate(&ctx, word);
+            }
+        }
         pressed
+    }
+
+    /// 自绘键盘收到一个「不改内容」以外的键：统一在光标处改文本，再把光标写回输入框。
+    ///
+    /// 键盘 / 候选和 `TextEdit` 抢同一份 `ask_text` 时，光标必须同步：
+    /// 这里改完文本立刻把 `ask_cursor` 写进 `TextEdit` 的 state，
+    /// 下一帧 `TextEdit` 画出来的光标就在词后面，不会跳回末尾。
+    fn apply_ask_key(&mut self, ctx: &egui::Context, key: AskKey) {
+        if kiosk_input::apply_at(&mut self.ask_text, &mut self.ask_cursor, key, &mut self.ask_shift) {
+            self.ask_cursor = self.ask_cursor.min(self.ask_text.chars().count());
+            self.store_ask_cursor(ctx);
+        }
+    }
+
+    /// 光标位置写回 `TextEdit` 的 state（键盘改过文本后必须调）。
+    fn store_ask_cursor(&self, ctx: &egui::Context) {
+        let Some(id) = self.ask_te_id else { return };
+        let mut st =
+            egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        st.cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(self.ask_cursor),
+            )));
+        st.store(ctx, id);
+    }
+
+    /// 光标前是不是还挂着一小段没上屏的拼音。
+    ///
+    /// * Windows：系统输入法组字时 egui 会发 `ImeEvent::Preedit` / `Commit`，
+    ///   组字中给 [`Self::ime_composing`] 置真（在 `update` 里读 `ctx.input`）；
+    /// * Linux：自绘输入没有 preedit，判断按「光标前连着的字母串能在词库里查到候选」。
+    ///
+    /// 两种情况下回车/发送都不该把半截拼音当成问题发出去。
+    fn ask_pending_pinyin(&self) -> bool {
+        if self.ime_composing {
+            return true;
+        }
+        if cn_panel_enabled() && self.cn_phase == CnPhase::Zh {
+            let typed = self.cn_typed();
+            return typed.chars().any(|c| c.is_ascii_alphabetic()) && cn_input::first(&typed).is_some();
+        }
+        false
+    }
+
+    /// 把光标前的拼音换成候选词（Linux 自绘输入的上屏动作）。
+    fn commit_cn_candidate(&mut self, ctx: &egui::Context, word: &'static str) {
+        let typed = self.cn_typed();
+        // 拼音段里可能夹着分隔符（`'` / 空格），删的时候按**实际字符数**删，
+        // 不能按规范化后的字母数删（否则会少删掉分隔符）。
+        let typed_len = typed.chars().count();
+        self.ask_cursor = cn_input::commit_at(
+            &mut self.ask_text,
+            self.ask_cursor,
+            typed_len,
+            word,
+            kiosk_input::MAX_ASK_LEN,
+        );
+        self.store_ask_cursor(ctx);
+    }
+
+    /// Linux 键盘最上面那行候选条：拼音 → 候选字/词，点一下上屏。
+    ///
+    /// 返回被点中的候选下标（在 [`Self::cn_candidates`] 里的位置）。
+    fn draw_cn_candidates(&self, ui: &mut egui::Ui, row_w: f32) -> Option<usize> {
+        let typed = self.cn_typed();
+        let mut clicked = None;
+        let h = kiosk_input::CAND_H;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = kiosk_input::GAP * 0.5;
+            // 左边固定放「拼音回显」，让游客看得见自己打的是哪几个音。
+            let echo = if typed.is_empty() { "中".to_string() } else { typed.clone() };
+            let mut tag = egui::RichText::new(echo).size(kit::T_AUX);
+            tag = if typed.is_empty() { tag.color(kit::C_GREY) } else { tag.color(kit::C_TEAL) };
+            let echo_w = (row_w * 0.18).clamp(56.0, 220.0);
+            ui.add_sized([echo_w, h], egui::Label::new(tag).truncate());
+            if typed.is_empty() {
+                ui.label(
+                    egui::RichText::new("点字母打拼音，右边选字；常用词在「常用词」层")
+                        .size(kit::T_AUX)
+                        .color(kit::C_GREY),
+                );
+                return;
+            }
+            if self.cn_candidates.is_empty() {
+                ui.label(
+                    egui::RichText::new("没这个词：换几个音，或切「英」打英文")
+                        .size(kit::T_AUX)
+                        .color(kit::C_GREY),
+                );
+                return;
+            }
+            let rest = ui.available_width();
+            let n = self.cn_candidates.len() as f32;
+            let w = ((rest - kiosk_input::GAP * 0.5 * (n - 1.0)) / n).max(24.0);
+            for (i, e) in self.cn_candidates.iter().enumerate() {
+                if ui
+                    .add_sized(
+                        [w, h],
+                        egui::Button::new(
+                            egui::RichText::new(e.word).size(kit::T_BODY).color(kit::C_INK),
+                        )
+                        .fill(kit::C_BG)
+                        .stroke(egui::Stroke::new(1.0_f32, kit::C_TEAL))
+                        .rounding(egui::Rounding::same(kit::R_XS)),
+                    )
+                    .clicked()
+                {
+                    clicked = Some(i);
+                }
+            }
+        });
+        clicked
+    }
+
+    /// 键盘里除字符行以外的额外一行高度（候选条）。
+    fn ask_extra_h(&self) -> f32 {
+        if cn_panel_enabled() && self.cn_phase == CnPhase::Zh {
+            kiosk_input::CAND_H
+        } else {
+            0.0
+        }
+    }
+
+    /// 光标前正在组的拼音（已经进输入框的那段），候选条据此出词。
+    fn cn_typed(&self) -> String {
+        if self.cn_phase != CnPhase::Zh {
+            return String::new();
+        }
+        cn_input::typed_before_cursor(&self.ask_text, self.ask_cursor)
     }
 
     fn do_send(&mut self, text: String) {
@@ -1819,6 +1999,27 @@ impl eframe::App for VisitorApp {
         self.poll_quota(ctx);
         self.poll_handoff(ctx);
         self.poll_exit(ctx);
+        // ── 系统输入法组字状态（Windows 主交付平台）──────────────────────
+        // egui-winit 把 winit 的 `WindowEvent::Ime` 原样转成 `egui::Event::Ime`：
+        //   Preedit / Enabled → 正在组字（拼音还没上屏）
+        //   Commit / Disabled → 组字结束
+        // 组字中回车必须交给输入法上屏，不能当「发送」（见下面的发送判定）。
+        // 注意：这些事件只用于「能不能发」这一个开关，真正的 preedit 渲染与
+        // commit 插字由 egui 自己的 `TextEdit` 处理（见 tests/ime_input.rs）。
+        let ime_state = ctx.input(|i| {
+            let mut composing = self.ime_composing;
+            for ev in &i.events {
+                if let egui::Event::Ime(ime) = ev {
+                    match ime {
+                        egui::ImeEvent::Enabled => composing = true,
+                        egui::ImeEvent::Preedit(t) => composing = !t.is_empty(),
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => composing = false,
+                    }
+                }
+            }
+            composing
+        });
+        self.ime_composing = ime_state;
         self.run_demo(ctx);
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -1937,7 +2138,7 @@ impl eframe::App for VisitorApp {
         //    最后的消息区（CentralPanel）自然只剩中间 —— 键盘一升，消息区随之变矮。
         let mut action = None;
         let sess = self.cur_sess.clone();
-        let target_h = kiosk_input::panel_height(screen.height(), self.kbd_layer);
+        let target_h = kiosk_input::panel_height_with(screen.height(), self.kbd_layer, self.ask_extra_h());
         let kbd_h = target_h * self.kbd_anim;
         self.kbd_rect = if self.kbd_anim > 0.001 {
             Some(egui::Rect::from_min_max(
@@ -1956,7 +2157,13 @@ impl eframe::App for VisitorApp {
                         match k {
                             AskKey::Send => {
                                 let t = self.ask_text.trim().to_string();
-                                if !t.is_empty() && !self.thinking && !self.input_offline() {
+                                // 还有拼音没上屏（或系统输入法正在组字）时，发送键不生效：
+                                // 先选字/上屏，再发问题，别把半截拼音当问题发出去。
+                                if !t.is_empty()
+                                    && !self.thinking
+                                    && !self.input_offline()
+                                    && !self.ask_pending_pinyin()
+                                {
                                     action = Some(kit::ChatAction::Send(t));
                                 }
                             }
@@ -1977,8 +2184,17 @@ impl eframe::App for VisitorApp {
                                 };
                             }
                             AskKey::Shift => self.ask_shift = !self.ask_shift,
+                            // 中/英切换（Linux 自绘输入用）：切到英文只影响字母键去哪，
+                            // 输入框里已经打好的字一个不动。
+                            AskKey::Lang => {
+                                self.cn_phase = self.cn_phase.toggled();
+                                self.cn_candidates.clear();
+                                // 切回英文时把还没上屏的拼音留在输入框里，游客能看见、
+                                // 能退格；这里不替他删（删不删是游客自己的事）。
+                            }
                             other => {
-                                kiosk_input::apply(&mut self.ask_text, other, &mut self.ask_shift);
+                                // 按真实光标插字：键盘和候选、系统输入法共用同一套编辑规则。
+                                self.apply_ask_key(ctx, other);
                             }
                         }
                     }
@@ -1997,17 +2213,34 @@ impl eframe::App for VisitorApp {
                     // ── 真正的文字输入框（本轮恢复）──────────────────────────
                     // 上一版把输入整个换成了「点一句直接问」的按钮，这里改回可自由输入的
                     // 文本框：点它 → 下面那块自绘键盘滑上来，它自己抬到键盘上方。
+                    //
+                    // 两个平台只差「字符从哪来」：Windows 由系统 IME 把 `ImeEvent::Commit`
+                    // 直接交给这个 `TextEdit`；Linux 由自绘键盘/候选条通过
+                    // [`Self::apply_ask_key`] / [`Self::commit_cn_candidate`] 改同一份
+                    // `ask_text`。插入点、退格、选区、清空、粘贴全部走 `TextEdit` 自己那套，
+                    // 所以我们只需要在两路写完之后**把光标写回 state**，两套实现不会打架。
                     ui.horizontal(|ui| {
                         let send_w = 104.0;
                         let te_w = (ui.available_width() - send_w - kit::SP2).max(120.0);
-                        let resp = ui.add_sized(
-                            [te_w, kit::H_CTRL],
-                            egui::TextEdit::singleline(&mut self.ask_text)
-                                .hint_text("点这里打字问小妖")
-                                .font(egui::TextStyle::Body)
-                                .margin(egui::vec2(kit::SP3, kit::SP2))
-                                .char_limit(kiosk_input::MAX_ASK_LEN),
-                        );
+                        // `id_salt` 固定输入框的 Id：自绘键盘改完文本后要按这个 Id
+                        // 把光标位置写回去（`store_ask_cursor`），否则下一帧光标会跳回末尾。
+                        let out = egui::TextEdit::singleline(&mut self.ask_text)
+                            .id_salt("visitor-ask-input")
+                            .hint_text("点这里打字问小妖")
+                            .font(egui::TextStyle::Body)
+                            .margin(egui::vec2(kit::SP3, kit::SP2))
+                            .char_limit(kiosk_input::MAX_ASK_LEN)
+                            .desired_width(te_w)
+                            .min_size(egui::vec2(te_w, kit::H_CTRL))
+                            .show(ui);
+                        let resp = out.response;
+                        self.ask_te_id = Some(resp.id);
+                        // 把真实的插入点同步给键盘：Linux 候选按「光标前这段拼音」出词，
+                        // 所以游客先把光标点到句子中间再打字也能对上。
+                        if let Some(r) = out.cursor_range {
+                            self.ask_cursor =
+                                r.primary.ccursor.index.min(self.ask_text.chars().count());
+                        }
                         // 点框（或键盘收起后 Tab 进来）就打开键盘；键盘开着且框是空的，
                         // 再点一下收起 —— 微信式规则，判定函数在 kiosk_input 里单测过。
                         if resp.clicked() || resp.gained_focus() {
@@ -2018,13 +2251,28 @@ impl eframe::App for VisitorApp {
                         // 工作人员插了实体键盘：回车直接发送（和点「发送」同一路径）。
                         // 单行 TextEdit 收到回车会交出焦点，所以用 lost_focus + 同帧回车判定，
                         // 与 egui 官方文档推荐的写法一致。
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        // IME 正在组字时回车是「上屏」，不是「发送」：半截拼音不许发出去。
+                        if !self.ime_composing
+                            && resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
                             let t = self.ask_text.trim().to_string();
                             if !t.is_empty() && can_ask {
                                 action = Some(kit::ChatAction::Send(t));
                             }
                         }
-                        let send_live = can_ask && !self.ask_text.trim().is_empty();
+                        // 组字中按回车是「上屏」，这一帧不能顺手把问题发出去。
+                        //
+                        // 实现上的取舍：回车交给 egui 自己处理（它组字时会吃掉回车、
+                        // 把首选词 commit 进框），本帧 `lost_focus` 大概率不成立，
+                        // 所以只信 `lost_focus + 同帧 Enter`；但万一输入法把回车透传成
+                        // Key 事件，`lost_focus` 会为真 —— 这时键盘上按过回车
+                        // （`key_pressed`，不是 `key_released`）就绝不能发。
+                        // 为了兼顾「用鼠标点了发送键」这种不影响焦点的路径，这里不分
+                        // 平台统一按 `ime_composing` + 光标拼音判断，见 `ask_pending_pinyin`。
+                        let send_live = can_ask
+                            && !self.ask_text.trim().is_empty()
+                            && !self.ask_pending_pinyin();
                         let send = ui.add_enabled(
                             send_live,
                             egui::Button::new(
@@ -2037,7 +2285,7 @@ impl eframe::App for VisitorApp {
                         );
                         if send.clicked() {
                             let t = self.ask_text.trim().to_string();
-                            if !t.is_empty() && can_ask {
+                            if !t.is_empty() && can_ask && !self.ask_pending_pinyin() {
                                 action = Some(kit::ChatAction::Send(t));
                             }
                         }

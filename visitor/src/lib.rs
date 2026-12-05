@@ -8,6 +8,7 @@
 //! `sanguai-visitor` 这个 exe 在 Windows 上是 GUI 子系统
 //! （`#![cfg_attr(windows, windows_subsystem = "windows")]`），没有控制台时
 //! 测试框架的输出并不可靠；而 lib 的测试目标一定是普通控制台程序。
+pub mod cn_input;
 pub mod idle;
 pub mod kiosk;
 pub mod kiosk_input;

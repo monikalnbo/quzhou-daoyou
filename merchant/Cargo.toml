@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-merchant"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "三小妖上岗 — 商家端（商家上下文）：本店客服 / 雇小妖注册 / 本店问答管理，只访问本店数据"
 

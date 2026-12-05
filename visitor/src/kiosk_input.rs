@@ -9,10 +9,16 @@
 //! * 两个「收起」判定：[`input_click_toggles_open`]（空输入再点一下收起）、
 //!   [`tap_is_outside`]（点键盘与输入条以外的空白处收起）。
 //!
-//! 说明（如实）：键盘是自绘的，**不走系统输入法，不支持拼音/手写等中文合成输入**。
-//! 能打的是英文字母（大小写）、数字、中英文标点、空格，外加一层「常用词」胶囊
-//! （点一下把词追加进输入框，词本身可以继续用退格删改）。中文自由造句不在能力范围内，
-//! 界面上也如实标注。
+//! 中文两条路（界面上按平台分）：
+//! * Windows：中文交给系统输入法（微软拼音），egui/winit 把 preedit / commit 送进
+//!   输入框，自绘键盘只负责英文、数字、标点；
+//! * Linux：系统输入法（fcitx5 / ibus）接不稳，这里自绘一层简化拼音候选
+//!   （纯逻辑在 [`crate::cn_input`]，词库文件 `visitor/data/pinyin_common.tsv`）。
+//!   冷僻字、人名、方言词打不出，界面上如实标注。
+//!
+//! 键盘往输入框写字统一走 [`crate::cn_input::replace_before`]（按光标插入 / 替换），
+//! 所以句子中间接着打也不会把后半句冲掉；光标 / 选区 / 剪贴板仍是 `egui::TextEdit`
+//! 自己管，两个平台共用同一套编辑逻辑，差别只在「字符从哪来」。
 
 /// 输入框最多能打多少字（防止公用机上有人一直按）。
 pub const MAX_ASK_LEN: usize = 120;
@@ -37,6 +43,9 @@ pub const MAX_SCREEN_RATIO: f32 = 0.45;
 
 /// 面板最小高度，避免极端窄屏上压成一条线。
 pub const MIN_PANEL_H: f32 = 160.0;
+
+/// Linux 中文候选条的高度（键盘最上一行：拼音回显 + 候选字/词）。
+pub const CAND_H: f32 = 38.0;
 
 /// 键盘层：字母数字 / 符号（含中文标点）/ 常用词。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -66,6 +75,8 @@ pub enum AskKey {
     Space,
     /// 追加第 n 个常用词。
     Phrase(usize),
+    /// 中文 / 英文切换（只在 Linux 的自绘拼音输入里出现）。
+    Lang,
     /// 收起键盘。
     Hide,
     /// 发送。
@@ -143,7 +154,13 @@ pub fn rows_for(layer: Layer) -> Vec<Vec<AskKey>> {
 
 /// 键盘面板的自然高度（按行数算，不含屏幕上限）。
 pub fn natural_height(layer: Layer) -> f32 {
-    (row_count(layer) as f32 * (ROW_H + GAP)) + FUNC_H + PAD * 2.0
+    natural_height_with(layer, 0.0)
+}
+
+/// 自然高度 + 额外一行（Linux 中文候选条）。`extra` 是那一行的键高，间距另加。
+pub fn natural_height_with(layer: Layer, extra: f32) -> f32 {
+    let extra = if extra > 0.0 { extra + GAP } else { 0.0 };
+    (row_count(layer) as f32 * (ROW_H + GAP)) + FUNC_H + PAD * 2.0 + extra
 }
 
 /// 键盘面板的实际高度：自然高度夹在 [`MIN_PANEL_H`] 与屏幕的
@@ -156,37 +173,65 @@ pub fn panel_height(screen_h: f32, layer: Layer) -> f32 {
     natural_height(layer).clamp(MIN_PANEL_H, cap)
 }
 
+/// 带候选条的面板高度（Linux 中文模式）。上限仍是屏幕的 [`MAX_SCREEN_RATIO`]，
+/// 矮屏上候选条优先保住（它只有一行），字符行由 [`key_row_height_with`] 压。
+pub fn panel_height_with(screen_h: f32, layer: Layer, extra: f32) -> f32 {
+    let cap = (screen_h * MAX_SCREEN_RATIO).max(MIN_PANEL_H);
+    natural_height_with(layer, extra).clamp(MIN_PANEL_H, cap)
+}
+
 /// 每一行字符键实际能用的高度。
 ///
 /// 正常屏幕（全屏 1080 / 窗口 720 / 640）就是 [`ROW_H`]；只有屏幕矮到
 /// `panel_height` 被 [`MAX_SCREEN_RATIO`] 压下来时，才按剩余空间把行高压小，
 /// 保证「字符行 + 功能行」不会被面板底边裁掉（发送键永远点得到）。
 pub fn key_row_height(screen_h: f32, layer: Layer) -> f32 {
+    key_row_height_with(screen_h, layer, 0.0)
+}
+
+/// 同上，但面板里多一行（候选条）：先扣掉候选条那一行，再压字符行。
+pub fn key_row_height_with(screen_h: f32, layer: Layer, extra: f32) -> f32 {
     let n = row_count(layer) as f32;
-    let panel = panel_height(screen_h, layer);
-    let usable = panel - FUNC_H - PAD * 2.0 - GAP * n;
+    let panel = panel_height_with(screen_h, layer, extra);
+    let extra_h = if extra > 0.0 { extra + GAP } else { 0.0 };
+    let usable = panel - FUNC_H - PAD * 2.0 - GAP * n - extra_h;
     (usable / n).clamp(8.0, ROW_H)
 }
 
-/// 按一个键改输入串。返回 true 表示内容变了（界面据此重绘 / 清空提示）。
+/// 按一个键改输入串（追加到末尾）。返回 true 表示内容变了。
+///
+/// 保留这个签名给「没有光标概念」的调用方和单测；界面实际走 [`apply_at`]，
+/// 按真实光标位置插字 —— 两者共用 [`crate::cn_input::replace_before`]，
+/// 不会出现「键盘走一套、候选走另一套」的问题。
+pub fn apply(input: &mut String, key: AskKey, shift: &mut bool) -> bool {
+    let mut cursor = input.chars().count();
+    apply_at(input, &mut cursor, key, shift)
+}
+
+/// 按一个键，在**光标处**改输入串，并同步光标位置。
 ///
 /// 只在这里改文本，界面不自己拼字符串，CI 才能直接验证「按键 → 输入内容」。
-pub fn apply(input: &mut String, key: AskKey, shift: &mut bool) -> bool {
+/// 光标由调用方从 `egui::TextEdit` 的 state 里取 / 存：键盘按光标插字，
+/// 选区、粘贴、Ctrl+A 这些仍交给 `TextEdit` 自己处理。
+pub fn apply_at(input: &mut String, cursor: &mut usize, key: AskKey, shift: &mut bool) -> bool {
+    use crate::cn_input;
     match key {
         AskKey::Char(c) => {
             if input.chars().count() >= MAX_ASK_LEN {
                 return false;
             }
-            input.push(if *shift { c.to_ascii_uppercase() } else { c });
+            let c = if *shift { c.to_ascii_uppercase() } else { c };
+            let s = c.to_string();
+            *cursor = cn_input::replace_before(input, *cursor, 0, &s, MAX_ASK_LEN);
             true
         }
-        AskKey::Space => apply(input, AskKey::Char(' '), shift),
+        AskKey::Space => apply_at(input, cursor, AskKey::Char(' '), shift),
         AskKey::Phrase(i) => match WORDS.get(i) {
             Some(w) => {
                 if input.chars().count() >= MAX_ASK_LEN {
                     return false;
                 }
-                input.push_str(w);
+                *cursor = cn_input::replace_before(input, *cursor, 0, w, MAX_ASK_LEN);
                 true
             }
             None => false,
@@ -195,16 +240,22 @@ pub fn apply(input: &mut String, key: AskKey, shift: &mut bool) -> bool {
             *shift = !*shift;
             false
         }
-        AskKey::Back => input.pop().is_some(),
+        AskKey::Back => {
+            let before = *cursor;
+            *cursor = cn_input::delete_before(input, *cursor);
+            *cursor != before
+        }
         AskKey::Clear => {
             if input.is_empty() {
+                *cursor = 0;
                 return false;
             }
             input.clear();
+            *cursor = 0;
             true
         }
-        // 切层 / 收起 / 发送不改内容，由界面处理。
-        AskKey::Sym | AskKey::Word | AskKey::Hide | AskKey::Send => false,
+        // 切层 / 切语言 / 收起 / 发送不改内容，由界面处理。
+        AskKey::Sym | AskKey::Word | AskKey::Lang | AskKey::Hide | AskKey::Send => false,
     }
 }
 
@@ -381,6 +432,28 @@ mod tests {
         assert!(natural_height(Layer::Word) < natural_height(Layer::Alpha));
         // 动画时长必须是正数，否则滑出没有过程。
         assert!(ANIM_SECS > 0.0);
+    }
+
+    #[test]
+    fn apply_at_inserts_at_cursor_not_only_at_end() {
+        // 光标停在「去玩」中间：字母键插在光标处，退格删光标前一个字。
+        let mut input = String::from("去玩");
+        let mut cursor = 1;
+        let mut shift = false;
+        assert!(apply_at(&mut input, &mut cursor, AskKey::Char('a'), &mut shift));
+        assert_eq!(input, "去a玩");
+        assert_eq!(cursor, 2);
+        assert!(apply_at(&mut input, &mut cursor, AskKey::Back, &mut shift));
+        assert_eq!(input, "去玩");
+        assert_eq!(cursor, 1);
+        // 常用词也是插在光标处，不是追加。
+        assert!(apply_at(&mut input, &mut cursor, AskKey::Phrase(0), &mut shift));
+        assert_eq!(input, "去你好玩");
+        assert_eq!(cursor, 3);
+        // 清空把光标归零。
+        assert!(apply_at(&mut input, &mut cursor, AskKey::Clear, &mut shift));
+        assert_eq!(input, "");
+        assert_eq!(cursor, 0);
     }
 
     #[test]
