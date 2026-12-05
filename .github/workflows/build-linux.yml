@@ -398,6 +398,19 @@ jobs:
           done
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
 
+      # 计费 / 客服单测（`support::tests`，含额度按店拆分）在 Windows 侧一直有，
+      # Linux 侧此前缺口。补上，避免只有 Windows 才能发现的问题。
+      - name: "Unit tests (support / billing)"
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-infrastructure --lib support::tests -- --test-threads=1 --nocapture 2>&1 | tee /tmp/support_tests.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "support 单测失败（退出码 $code），原文见上" >&2; exit 1; fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/support_tests.log
+
       # ---- CI 补强：集成测试在 Linux 上也跑一遍 ----
       # 以前这些测试只在 windows-latest 跑，Linux 侧没人验证，GLIBC 超标才漏到发布包。
       # 先 --no-run 编译一次快速暴露编译问题，再逐个 --test 真跑；

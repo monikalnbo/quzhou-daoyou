@@ -1539,7 +1539,12 @@ mod tests {
         let usage = b.usage_by_shop();
         assert_eq!(usage.len(), 3, "应有三格：{usage:?}");
         assert_eq!(usage[0]["shop_id"], "");
-        assert_eq!(usage[0]["quota_used"], 19);
+        // 未绑定那格只在上面问过 1 次，已用是 1（不是剩余 19）。
+        assert_eq!(usage[0]["quota_used"], 1, "未绑定格应记 1 次：{usage:?}");
+        assert_eq!(usage[1]["shop_id"], "shop-a");
+        assert_eq!(usage[1]["quota_used"], 20);
+        assert_eq!(usage[2]["shop_id"], "shop-b");
+        assert_eq!(usage[2]["quota_used"], 5);
     }
 
     #[test]
