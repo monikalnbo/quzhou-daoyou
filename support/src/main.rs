@@ -433,9 +433,15 @@ impl SupportApp {
             ui.add_space(16.0);
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("后台连接").size(15.0).strong());
+                ui.label(
+                    RichText::new("后台连接")
+                        .size(15.0)
+                        .strong()
+                        .color(kit::C_TEAL),
+                );
                 ui.add_space(6.0);
-                if kit::conn_form(
+                // 评审第 2 项：外层 card_frame 已经是卡片，表单不能再自带一层卡片。
+                if kit::conn_form_flat(
                     ui,
                     &mut self.base_url,
                     &mut self.app_token,

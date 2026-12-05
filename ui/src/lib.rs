@@ -400,6 +400,7 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Re
     let resp = ui.add_sized(
         [w, H_CTRL],
         egui::Button::new(RichText::new(text).color(Color32::WHITE).size(T_BODY))
+            .truncate()
             .fill(color)
             .stroke(egui::Stroke::NONE)
             .rounding(egui::Rounding::same(R_SM)),
@@ -421,6 +422,7 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let resp = ui.add_sized(
         [w, H_CTRL],
         egui::Button::new(RichText::new(text).color(C_TEAL).size(T_BODY))
+            .truncate()
             .fill(C_CARD)
             .stroke(egui::Stroke::new(1.0_f32, C_LINE))
             .rounding(egui::Rounding::same(R_SM)),
@@ -442,6 +444,7 @@ pub fn mini_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let resp = ui.add_sized(
         [w, H_SM],
         egui::Button::new(RichText::new(text).color(C_TEAL).size(T_AUX))
+            .truncate()
             .fill(C_CARD)
             .stroke(egui::Stroke::new(1.0_f32, C_LINE))
             .rounding(egui::Rounding::same(R_SM)),
@@ -767,16 +770,42 @@ pub fn form_input(ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32) -> e
 }
 
 /// 页眉：产品名 + 口号 + 右侧副信息
+///
+/// 评审第 3 项：右侧（坐席名等）可能很长。先量右侧宽度并从总宽里让出来，
+/// 左侧标题再在剩余宽度里截断——宁可标题省略，也不让右侧被挤出屏幕或裁掉。
 pub fn header(ui: &mut egui::Ui, title: &str, sub: &str, right: &str) {
+    let right_galley = ui.painter().layout_no_wrap(
+        right.to_owned(),
+        egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
+        C_GREY,
+    );
+    let right_w = right_galley.size().x;
+    let left_w = (ui.available_width() - right_w - SP4).max(120.0);
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(FS_TITLE).strong().color(C_TEAL));
-            ui.add_space(SP1);
-            ui.label(RichText::new(sub).size(FS_SUB).color(C_RED));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            ui.label(RichText::new(right).size(FS_SUB).color(C_GREY));
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(FS_TITLE)
+                            .strong()
+                            .color(C_TEAL),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(SP1);
+                ui.add(
+                    egui::Label::new(RichText::new(sub).size(FS_SUB).color(C_RED)).truncate(),
+                );
+            },
+        );
+        if !right.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.label(RichText::new(right).size(FS_SUB).color(C_GREY));
+            });
+        }
     });
     ui.add_space(SP4);
 }
@@ -2186,6 +2215,7 @@ pub fn history_panel(
                         .size(T_AUX)
                         .color(if on { Color32::WHITE } else { C_TEAL }),
                 )
+                .truncate()
                 .fill(if on { C_TEAL } else { C_CARD })
                 .stroke(egui::Stroke::new(1.0_f32, C_LINE))
                 .rounding(egui::Rounding::same(R_PILL)),
