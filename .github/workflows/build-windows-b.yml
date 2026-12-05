@@ -379,13 +379,17 @@ jobs:
           $junk += Get-ChildItem dist-b -Recurse -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue
           $junk += Get-ChildItem dist-b -Recurse -Directory -Filter "logs" -ErrorAction SilentlyContinue
           $junk += Get-ChildItem dist-b -Recurse -File -Filter "*.log" -ErrorAction SilentlyContinue
-          foreach ($p in $junk) {
+          # 先删浅的再删深的：删掉 logs/ 之后，里面的 *.log 已经不存在了，
+          # 再删会抛「Cannot find path」（$ErrorActionPreference=Stop）。
+          foreach ($p in ($junk | Sort-Object { $_.FullName.Length } -Unique)) {
+            if (-not (Test-Path -LiteralPath $p.FullName)) { continue }
             Write-Host "打包前清运行残留：$($p.FullName)"
-            Remove-Item $p.FullName -Recurse -Force
+            Remove-Item -LiteralPath $p.FullName -Recurse -Force -ErrorAction SilentlyContinue
           }
           $leftover = @()
           $leftover += Get-ChildItem dist-b -Recurse -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue
           $leftover += Get-ChildItem dist-b -Recurse -Directory -Filter "logs" -ErrorAction SilentlyContinue
+          $leftover += Get-ChildItem dist-b -Recurse -File -Filter "*.log" -ErrorAction SilentlyContinue
           if ($leftover.Count -gt 0) { throw "运行残留清不掉：$($leftover.FullName -join ', ')" }
 
           # 清单在控制层之前生成，这里补一行，避免清单与实际包内容不一致。
