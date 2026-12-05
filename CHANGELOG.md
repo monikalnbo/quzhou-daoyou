@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.5.6（2026-12-06）
+
+补上验收要求的端到端证据：没装中文输入法的机器上，用鼠标点屏幕键盘打整句。
+
+- 新增 `visitor/tests/on_screen_ime.rs`：用生产键盘布局 + egui 真实鼠标事件
+  点字母键，真实 librime 出候选，点候选上屏，点发送；断言整句
+  「我想问洗手间厕所在哪里吗」被原样发出，并断言「门票」「江郎山」可一键上屏。
+- Windows A 版 CI 新增步骤 `Integration test (on-screen keyboard types and sends
+  a full Chinese sentence)`：`SANXIAOYAO_RIME_LIB` 指向随包 `rime.dll`，
+  引擎起不来或回退就红。
+- 分发包内容、界面、词库、许可不变；版本号 0.5.6 全量对齐。
+
 ## v0.5.5（2026-12-06）
 
 把 v0.5.4 清理步骤自己的 bug 修掉（B 版 zip 仍没发出来）：

@@ -1,0 +1,499 @@
+//! 「一台什么都没装的主机 → 用鼠标点屏幕键盘 → 打出整句中文 → 发送」的 CI 证据。
+//!
+//! 这里不模拟输入法的内部状态：**真的开一个 librime 引擎**（A 版自带的那份
+//! `rime.dll` / `librime.so`），把界面里「从输入框文本到候选、从候选到上屏」
+//! 的那段代码（`visitor/src/main.rs` 的 `draw_ask_keyboard` / `commit_cn_candidate`
+//! / `ask_pending_pinyin`）逐行搬成最小同构的 [`Kiosk`]，
+//! 再用 `egui::Context::run` + `RawInput` 的**真实鼠标点击**去点一个按
+//! `kiosk_input::rows_for()` 真排出来的屏幕键盘（生产界面同一份按键布局）。
+//!
+//! 覆盖一条完整链路：
+//!
+//! 1. 点「中」→ 键盘进中文态；
+//! 2. 鼠标一个个点 `wo` `xiang` `wen` ... 的字母键 → 输入框里落下拼音，
+//!    键盘上方出现候选（与生产同一份 `CnBackend`）；
+//! 3. 点候选条上的候选 → 汉字上屏，拼音串被替换掉；
+//! 4. 拼完整句后点「发送」→ 发出的就是那句中文。
+//!
+//! 引擎起不来时 `panic`（CI 上必须红，不能用「自带词库」蒙混过去）：
+//! 这一条要证明的是「主机上没有任何中文输入法，靠包里带的引擎也能打」。
+//!
+//! 屏幕上不放 `TextEdit`：输入框内容是 [`Kiosk::text`]，键盘改写它、候选上屏
+//! 也改写它 —— 与主界面「自绘键盘只管自己的输入串」是同一条数据流。
+//!
+//! B 版（`--no-default-features`）没有引擎，这个测试文件不编译。
+
+#![cfg(feature = "embedded-ime")]
+
+use eframe::egui;
+use sanguai_visitor::cn_input::{self, Phase};
+use sanguai_visitor::kiosk_input::{self, AskKey, Layer};
+use sanguai_visitor::rime::CnBackend;
+
+/// 与 `VisitorApp` 中相关字段一一对应的最小状态机（不含聊天、布局等无关部分）。
+struct Kiosk {
+    cn: CnBackend,
+    phase: Phase,
+    text: String,
+    cursor: usize,
+    shift: bool,
+    composing: bool,
+    candidates: Vec<sanguai_visitor::rime::Candidate>,
+    has_prev: bool,
+    has_next: bool,
+    sent: Option<String>,
+    /// 上一帧画出来的候选矩形（按当前页顺序）。
+    cand_rects: Vec<egui::Rect>,
+    /// 上一帧画出来的键：文字 → 矩形（数字键、字母键、功能键都在里面）。
+    key_rects: Vec<(String, egui::Rect)>,
+    /// 「中 / 英」键矩形（中文模式下才画）。
+    lang_rect: Option<egui::Rect>,
+    /// 「发送」键矩形。
+    send_rect: Option<egui::Rect>,
+}
+
+impl Kiosk {
+    fn new() -> Self {
+        Self {
+            cn: CnBackend::open(),
+            phase: Phase::En,
+            text: String::new(),
+            cursor: 0,
+            shift: false,
+            composing: false,
+            candidates: Vec::new(),
+            has_prev: false,
+            has_next: false,
+            sent: None,
+            cand_rects: Vec::new(),
+            key_rects: Vec::new(),
+            lang_rect: None,
+            send_rect: None,
+        }
+    }
+
+    // ---- 以下三件与 main.rs 一字不差地同构 ----
+
+    /// 同 `VisitorApp::cn_typed`：光标前那段连续拼音。
+    fn cn_typed(&self) -> String {
+        if self.phase != Phase::Zh {
+            return String::new();
+        }
+        cn_input::typed_before_cursor(&self.text, self.cursor)
+    }
+
+    /// 同 `VisitorApp::cn_zh_builtin`：内置中文路径是否生效。
+    fn cn_zh_builtin(&self) -> bool {
+        self.phase == Phase::Zh
+    }
+
+    /// 同 `VisitorApp::commit_cn_candidate`：候选上屏，并把拼音串从输入框里删掉。
+    fn commit_cn_candidate(&mut self, index: usize) {
+        let typed = self.cn_typed();
+        let Some(word) = self.cn.commit(index) else {
+            return;
+        };
+        let typed_len = typed.chars().count();
+        self.cursor = cn_input::commit_at(
+            &mut self.text,
+            self.cursor,
+            typed_len,
+            &word,
+            kiosk_input::MAX_ASK_LEN,
+        );
+        self.candidates.clear();
+        self.has_prev = false;
+        self.has_next = false;
+    }
+
+    /// 同 `VisitorApp::apply_ask_key`：中文组字时空格/数字键是「选字」。
+    fn apply_ask_key(&mut self, key: AskKey) {
+        if self.cn_zh_builtin() && self.composing {
+            match key {
+                AskKey::Space => {
+                    self.commit_cn_candidate(0);
+                    return;
+                }
+                AskKey::Char(c) if c.is_ascii_digit() => {
+                    let n = c.to_digit(10).unwrap_or(0) as usize;
+                    if (1..=self.candidates.len()).contains(&n) {
+                        self.commit_cn_candidate(n - 1);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        kiosk_input::apply_at(&mut self.text, &mut self.cursor, key, &mut self.shift);
+    }
+
+    /// 同 `VisitorApp::ask_pending_pinyin`：拼音没上屏时不许发。
+    fn ask_pending_pinyin(&self) -> bool {
+        if self.cn_zh_builtin() {
+            let typed = self.cn_typed();
+            let has_letters = typed.chars().any(|c| c.is_ascii_alphabetic());
+            return has_letters && (self.composing || cn_input::first(&typed).is_some());
+        }
+        false
+    }
+
+    // ---- 一块与 main.rs 同构的键盘：同一份 `rows_for` 布局 + 候选条 + 功能行 ----
+
+    fn frame(&mut self, ctx: &egui::Context, screen: egui::Rect) {
+        self.key_rects.clear();
+        self.cand_rects.clear();
+        self.lang_rect = None;
+        self.send_rect = None;
+
+        // 同 `draw_ask_keyboard`：先把光标前拼音同步给引擎，再取当前页候选。
+        if self.cn_zh_builtin() {
+            let typed = self.cn_typed();
+            self.cn.sync(&typed);
+            let snap = self.cn.snapshot();
+            self.composing = !snap.candidates.is_empty();
+            self.candidates = snap.candidates;
+            self.has_prev = snap.has_prev;
+            self.has_next = snap.has_next;
+        } else {
+            self.composing = false;
+            self.candidates.clear();
+            self.has_prev = false;
+            self.has_next = false;
+        }
+
+        let target_h = kiosk_input::panel_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H);
+        let panel = egui::Rect::from_min_max(
+            egui::pos2(screen.left(), screen.bottom() - target_h),
+            screen.max,
+        );
+        let key_h = kiosk_input::key_row_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H);
+
+        let mut cand_click = None;
+        let mut pressed: Option<AskKey> = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                let ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(panel)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let row_w = ui.available_width();
+
+                // 候选条（同 `draw_cn_candidates`：左「中/英」、拼音回显、候选按钮）。
+                if self.cn_zh_builtin() {
+                    let h = kiosk_input::CAND_H;
+                    ui.horizontal(|ui| {
+                        let lang = ui.add(
+                            egui::Button::new(phase_label(self.phase))
+                                .min_size(egui::vec2(56.0, h)),
+                        );
+                        if lang.clicked() {
+                            pressed = Some(AskKey::Lang);
+                        }
+                        self.lang_rect = Some(lang.rect);
+                        let typed = self.cn_typed();
+                        let echo = if typed.is_empty() { "中".to_string() } else { typed };
+                        ui.add_sized([140.0, h], egui::Label::new(echo));
+                        for (i, c) in self.candidates.iter().enumerate() {
+                            let b = ui.add(
+                                egui::Button::new(format!("{}.{}", i + 1, c.text))
+                                    .min_size(egui::vec2(72.0, h)),
+                            );
+                            self.cand_rects.push(b.rect);
+                            if b.clicked() {
+                                cand_click = Some(i);
+                            }
+                        }
+                    });
+                    ui.add_space(kiosk_input::GAP);
+                }
+
+                for row in kiosk_input::rows_for(Layer::Alpha) {
+                    ui.horizontal(|ui| {
+                        let w = row_w / row.len() as f32;
+                        for k in row {
+                            if let AskKey::Char(c) = k {
+                                let b = ui.add(
+                                    egui::Button::new(c.to_string())
+                                        .min_size(egui::vec2(w.max(24.0), key_h)),
+                                );
+                                self.key_rects.push((c.to_string(), b.rect));
+                                if b.clicked() {
+                                    pressed = Some(AskKey::Char(c));
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // 功能行（同 main.rs）：中/英（仅中文态）、空格、退格、清空、发送。
+                ui.horizontal(|ui| {
+                    if self.cn_zh_builtin() {
+                        let b = ui.add(
+                            egui::Button::new(phase_label(self.phase))
+                                .min_size(egui::vec2(56.0, kiosk_input::FUNC_H)),
+                        );
+                        self.lang_rect = Some(b.rect);
+                        if b.clicked() {
+                            pressed = Some(AskKey::Lang);
+                        }
+                    }
+                    for (label, key) in [
+                        ("空格", AskKey::Space),
+                        ("退格", AskKey::Back),
+                        ("清空", AskKey::Clear),
+                    ] {
+                        let b = ui.add(
+                            egui::Button::new(label).min_size(egui::vec2(72.0, kiosk_input::FUNC_H)),
+                        );
+                        self.key_rects.push((label.to_string(), b.rect));
+                        if b.clicked() {
+                            pressed = Some(key);
+                        }
+                    }
+                    let b = ui.add(
+                        egui::Button::new("发送").min_size(egui::vec2(72.0, kiosk_input::FUNC_H)),
+                    );
+                    self.send_rect = Some(b.rect);
+                    if b.clicked() {
+                        pressed = Some(AskKey::Send);
+                    }
+                });
+            });
+
+        if let Some(pos) = cand_click {
+            self.commit_cn_candidate(pos);
+        }
+        if let Some(k) = pressed {
+            match k {
+                AskKey::Send => {
+                    // 同 main.rs：还在组字时第一下「发送」先把首选词上屏。
+                    if self.cn_zh_builtin() && self.composing {
+                        self.commit_cn_candidate(0);
+                    } else {
+                        let t = self.text.trim().to_string();
+                        if !t.is_empty() && !self.ask_pending_pinyin() {
+                            self.sent = Some(t);
+                        }
+                    }
+                }
+                AskKey::Lang => {
+                    self.phase = self.phase.toggled();
+                    self.candidates.clear();
+                    self.composing = false;
+                    self.has_prev = false;
+                    self.has_next = false;
+                    self.cn.clear_synced();
+                }
+                other => self.apply_ask_key(other),
+            }
+        }
+    }
+}
+
+fn phase_label(p: Phase) -> &'static str {
+    p.label()
+}
+
+fn screen(w: f32, h: f32) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))
+}
+
+fn raw(screen: egui::Rect, events: Vec<egui::Event>) -> egui::RawInput {
+    let mut r = egui::RawInput::default();
+    r.screen_rect = Some(screen);
+    r.events = events;
+    r
+}
+
+/// 跑一帧：`events` 是这一帧收到的输入事件。
+fn frame_with(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, events: Vec<egui::Event>) {
+    let mut r = raw(scr, events);
+    r.time = Some(ctx.input(|i| i.time) + 0.05);
+    let _ = ctx.run(r, |c| k.frame(c, scr));
+}
+
+/// 停一帧（不点任何东西），让界面把按键 / 候选重新排一遍。
+fn idle(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect) {
+    frame_with(ctx, k, scr, vec![]);
+}
+
+/// 一次真实鼠标点击：按下单独一帧、抬起单独一帧。
+///
+/// egui 的点击判定是「上一帧按下、这一帧抬起」，同一帧内按下又抬起时
+/// `potential_click_id` 会被立刻清掉、点不中；真人用鼠标也是按下和抬起
+/// 落在不同的帧里，所以这里照实分两帧灌进去。
+fn click_pos(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, pos: egui::Pos2) {
+    frame_with(
+        ctx,
+        k,
+        scr,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    frame_with(
+        ctx,
+        k,
+        scr,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }],
+    );
+}
+
+/// 点一下屏幕上写着 `label` 的键；返回是否找到。
+fn click_key(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, label: &str) -> bool {
+    let Some(rect) = k
+        .key_rects
+        .iter()
+        .find(|(l, _)| l == label)
+        .map(|(_, r)| *r)
+    else {
+        return false;
+    };
+    click_pos(ctx, k, scr, rect.center());
+    true
+}
+
+/// 点第 `i` 个候选（按当前页）。
+fn click_candidate(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, i: usize) -> bool {
+    let Some(rect) = k.cand_rects.get(i).copied() else {
+        return false;
+    };
+    click_pos(ctx, k, scr, rect.center());
+    true
+}
+
+/// 点「发送」键。
+fn click_send(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect) {
+    let rect = k.send_rect.expect("键盘上必须有发送键");
+    click_pos(ctx, k, scr, rect.center());
+}
+
+/// 用屏幕键盘点出一串拼音字母（每一键都是真鼠标点击）。
+fn type_pinyin(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, pinyin: &str) {
+    for ch in pinyin.chars() {
+        let label = ch.to_string();
+        assert!(
+            click_key(ctx, k, scr, &label),
+            "屏幕键盘上没有键 {label:?}（当前按键：{:?}）",
+            k.key_rects.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>()
+        );
+        idle(ctx, k, scr);
+    }
+}
+
+#[test]
+fn mouse_on_screen_keyboard_types_and_sends_a_full_chinese_sentence() {
+    let ctx = egui::Context::default();
+    let scr = screen(1280.0, 800.0);
+    let mut k = Kiosk::new();
+    assert_eq!(
+        k.cn.mode().label(),
+        "引擎词库",
+        "CI 上必须真的开起 librime 引擎（不是自带词库）"
+    );
+
+    // 第一帧排出键盘，切到中文（屏幕键盘上的「中/英」键）。
+    idle(&ctx, &mut k, scr);
+    let lang = k.lang_rect.expect("键盘上要有中/英键");
+    click_pos(&ctx, &mut k, scr, lang.center());
+    assert_eq!(k.phase, Phase::Zh, "点「中」后应进入中文态");
+    idle(&ctx, &mut k, scr);
+
+    // 一句完整的问句，逐段拼音：每段用鼠标点字母，再点首选候选上屏。
+    let plan: &[(&str, &str)] = &[
+        ("wo", "我"),
+        ("xiang", "想"),
+        ("wen", "问"),
+        ("xishoujian", "洗手间"),
+        ("cesuo", "厕所"),
+        ("zai", "在"),
+        ("nali", "哪里"),
+    ];
+    let mut sentence = String::new();
+    for (pinyin, expect) in plan {
+        type_pinyin(&ctx, &mut k, scr, pinyin);
+        assert!(
+            !k.candidates.is_empty(),
+            "打完 {pinyin} 后候选条应为空？text={:?} 候选={:?}",
+            k.text,
+            k.candidates
+        );
+        // 「洗手间」是专有词，引擎的候选里必须真有这一条（景区词库生效的直接证据）。
+        assert!(
+            k.candidates.iter().any(|c| c.text == *expect),
+            "{pinyin} 的候选里没有 {expect:?}：{:?}",
+            k.candidates.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+        );
+        let idx = k
+            .candidates
+            .iter()
+            .position(|c| c.text == *expect)
+            .unwrap();
+        assert!(click_candidate(&ctx, &mut k, scr, idx), "候选 {idx} 点不到");
+        assert!(
+            k.text.ends_with(expect),
+            "点完 {expect:?} 后输入框应已上屏：{:?}",
+            k.text
+        );
+        sentence.push_str(expect);
+        idle(&ctx, &mut k, scr);
+    }
+    // 最后再点一个「吗」收句（拼音 ma，首选即「吗」或「嘛」——用候选里挑）。
+    type_pinyin(&ctx, &mut k, scr, "ma");
+    let ma_idx = k
+        .candidates
+        .iter()
+        .position(|c| c.text == "吗")
+        .expect("ma 的候选里应有「吗」");
+    assert!(click_candidate(&ctx, &mut k, scr, ma_idx));
+    sentence.push('吗');
+
+    assert_eq!(k.text, sentence, "输入框里的整句应与逐段上屏结果一致");
+    assert!(sentence.chars().count() >= 10, "整句至少十个字：{sentence}");
+
+    // 点「发送」：这时没有未上屏拼音，应当把整句发出去。
+    idle(&ctx, &mut k, scr);
+    assert!(!k.ask_pending_pinyin(), "拼音都已上屏，发送不应被拦");
+    click_send(&ctx, &mut k, scr);
+    assert_eq!(
+        k.sent.as_deref(),
+        Some(sentence.as_str()),
+        "点发送后发出的应当就是这句中文"
+    );
+}
+
+#[test]
+fn space_and_digit_keys_select_candidates_like_a_real_ime() {
+    // 生产习惯：组字时「空格」上屏首选、「1..9」选第 n 个 —— 都是屏幕键盘上的键。
+    let ctx = egui::Context::default();
+    let scr = screen(1280.0, 800.0);
+    let mut k = Kiosk::new();
+    idle(&ctx, &mut k, scr);
+    let lang = k.lang_rect.expect("键盘上要有中/英键");
+    click_pos(&ctx, &mut k, scr, lang.center());
+    idle(&ctx, &mut k, scr);
+
+    type_pinyin(&ctx, &mut k, scr, "menpiao");
+    assert!(k.candidates.iter().any(|c| c.text == "门票"), "候选缺「门票」");
+    assert!(click_key(&ctx, &mut k, scr, "空格"), "屏幕键盘上要有空格键");
+    assert_eq!(k.text, "门票", "空格应上屏首选「门票」");
+
+    // 数字键：打 jianglangshan 后按 1 选第 1 条（也必须是「江郎山」）。
+    type_pinyin(&ctx, &mut k, scr, "jianglangshan");
+    assert!(k.candidates.iter().any(|c| c.text == "江郎山"), "候选缺「江郎山」");
+    assert!(click_key(&ctx, &mut k, scr, "1"), "数字键要能选候选");
+    assert!(k.text.ends_with("江郎山"), "数字键应上屏「江郎山」：{:?}", k.text);
+}

@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-application"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 description = "三小妖上岗 — 应用层：用例编排（只调领域层与仓储 trait）"
 

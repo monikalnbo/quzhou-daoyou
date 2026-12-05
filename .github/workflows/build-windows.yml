@@ -185,6 +185,38 @@ jobs:
           if ($code -ne 0) { throw "中文引擎自检失败（退出码 $code）" }
           Write-Host "==== 中文引擎（随包 rime.dll）自检通过 ===="
 
+      # 验收要求的那条链路，在 CI 里用**真实鼠标点击**跑一遍：
+      # 主机什么都没装 → 点屏幕键盘的字母键 → 出候选 → 点候选上屏 → 点发送。
+      # 测试里开的是真 librime（与包里同一份引擎），键盘布局用生产同一份
+      # `kiosk_input::rows_for`；引擎起不来就红，不许拿「自带词库」蒙混。
+      # 用 SANXIAOYAO_RIME_LIB 明确指向随包那份 rime.dll，证明它能跑。
+      - name: "Integration test (on-screen keyboard types and sends a full Chinese sentence)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $oldLib = $env:SANXIAOYAO_RIME_LIB
+          $oldUser = $env:SANXIAOYAO_RIME_USER_DIR
+          $env:SANXIAOYAO_RIME_LIB = (Resolve-Path "vendor/rime/rime.dll").Path
+          $env:SANXIAOYAO_RIME_USER_DIR = Join-Path $env:RUNNER_TEMP ("rime-osk-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force $env:SANXIAOYAO_RIME_USER_DIR | Out-Null
+          try {
+            $out = cargo test -p sanguai-visitor --test on_screen_ime -- --test-threads=1 --nocapture 2>&1
+            $out | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "屏幕键盘打整句集成测试失败（退出码 $LASTEXITCODE）" }
+            $txt = $out -join "`n"
+            if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+            $n = [int]$Matches[1]
+            if ($n -lt 2) { throw "屏幕键盘打整句测试只跑了 $n 个，少于预期的 2 个" }
+            foreach ($need in @("mouse_on_screen_keyboard_types_and_sends_a_full_chinese_sentence", "space_and_digit_keys_select_candidates_like_a_real_ime")) {
+              if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+            }
+            Write-Host "屏幕键盘打整句（真 librime + 鼠标点击）通过：$n 个"
+          } finally {
+            $env:SANXIAOYAO_RIME_LIB = $oldLib
+            $env:SANXIAOYAO_RIME_USER_DIR = $oldUser
+          }
+
       # ---- 两个交付版本共用同一份界面代码：B 版（不带内嵌输入法）也必须编得过 ----
       # A 版是上面的默认构建；这里用 --no-default-features 再编一遍 + 跑一遍界面/退出
       # 相关测试。理由：B 版要发布，就必须在本轮留下真实编译证据，不能靠「A 能编，

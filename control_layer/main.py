@@ -36,7 +36,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.5"
+VERSION = "0.5.6"
 DEFAULT_PORT = 8650
 DEFAULT_RUST = "http://127.0.0.1:8642"
 DEFAULT_APP_TOKEN = "sanguai-demo"
