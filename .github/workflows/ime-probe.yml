@@ -1,0 +1,57 @@
+name: IME Probe (Rust Pinyin)
+
+# 分支 C 探针：只在 feat/ime-probe-rust-pinyin 上触发，只编 ime_probe 这个独立 crate。
+# 不参与 main 的整包构建，也和 build-windows.yml / build-linux.yml 完全无关。
+on:
+  push:
+    branches:
+      - feat/ime-probe-rust-pinyin
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ime_probe
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo -V
+      - name: Build probe + baseline (release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --manifest-path ime_probe/Cargo.toml --bins --target-dir ime_probe/target 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { throw "探针编译失败（退出码 $LASTEXITCODE）" }
+          Get-ChildItem ime_probe/target/release/*.exe | Format-Table Name,Length
+      - name: Dependency inventory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lock = Get-Content ime_probe/Cargo.lock -Raw
+          $names = [regex]::Matches($lock, '(?m)^name = "(.+)"') | ForEach-Object { $_.Groups[1].Value }
+          Write-Host ("依赖条目数（含本 crate）: " + $names.Count)
+          $names | Sort-Object | ForEach-Object { Write-Host "  $_" }
+      - name: Binary sizes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = (Get-Item ime_probe/target/release/baseline.exe).Length
+          $probe = (Get-Item ime_probe/target/release/sanguai-ime-probe.exe).Length
+          Write-Host ("baseline.exe      = {0} B" -f $base)
+          Write-Host ("sanguai-ime-probe = {0} B" -f $probe)
+          Write-Host ("delta             = {0} B ({1:N2} MiB)" -f ($probe - $base) (($probe - $base) / 1MB))
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ime-probe-logs
+          path: |
+            build.log
+          if-no-files-found: ignore

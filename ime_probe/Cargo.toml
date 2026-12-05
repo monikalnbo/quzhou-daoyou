@@ -1,0 +1,25 @@
+[package]
+name = "sanguai-ime-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "分支 C 探针：纯 Rust 拼音引擎（inputx-pinyin）能否出候选 / 整句 / 组字"
+
+# 产品不依赖它；只有一个 bin，CI 里单独编、单独跑，不进 main、不打包。
+# 依赖许可证结论见 README.md（本仓的「许可证结论」一节）。
+
+[dependencies]
+# MIT OR Apache-2.0（GOLIA K.K.，https://github.com/goliajp/inputx）。
+# 引擎 + 嵌入式词库（Unihan/jieba(MIT)/pypinyin(MIT)/Leipzig(CC-BY-4.0)/SUBTLEX(CC-BY-4.0)
+# 派生的 FST 与整数词频），零 C 依赖、零系统库，词库是 include_bytes! 编进二进制的。
+# default-features 关掉，改由本 crate 的 feature 控制 bigrams/trigrams，方便单独量体积。
+inputx-pinyin = { version = "1.4", default-features = false }
+
+# 第二候选（对照用）：mozillazg/rust-pinyin，MIT，只做「汉字→拼音」。
+# 它没有候选词/组字状态机/整句模型，这条探针就是用来如实验证这个边界的。
+pinyin = "0.11"
+
+[features]
+default = ["bigrams", "trigrams"]
+bigrams = ["inputx-pinyin/bigrams"]
+trigrams = ["inputx-pinyin/trigrams"]
