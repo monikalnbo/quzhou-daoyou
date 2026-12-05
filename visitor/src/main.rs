@@ -776,7 +776,7 @@ impl VisitorApp {
     /// 布局全部来自 [`kiosk_input`]（字母/符号/常用词三层 + 功能行），
     /// 这里只负责画和收点击，返回被按下的键。`kbd_h` 是**动画中的**面板高度：
     /// 按键按目标高度排版、整块从面板底部推上来，所以滑出的过程是连续的。
-    fn draw_ask_keyboard(&mut self, ui: &mut egui::Ui, kbd_h: f32) -> Option<AskKey> {
+    fn draw_ask_keyboard(&mut self, ui: &mut egui::Ui) -> Option<AskKey> {
         let target_h = kiosk_input::panel_height(ui.ctx().screen_rect().height(), self.kbd_layer);
         let mut pressed = None;
         // 面板高度是动画中的 kbd_h，内容却按完整的 target_h 排版、贴面板底往上长：
@@ -856,7 +856,7 @@ impl VisitorApp {
                 // ── 功能行：层切换 / 大写 / 空格 / 退格 / 清空 / 收起 / 发送 ──
                 let can_send = !self.thinking && !self.input_offline()
                     && !self.ask_text.trim().is_empty();
-                let w = (row_w - kiosk_input::GAP * 6.0) / 7.0;
+                let w = (row_w - kiosk_input::GAP * 7.0) / 8.0;
                 ui.horizontal(|ui| {
                     let fh = kiosk_input::FUNC_H;
                     let alpha_label = if self.kbd_layer == AskLayer::Symbol { "字母" } else { "符号" };
@@ -874,6 +874,9 @@ impl VisitorApp {
                     }
                     if key(ui, "退格", false, w, fh) {
                         pressed = Some(AskKey::Back);
+                    }
+                    if key(ui, "清空", false, w, fh) {
+                        pressed = Some(AskKey::Clear);
                     }
                     if key(ui, "收起", false, w, fh) {
                         pressed = Some(AskKey::Hide);
@@ -1943,7 +1946,7 @@ impl eframe::App for VisitorApp {
                 .exact_height(kbd_h)
                 .frame(egui::Frame::none().fill(kit::C_BG))
                 .show(ctx, |ui| {
-                    if let Some(k) = self.draw_ask_keyboard(ui, kbd_h) {
+                    if let Some(k) = self.draw_ask_keyboard(ui) {
                         match k {
                             AskKey::Send => {
                                 let t = self.ask_text.trim().to_string();
@@ -2007,13 +2010,12 @@ impl eframe::App for VisitorApp {
                                 kiosk_input::input_click_toggles_open(self.kbd_open, has_text);
                         }
                         // 工作人员插了实体键盘：回车直接发送（和点「发送」同一路径）。
-                        if resp.has_focus() {
-                            let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if entered {
-                                let t = self.ask_text.trim().to_string();
-                                if !t.is_empty() && can_ask {
-                                    action = Some(kit::ChatAction::Send(t));
-                                }
+                        // 单行 TextEdit 收到回车会交出焦点，所以用 lost_focus + 同帧回车判定，
+                        // 与 egui 官方文档推荐的写法一致。
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let t = self.ask_text.trim().to_string();
+                            if !t.is_empty() && can_ask {
+                                action = Some(kit::ChatAction::Send(t));
                             }
                         }
                         let send_live = can_ask && !self.ask_text.trim().is_empty();

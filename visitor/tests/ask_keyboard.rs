@@ -86,7 +86,8 @@ impl AskUi {
                     let has_text = !self.text.trim().is_empty();
                     self.open = kiosk_input::input_click_toggles_open(self.open, has_text);
                 }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // 和 main.rs 一致：单行输入框收到回车会交出焦点，用 lost_focus + 同帧回车。
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let t = self.text.trim().to_string();
                     if !t.is_empty() {
                         self.sent = Some(t);
@@ -214,9 +215,11 @@ fn blank_tap_collapses_but_tapping_compose_does_not() {
     let te = ui.te_rect.unwrap();
     let _ = ctx.run(raw(scr, click_at(te.center())), |c| ui.frame(c, scr));
     assert!(ui.open);
-    // 先点输入条本身：不能收。
+    // 输入框里已经有字（上面刚点开键盘时框是空的，这里先打一个字），
+    // 微信式规则：有字时再点输入框保持打开，不会被误触收掉。
+    ui.text.push_str("h");
     let _ = ctx.run(raw(scr, click_at(te.center())), |c| ui.frame(c, scr));
-    assert!(ui.open, "点输入条不算点空白处");
+    assert!(ui.open, "输入框有字时再点它不该收起键盘");
     // 再点屏幕上方（消息区一段空白）：收起。
     let blank = egui::pos2(scr.width() * 0.5, 80.0);
     let _ = ctx.run(raw(scr, click_at(blank)), |c| ui.frame(c, scr));
@@ -227,7 +230,6 @@ fn blank_tap_collapses_but_tapping_compose_does_not() {
 fn lift_stays_non_overlapping_in_fullscreen_and_windowed_sizes() {
     // 全屏 1920×1080 / 非全屏 1024×640 / 很矮的 800×480，三种屏幕、三层键盘。
     for (w, h) in [(1920.0, 1080.0), (1024.0, 640.0), (800.0, 480.0)] {
-        let scr = screen(w, h);
         for layer in [Layer::Alpha, Layer::Symbol, Layer::Word] {
             let ph = kiosk_input::panel_height(h, layer);
             assert!(ph > 0.0);
