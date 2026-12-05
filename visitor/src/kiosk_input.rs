@@ -156,6 +156,18 @@ pub fn panel_height(screen_h: f32, layer: Layer) -> f32 {
     natural_height(layer).clamp(MIN_PANEL_H, cap)
 }
 
+/// 每一行字符键实际能用的高度。
+///
+/// 正常屏幕（全屏 1080 / 窗口 720 / 640）就是 [`ROW_H`]；只有屏幕矮到
+/// `panel_height` 被 [`MAX_SCREEN_RATIO`] 压下来时，才按剩余空间把行高压小，
+/// 保证「字符行 + 功能行」不会被面板底边裁掉（发送键永远点得到）。
+pub fn key_row_height(screen_h: f32, layer: Layer) -> f32 {
+    let n = row_count(layer) as f32;
+    let panel = panel_height(screen_h, layer);
+    let usable = panel - FUNC_H - PAD * 2.0 - GAP * n;
+    (usable / n).clamp(8.0, ROW_H)
+}
+
 /// 按一个键改输入串。返回 true 表示内容变了（界面据此重绘 / 清空提示）。
 ///
 /// 只在这里改文本，界面不自己拼字符串，CI 才能直接验证「按键 → 输入内容」。
@@ -330,6 +342,25 @@ mod tests {
         apply(&mut input, AskKey::Char('?'), &mut shift);
         assert_eq!(input, "你好在哪里?");
         assert!(!apply(&mut input, AskKey::Phrase(999), &mut shift), "越界词号不应崩溃");
+    }
+
+    #[test]
+    fn key_rows_and_function_row_always_fit_inside_panel() {
+        // 全屏 1080、窗口 720 / 640、很矮的 480 都要放得下（发送键不能被裁）。
+        for h in [1080.0, 720.0, 640.0, 480.0, 360.0] {
+            for layer in [Layer::Alpha, Layer::Symbol, Layer::Word] {
+                let kh = key_row_height(h, layer);
+                let need = row_count(layer) as f32 * (kh + GAP) + FUNC_H + PAD * 2.0;
+                assert!(
+                    need <= panel_height(h, layer) + 0.01,
+                    "{h} {layer:?}：键盘内容 {need} 超出面板 {}",
+                    panel_height(h, layer)
+                );
+                assert!(kh > 0.0);
+            }
+        }
+        // 正常全屏上不缩水：行高就是 ROW_H。
+        assert_eq!(key_row_height(1080.0, Layer::Alpha), ROW_H);
     }
 
     #[test]

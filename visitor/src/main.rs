@@ -815,6 +815,12 @@ impl VisitorApp {
                 // 行宽必须在进 horizontal 之前取：横向布局里的 available_width
                 // 是「加完当前控件后的剩余」，拿它算每个键的宽度会越算越窄。
                 let row_w = ui.available_width();
+                // 行高按当前屏幕能给的键盘高度算：矮屏（被 45% 上限压下来）时
+                // 字符行会矮一点，但「发送 / 收起」等功能键永远完整可点。
+                let key_h = kiosk_input::key_row_height(
+                    ui.ctx().screen_rect().height(),
+                    layer,
+                );
                 for row in kiosk_input::rows_for(layer) {
                     ui.horizontal(|ui| {
                         match layer {
@@ -825,7 +831,7 @@ impl VisitorApp {
                                 for k in row {
                                     if let AskKey::Phrase(i) = k {
                                         let label = kiosk_input::WORDS.get(i).copied().unwrap_or("");
-                                        if key(ui, label, false, w, kiosk_input::ROW_H) {
+                                        if key(ui, label, false, w, key_h) {
                                             pressed = Some(k);
                                         }
                                     }
@@ -843,7 +849,7 @@ impl VisitorApp {
                                         } else {
                                             c
                                         };
-                                        if key(ui, &shown.to_string(), false, w, kiosk_input::ROW_H) {
+                                        if key(ui, &shown.to_string(), false, w, key_h) {
                                             pressed = Some(k);
                                         }
                                     }
