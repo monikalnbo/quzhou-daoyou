@@ -1703,6 +1703,9 @@ impl eframe::App for VisitorApp {
         // 顶部头像栏用到的数据先取好：吸顶栏和中间消息流共用同一份。
         let screen = ctx.screen_rect();
         let narrow = screen.width() < kit::WIDE_MIN;
+        // 评审第 9 项：1600×1000 这类大屏上正文 18–20px 起；窄屏保持基准字号。
+        let big = screen.width() >= 1500.0;
+        let body_k = if big { 1.18 } else { 1.0 };
         let monster = monster_by_id(&self.cur);
         let presence = self.presence();
         let avatar = self.assets.avatar(&self.cur).cloned();
@@ -1813,12 +1816,16 @@ impl eframe::App for VisitorApp {
                                     .size(kit::T_AUX)
                                     .color(kit::C_GREY),
                             );
+                            // 评审第 9 项：问题胶囊大屏上 ≥56px 高、字号 ≥17px。
+                            let (q_size, q_h) = if big { (17.0, 56.0) } else { (kit::T_AUX, 34.0) };
                             for q in &quick {
                                 let r = ui.add_enabled(
                                     can_ask,
                                     egui::Button::new(
-                                        RichText::new(q).size(kit::T_AUX).color(kit::C_INK),
+                                        RichText::new(q).size(q_size).color(kit::C_INK),
                                     )
+                                    .min_size(egui::vec2(0.0, q_h))
+                                    .truncate()
                                     .fill(kit::C_CARD)
                                     .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
                                     .rounding(egui::Rounding::same(kit::R_PILL)),
@@ -1845,8 +1852,12 @@ impl eframe::App for VisitorApp {
                                 let r = ui.add_enabled(
                                     can_ask,
                                     egui::Button::new(
-                                        RichText::new(q).size(kit::T_AUX).color(kit::C_TEAL),
+                                        RichText::new(q)
+                                            .size(if big { 17.0 } else { kit::T_AUX })
+                                            .color(kit::C_TEAL),
                                     )
+                                    .min_size(egui::vec2(0.0, if big { 56.0 } else { 34.0 }))
+                                    .truncate()
                                     .fill(kit::C_CARD)
                                     .stroke(egui::Stroke::new(1.0_f32, kit::C_TEAL))
                                     .rounding(egui::Rounding::same(kit::R_PILL)),
@@ -1880,21 +1891,17 @@ impl eframe::App for VisitorApp {
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
                     if empty {
-                        let presets: Vec<String> = self
-                            .seed_visitor
-                            .iter()
-                            .take(3)
-                            .map(|qa| qa.q.clone())
-                            .collect();
-                        let _ = kit::empty_state(ui, &self.assets, &monster, presence, &presets);
+                        let _ = kit::empty_state_scaled(ui, &monster, body_k);
                     } else if let Some(st) = self.chats.get_mut(&sess) {
-                        kit::chat_history(
+                        kit::chat_history_sized(
                             ui,
                             &format!("visitor-{sess}"),
                             st,
                             avatar.as_ref(),
                             self.thinking,
                             kit::SP3,
+                            kit::T_BODY * body_k,
+                            24.0 * body_k,
                         );
                     }
                 });
