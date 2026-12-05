@@ -85,6 +85,11 @@ jobs:
         run: |
           set -euo pipefail
           export LIBPINYIN_DATA="$PWD/build/install/lib/libpinyin/data"
-          export LD_LIBRARY_PATH="$PWD/build/install/lib:${LD_LIBRARY_PATH:-}"
+          # 仓库根 .cargo/config.toml 设了 -C prefer-dynamic，可执行文件依赖 rustup
+          # 工具链 sysroot 下的 libstd-*.so；rpath 只写了 $ORIGIN/deps，CI 里必须
+          # 显式把 sysroot/lib 加进 LD_LIBRARY_PATH。
+          export LD_LIBRARY_PATH="$PWD/build/install/lib:$(rustc --print sysroot)/lib:${LD_LIBRARY_PATH:-}"
+          echo "=== systemdir check ==="
+          ls "$LIBPINYIN_DATA" | head -20
           probe-b/step2/target/release/libpinyin-probe | tee probe-out.txt
           echo "=== probe exit: $? ==="
