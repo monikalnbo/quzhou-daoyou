@@ -1722,6 +1722,13 @@ jobs:
           if (-not (Test-Path "dist/control_layer/sanguai-control.exe")) { throw "zip 里缺 control_layer/sanguai-control.exe" }
 
           Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-A-embedded-ime-${{ github.ref_name }}.zip"
+          $z = Get-Item "SanXiaoYao-Windows-A-embedded-ime-${{ github.ref_name }}.zip"
+          Write-Host "A zip = $($z.Length) B"
+          $n = (Get-ChildItem dist -Recurse -File).Count
+          Write-Host "A zip 文件数（dist）= $n"
+          # 验收要的是「解压后字节数」，zip 体积受压缩率影响，这里再报一次目录实测。
+          $bytes = (Get-ChildItem dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host "A 版解压后总字节数 = $bytes B"
 
       # Windows 流水线也往同一个 release 挂它的 zip，body 与 Linux 流水线保持一致。
       - name: Publish GitHub Release

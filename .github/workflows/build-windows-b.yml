@@ -390,6 +390,8 @@ jobs:
           $n = (Get-ChildItem dist-b -Recurse -File).Count
           Write-Host "B zip 文件数（dist-b）= $n"
           if ($n -lt 95) { throw "B 版分发目录只有 $n 个文件，资源没带齐（完整包应约 100 个）" }
+          $bytes = (Get-ChildItem dist-b -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host "B 版解压后总字节数 = $bytes B"
 
       - name: Publish B to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
