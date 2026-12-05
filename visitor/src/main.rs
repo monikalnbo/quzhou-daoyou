@@ -275,7 +275,15 @@ struct VisitorApp {
     fullscreen: bool,
     /// 退出确认层（管理员密码）。
     exit_open: bool,
+    /// 管理员密码（明文只活在内存里，上屏走 `TextEdit::password` + 自绘键盘）
     exit_pwd: String,
+    /// 密码输入框的光标位置（字符下标）：自绘键盘按真实光标插字，
+    /// 和 `ask_cursor` 同一套做法（见 [`Self::store_exit_cursor`]）。
+    exit_cursor: usize,
+    /// 密码输入框这一帧的 egui id：键盘改完文本把光标写回去。
+    exit_te_id: Option<egui::Id>,
+    /// 密码框这一帧的屏幕矩形（自绘键盘贴着它下面画）。
+    exit_te_rect: Option<egui::Rect>,
     exit_msg: String,
     exit_busy: bool,
     /// 鼠标退出密码门：连续错误计数与 30 秒冷却（纯规则在 `sanguai_visitor::kiosk`）。
@@ -383,6 +391,7 @@ use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
 use sanguai_visitor::cn_input::{self, Phase as CnPhase};
 use sanguai_visitor::kiosk_input::{self, AskKey, Layer as AskLayer};
 use sanguai_visitor::ime_guard;
+use sanguai_visitor::exit_guard;
 
 /// 启动时判断走哪条输入路：**有系统输入法用系统，没有才用内置键盘**。
 ///
@@ -579,6 +588,9 @@ impl VisitorApp {
             fullscreen: std::env::var("SANXIAOYAO_UI_WINDOWED").as_deref() != Ok("1"),
             exit_open: false,
             exit_pwd: String::new(),
+            exit_cursor: 0,
+            exit_te_id: None,
+            exit_te_rect: None,
             exit_msg: String::new(),
             exit_busy: false,
             exit_gate: Gate::new(),
@@ -1007,6 +1019,21 @@ impl VisitorApp {
             self.ask_cursor = self.ask_cursor.min(self.ask_text.chars().count());
             self.store_ask_cursor(ctx);
         }
+    }
+
+    /// 退出密码框的光标写回 `TextEdit` 的 state（自绘键盘改过 `exit_pwd` 后必须调）。
+    ///
+    /// 和 [`Self::store_ask_cursor`] 同一套做法：键盘只改字符串，
+    /// 光标位置由这里落进 `TextEditState`，下一帧光标才不会跑回开头。
+    fn store_exit_cursor(&self, ctx: &egui::Context) {
+        let Some(id) = self.exit_te_id else { return };
+        let mut st =
+            egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        st.cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(self.exit_cursor),
+            )));
+        st.store(ctx, id);
     }
 
     /// 光标位置写回 `TextEdit` 的 state（键盘改过文本后必须调）。
@@ -1563,17 +1590,35 @@ impl VisitorApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let (comma, f11, esc, tab) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
+            // ESC 免密退出的**唯一入口**：只认真实物理键盘的 Esc。
+            // 这里不读 `i.key_pressed(Key::Escape)` —— 那会把软键盘 / 输入法
+            // 塞进来的逻辑 Esc 也放行，等于给游客留了一个绕过密码门的后门。
+            // 判定在 `sanguai_visitor::exit_guard::exit_from_physical_esc`（CI 单测），
+            // 要求 `physical_key == Some(Escape)` 且不带任何组合修饰。
+            // 自绘键盘（密码键盘 / 提问键盘）根本产生不了 `Event::Key`，
+            // 它们的键走 `kiosk::Key` / `AskKey` 通道，没有 Esc 映射。
+            let esc = i.events.iter().any(|e| match e {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => exit_guard::exit_from_physical_esc(*key, *physical_key, *modifiers),
+                _ => false,
+            });
             (
                 cmd && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::Comma),
                 i.key_pressed(egui::Key::F11),
-                i.key_pressed(egui::Key::Escape),
+                esc,
                 i.key_pressed(egui::Key::Tab),
             )
         });
 
-        // ── ESC：现场应急退出（景区公用机没有键盘，工作人员一按 ESC 就回桌面）──
+        // ── ESC：现场应急退出（景区公用机没有键盘，工作人员插上实体键盘一按 ESC 就回桌面）──
         // 免密码、不弹确认；游戏引导层没结束时先不动（游客还在选小妖，不是工作人员）。
         // 引导层结束后任何时刻（含密码弹窗 / 抽屉打开）都直接退出，不漏给下层。
+        // 游客用鼠标 / 屏幕键盘永远触发不了这条 —— 它只认物理键位。
         if esc && !self.guide_open {
             self.force_exit(ctx, "ESC 免密退出");
             return;
@@ -1778,6 +1823,7 @@ impl VisitorApp {
         self.track_session_end("app_exit", &sess);
         self.thinking = false;
         self.exit_pwd.clear();
+        self.exit_cursor = 0;
         self.exit_msg.clear();
         self.exit_open = false;
         self.save_chat(&sess);
@@ -1846,6 +1892,7 @@ impl VisitorApp {
                     let now = now_secs();
                     let just_locked = self.exit_gate.fail(now);
                     self.exit_pwd.clear();
+                    self.exit_cursor = 0;
                     self.exit_msg = if just_locked {
                         format!(
                             "密码错误，连续错 {} 次已锁定 {} 秒。也可以按 ESC 由工作人员退出。",
@@ -2073,6 +2120,9 @@ impl VisitorApp {
                     // 退出密码门是独立一层，先把提问键盘收起来，免得两层叠着。
                     self.kbd_open = false;
                     self.exit_pwd.clear();
+                    self.exit_cursor = 0;
+                    self.exit_te_id = None;
+                    self.exit_te_rect = None;
                     self.exit_msg.clear();
                     self.vk_shift = false;
                     self.vk_sym = false;
@@ -2645,37 +2695,57 @@ impl VisitorApp {
                         );
                         ui.add_space(kit::SP1);
                         ui.label(
-                            RichText::new("密码由管理员在后台设置，问一下店里的人即可。现场没有键盘，下面点着输。")
+                            RichText::new("密码由管理员在后台设置，问一下店里的人即可。接实体键盘可直接敲；没有键盘就点下面的键盘输。")
                                 .size(kit::T_AUX)
                                 .color(kit::C_GREY),
                         );
                         ui.add_space(kit::SP2);
 
-                        // ── 掩码显示：只出圆点，不回显明文 ──────────────────
-                        let shown = if self.exit_pwd.is_empty() {
-                            "点下面的键盘输入".to_string()
+                        // ── 真正的密码输入框：掩码只出圆点，不回显明文 ──────
+                        // 用 `TextEdit::password(true)`（而不是画一行 `mask()` 文本）：
+                        //   1. 游客接实体键盘时可以直接往里敲密码；
+                        //   2. 屏幕上自绘键盘改 `exit_pwd` 后写回同一个 `TextEdit`，
+                        //      掩码由 egui 自己按 `PASSWORD_REPLACEMENT_CHAR = '•'` 画，
+                        //      与 `kiosk::mask` 的字符一致；
+                        //   3. 点框时按当前输入路拉起键盘 —— 系统路拉系统软键盘，
+                        //      拉不起来当场回落内置键盘（判定失败也有内置键盘兜底）。
+                        // 提示语先算出来：`singleline(&mut self.exit_pwd)` 已可变借用 self。
+                        let hint = if self.builtin_input() {
+                            "点下面键盘输入管理员密码"
                         } else {
-                            let mut m = kiosk::mask(&self.exit_pwd);
-                            m.push_str(&format!("  （{} 位）", self.exit_pwd.chars().count()));
-                            m
+                            "点这里，用系统键盘输入管理员密码"
                         };
-                        egui::Frame::none()
-                            .fill(kit::C_BG)
-                            .rounding(egui::Rounding::same(kit::R_SM))
-                            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                            .inner_margin(egui::Margin::symmetric(kit::SP3, kit::SP2))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(shown)
-                                        .size(kit::T_BODY + 2.0)
-                                        .color(if self.exit_pwd.is_empty() {
-                                            kit::C_GREY
-                                        } else {
-                                            kit::C_TEAL
-                                        }),
-                                );
-                            });
+                        let out = egui::TextEdit::singleline(&mut self.exit_pwd)
+                            .id_salt("visitor-exit-input")
+                            .password(true)
+                            .hint_text(hint)
+                            .font(egui::TextStyle::Body)
+                            .margin(egui::vec2(kit::SP3, kit::SP2))
+                            .char_limit(kiosk::MAX_PWD_LEN)
+                            .desired_width(ui.available_width())
+                            .min_size(egui::vec2(ui.available_width(), kit::H_CTRL))
+                            .show(ui);
+                        let resp = out.response;
+                        self.exit_te_id = Some(resp.id);
+                        self.exit_te_rect = Some(resp.rect);
+                        // 游客用实体键盘/系统软键盘移动光标后，自绘键盘要跟着在光标处编辑。
+                        if let Some(r) = out.cursor_range {
+                            self.exit_cursor = r
+                                .primary
+                                .ccursor
+                                .index
+                                .min(self.exit_pwd.chars().count());
+                        }
+                        // 系统路：点框拉起系统软键盘；拉不起来 `ensure_system_keyboard`
+                        // 会把 `input_path` 当场切回内置路径，下面的内置键盘继续可用。
+                        if (resp.clicked() || resp.gained_focus()) && !self.builtin_input() {
+                            self.ensure_system_keyboard(ui.ctx());
+                        }
+                        ui.label(
+                            RichText::new(format!("（{} 位）", self.exit_pwd.chars().count()))
+                                .size(kit::T_AUX)
+                                .color(kit::C_GREY),
+                        );
 
                         // ── 虚拟键盘：数字 / 字母 / 符号 / 退格 / 清空 / 取消 ─
                         // 后台改密码不限制字符集，所以除了字母数字，还要有一层
@@ -2749,9 +2819,11 @@ impl VisitorApp {
                             );
                         } else {
                             ui.label(
-                                RichText::new("输错 5 次会锁 30 秒；按 ESC 可由工作人员直接退出。")
-                                    .size(kit::T_AUX)
-                                    .color(kit::C_GREY),
+                                RichText::new(
+                                    "输错 5 次会锁 30 秒；工作人员插上实体键盘按 ESC 可直接退出（屏幕键盘没有 ESC）。",
+                                )
+                                .size(kit::T_AUX)
+                                .color(kit::C_GREY),
                             );
                         }
 
@@ -2767,6 +2839,10 @@ impl VisitorApp {
         if let Some(k) = press {
             if kiosk::apply(&mut self.exit_pwd, k, &mut self.vk_shift) {
                 self.exit_msg.clear();
+                // 自绘键盘在末尾改文本：光标跟到末尾并写回 `TextEdit` 的 state，
+                // 下一帧掩码框画出来的光标就在最后一位后面，不会跳回开头。
+                self.exit_cursor = self.exit_pwd.chars().count();
+                self.store_exit_cursor(ctx);
             }
         }
         if submit {
@@ -2775,6 +2851,7 @@ impl VisitorApp {
         if cancel {
             self.exit_open = false;
             self.exit_pwd.clear();
+            self.exit_cursor = 0;
             self.exit_msg.clear();
         }
     }

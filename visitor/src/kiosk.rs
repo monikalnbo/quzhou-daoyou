@@ -142,8 +142,12 @@ pub fn apply(pwd: &mut String, key: Key, shift: &mut bool) -> bool {
 }
 
 /// 把输入框显示的掩码串（不认识明文，只看长度）。
+///
+/// 与 egui `TextEdit::password(true)` 的替换字符保持一致（`epaint` 的
+/// `PASSWORD_REPLACEMENT_CHAR = '•'`），保证密码框的 `TextEdit` 与
+/// 屏幕键盘上面的掩码条显示同一种圆点，测试也按这个字符核验。
 pub fn mask(pwd: &str) -> String {
-    std::iter::repeat('●').take(pwd.chars().count()).collect()
+    std::iter::repeat('•').take(pwd.chars().count()).collect()
 }
 
 #[cfg(test)]
@@ -207,7 +211,7 @@ mod tests {
         apply(&mut pwd, Key::Char('b'), &mut shift);
         apply(&mut pwd, Key::Char('1'), &mut shift);
         assert_eq!(pwd, "aB1");
-        assert_eq!(mask(&pwd), "●●●", "掩码只按长度出点，不回显明文");
+        assert_eq!(mask(&pwd), "•••", "掩码只按长度出点，不回显明文");
         apply(&mut pwd, Key::Back, &mut shift);
         assert_eq!(pwd, "aB");
         apply(&mut pwd, Key::Clear, &mut shift);

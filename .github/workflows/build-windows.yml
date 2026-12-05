@@ -343,11 +343,49 @@ jobs:
           $txt = $out -join "`n"
           if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
           $n = [int]$Matches[1]
-          if ($n -lt 5) { throw "ESC 捕获测试只跑了 $n 个，少于预期的 5 个" }
-          foreach ($need in @("escape_is_captured_by_kiosk_even_when_a_text_field_has_focus", "f11_toggles_fullscreen_and_never_exits")) {
+          if ($n -lt 8) { throw "ESC 捕获测试只跑了 $n 个，少于预期的 8 个" }
+          foreach ($need in @("escape_is_captured_by_kiosk_even_when_a_text_field_has_focus", "soft_keyboard_escape_cannot_exit_and_the_old_logic_would_have", "f11_toggles_fullscreen_and_never_exits", "no_on_screen_key_can_act_as_escape")) {
             if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
           }
           Write-Host "ESC 捕获 / F11 不影响退出：$n 个用例通过"
+
+      # 「免密退出只认物理 Esc」的纯逻辑：物理 Esc 放行、软键盘形态的逻辑 Esc 拒绝、
+      # 带修饰键不算裸按、两套自绘键盘没有任何键能当 Esc。纯逻辑在 visitor/src/exit_guard.rs。
+      - name: Unit tests (visitor physical-ESC-only exit guard)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --lib exit_guard -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "物理 ESC 退出判定单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 6) { throw "物理 ESC 判定单测只跑了 $n 个，少于预期的 6 个" }
+          foreach ($need in @("physical_esc_exits", "logical_only_esc_is_rejected", "plain_key_pressed_would_have_exited_that_is_the_bug", "no_virtual_key_can_act_as_exit")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "物理 ESC 退出判定单测通过：$n 个"
+
+      # 退出密码框：真过 egui 的 `TextEdit::password(true)`，屏幕键盘按键直接落进密码串、
+      # 显示是掩码圆点、键盘布局里没有 Esc。界面路径在 visitor/tests/exit_password.rs。
+      - name: Integration test (visitor exit password box + on-screen keyboard)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --test exit_password -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "退出密码框集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 4) { throw "退出密码框集成测试只跑了 $n 个，少于预期的 4 个" }
+          foreach ($need in @("virtual_keyboard_types_into_the_password_box_and_mask_is_shown", "symbol_layer_is_available_for_passwords_with_symbols", "password_box_never_produces_a_physical_escape", "exit_keyboard_layout_has_no_escape_key")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "退出密码框 / 屏幕键盘：$n 个用例通过"
 
       # 埋点：事件字典（11 个事件名齐全 / snake_case / 字段完整 / 匿名 id 形状）、
       # 有界队列满丢弃计数、写盘失败静默降级、默认关闭只落本地、上传前脱敏规则。
