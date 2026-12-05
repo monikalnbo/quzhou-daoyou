@@ -371,7 +371,7 @@ impl Telemetry {
                     serde_json::to_string(&redact::redact_value(&entry)).ok()
                 })
                 .collect();
-            if let Ok(mut g) = arc.inner.lock() {
+            if let Ok(g) = arc.inner.lock() {
                 let _ = g.log_queue.push_capped(&lines, MAX_LOGS);
             }
         }
@@ -631,9 +631,9 @@ impl Telemetry {
         if let Some(cfg) = trace_cfg {
             if cfg.enabled {
                 set_probe_stage(probe_stage::FLUSH_TRACES);
-                self.flush_traces_bounded(cfg, retries, started);
+                self.flush_traces_bounded(&cfg, retries, started);
                 if started.elapsed() < UPLOAD_HARD_TIMEOUT {
-                    self.flush_logs_inner(cfg, retries, started);
+                    self.flush_logs_inner(&cfg, retries, started);
                 }
             }
         }
