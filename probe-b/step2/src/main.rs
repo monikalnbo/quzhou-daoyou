@@ -58,15 +58,16 @@ extern "C" {
         offset: usize,
         sort_option: c_uint,
     ) -> bool;
-    fn pinyin_get_n_candidate(instance: *mut PinyinInstance) -> usize;
+    fn pinyin_get_n_candidate(instance: *mut PinyinInstance, num: *mut c_uint) -> bool;
     fn pinyin_get_candidate(
         instance: *mut PinyinInstance,
-        index: usize,
-    ) -> *mut LookupCandidate;
+        index: c_uint,
+        candidate: *mut *mut LookupCandidate,
+    ) -> bool;
     fn pinyin_get_candidate_string(
         instance: *mut PinyinInstance,
         candidate: *const LookupCandidate,
-        candidate_string: *mut *mut c_char,
+        candidate_string: *mut *const c_char,
     ) -> bool;
     fn g_free(ptr: *mut std::os::raw::c_void);
 }
@@ -113,16 +114,21 @@ fn run_case(context: *mut PinyinContext, input: &str, max_candidates: usize) -> 
             pinyin_guess_candidates(instance, 0, SORT_BY_PHRASE_LENGTH | SORT_BY_FREQUENCY)
         };
         if ok {
-            let n = unsafe { pinyin_get_n_candidate(instance) };
-            for i in 0..n.min(max_candidates) {
-                let cand = unsafe { pinyin_get_candidate(instance, i) };
-                if cand.is_null() {
-                    continue;
-                }
-                let mut out: *mut c_char = std::ptr::null_mut();
-                if unsafe { pinyin_get_candidate_string(instance, cand, &mut out) } {
-                    if let Some(s) = unsafe { take_glib_string(out) } {
-                        candidates.push(s);
+            let mut n: c_uint = 0;
+            if unsafe { pinyin_get_n_candidate(instance, &mut n) } {
+                for i in 0..n.min(max_candidates as c_uint) {
+                    let mut cand: *mut LookupCandidate = std::ptr::null_mut();
+                    if !unsafe { pinyin_get_candidate(instance, i, &mut cand) } || cand.is_null() {
+                        continue;
+                    }
+                    // 注意：candidate_string 指向实例内部缓冲，不能 g_free。
+                    let mut out: *const c_char = std::ptr::null();
+                    if unsafe { pinyin_get_candidate_string(instance, cand, &mut out) }
+                        && !out.is_null()
+                    {
+                        candidates.push(
+                            unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned(),
+                        );
                     }
                 }
             }

@@ -67,3 +67,24 @@ jobs:
             ls -l "$D/$f"
           done
           grep -E "database format|model data version" "$D/table.conf"
+
+      # 步骤 2：Rust -> libpinyin 真实调用。用最小 FFI（不引第三方绑定 crate），
+      # 链接 install/lib 下的 libpinyin.so，数据目录指向 install/lib/libpinyin/data。
+      - name: Build Rust probe (cargo, step2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LIBPINYIN_PREFIX="$PWD/build/install"
+          export LD_LIBRARY_PATH="$LIBPINYIN_PREFIX/lib:$LD_LIBRARY_PATH"
+          cargo build --release --manifest-path probe-b/step2/Cargo.toml -v
+          echo "=== linked libs ==="
+          ldd probe-b/step2/target/release/libpinyin-probe | grep -E "pinyin|glib|db" || true
+
+      - name: Run Rust probe (real candidates)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LIBPINYIN_DATA="$PWD/build/install/lib/libpinyin/data"
+          export LD_LIBRARY_PATH="$PWD/build/install/lib:$LD_LIBRARY_PATH"
+          probe-b/step2/target/release/libpinyin-probe | tee probe-out.txt
+          echo "=== probe exit: $? ==="
