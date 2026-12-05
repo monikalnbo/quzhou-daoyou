@@ -1625,6 +1625,12 @@ jobs:
           import glob, os, struct, sys
           bad = []
           for p in sorted(glob.glob("dist/*/*.exe")):
+              # rime_probe.exe 是现场排查用的命令行工具（Cargo.toml 里就声明成
+              # console bin），本来就要有输出窗口，不算「黑窗」。它也不随界面自动
+              # 启动，只有人手动双击才跑。
+              if os.path.basename(p) == "rime_probe.exe":
+                  print("  %s: console tool by design, skip GUI check" % p)
+                  continue
               # 业务 dll 只放在各自的子文件夹里（dist/visitor/ 等），dist 根目录没有。
               for dll in ("sanguai_domain.dll", "sanguai_application.dll", "sanguai_infrastructure.dll"):
                   if not os.path.isfile(os.path.join(os.path.dirname(p), dll)):
