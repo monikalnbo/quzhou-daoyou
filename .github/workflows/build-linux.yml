@@ -13,7 +13,12 @@ permissions:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    # 必须固定在 ubuntu-22.04（glibc 2.35）：ubuntu-latest 在 2026 年已指向 24.04
+    # （glibc 2.39），编出来的二进制会要求 GLIBC_2.43（libm 的 acosf/atan2f 新版实现），
+    # 在 22.04 / 24.04 上直接报 "version `GLIBC_2.43' not found"。
+    # v0.19 曾改回 22.04（65466b6），v0.2.0 发包时又被改回 ubuntu-latest（f2b9c26），
+    # 这是同一个坑第二次踩。下面的 GLIBC 闸门会让它再犯时 CI 直接红。
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -136,6 +141,20 @@ jobs:
           echo "==== 包大小 ===="
           ls -l SanXiaoYao-Linux.tar.gz
           du -sh pkg/SanXiaoYao-Linux
+
+      # ---- GLIBC 闸门：产物要求超过 2.35 就红 ----
+      # 只查四个可执行文件不够：prefer-dynamic 下 libc 调用分散在 libsanguai_*.so 里，
+      # 脚本会把整包（含 .so、libstd、控制层单文件）都扫一遍，取综合最高值。
+      # 先报构建机自己的 glibc，便于一眼看出「是不是 runner 用错了」。
+      - name: GLIBC gate (must be <= 2.35)
+        run: |
+          set -euo pipefail
+          echo "==== 构建机 glibc ===="
+          ldd --version | head -1
+          echo "==== 扫包：SanXiaoYao-Linux.tar.gz 解出的全部 ELF ===="
+          work="$(mktemp -d)"
+          tar -xzf SanXiaoYao-Linux.tar.gz -C "$work"
+          bash scripts/linux-package/check-glibc.sh 2.35 "$work/SanXiaoYao-Linux"
 
       # 先上传：自检红了用户也要能拿到包，所以这一步不依赖后面任何一步，
       # 并且 artifact 上传用 if: always()。
@@ -366,6 +385,42 @@ jobs:
             grep -q "$case" <<<"$out" || { echo "追踪用例没出现在输出里：$case" >&2; exit 1; }
           done
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
+
+      # ---- CI 补强：集成测试在 Linux 上也跑一遍 ----
+      # 以前这些测试只在 windows-latest 跑，Linux 侧没人验证，GLIBC 超标才漏到发布包。
+      # 先 --no-run 编译一次快速暴露编译问题，再逐个 --test 真跑；
+      # 任何一条挂掉都直接让 CI 红。
+      - name: Compile integration tests (Linux, fail fast)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cargo test -p sanguai-infrastructure --test api_contract --test support_billing \
+            --test funnel_order --test funnel_metrics --test redact_counter \
+            --test routes_contract --test port_config --test three_process_chain \
+            --test admin_api --test traces --test model_detail_stub \
+            --features http-server --no-run
+
+      - name: "Integration tests on Linux (api_contract / support_billing / funnel / redact / routes / port / admin / traces)"
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          fail=0
+          for t in api_contract support_billing funnel_order funnel_metrics redact_counter \
+                   routes_contract port_config admin_api traces; do
+            echo "==== cargo test --test $t ===="
+            set +e
+            cargo test -p sanguai-infrastructure --test "$t" --features http-server -- --test-threads=1 2>&1 | tee "/tmp/linux_$t.log"
+            code=${PIPESTATUS[0]}
+            set -e
+            if [ "$code" -ne 0 ]; then
+              echo "Linux 集成测试 $t 失败（退出码 $code），原文见上" >&2
+              fail=1
+            fi
+            grep -Eq 'test result: ok\. [0-9]+ passed' "/tmp/linux_$t.log" \
+              || { echo "Linux 集成测试 $t 没打出 test result: ok" >&2; fail=1; }
+          done
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "==== Linux 集成测试全部通过 ===="
 
       # 只有打 tag 时才挂到 GitHub Release；资产名带版本号。
       # Windows 流水线也往同一个 release 挂它的 zip，两个 workflow 的 body 保持一致。
