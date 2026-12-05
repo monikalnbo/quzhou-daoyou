@@ -141,7 +141,8 @@ fn preedit_is_rendered_as_selection_highlight_at_cursor() {
     // egui 把 preedit 显示成选区高亮（不是下划线）：secondary = 起点，primary = 终点。
     assert_eq!(sel.secondary.index, 1);
     assert_eq!(sel.primary.index, 8);
-    assert!(!sel.is_empty(), "preedit 必须是可见的高亮选区");
+    // `CCursorRange` 没有 `is_empty()`，用两端下标不等判断「是可见的高亮选区」。
+    assert!(sel.primary.index != sel.secondary.index, "preedit 必须是可见的高亮选区");
 }
 
 #[test]
