@@ -330,6 +330,7 @@ pub struct RimeApi {
     pub get_sync_dir_s: extern "C" fn(a0: *const c_char, a1: usize),
     pub highlight_candidate: extern "C" fn(a0: RimeSessionId, a1: usize) -> c_int,
     pub highlight_candidate_on_current_page: extern "C" fn(a0: RimeSessionId, a1: usize) -> c_int,
+    /// 第二个参数是 `Bool backward`（C 侧 `c_int`），**不是页数差**。
     pub change_page: extern "C" fn(a0: RimeSessionId, a1: c_int) -> c_int,
 }
 

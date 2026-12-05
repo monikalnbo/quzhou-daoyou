@@ -75,6 +75,13 @@ fn main() {
         p1.page_no == 1 && !p1.candidates.is_empty(),
         format!("第 {} 页 {:?}", p1.page_no, texts(&p1)),
     );
+    eng.page(-1);
+    let p_back = eng.snapshot();
+    step(
+        "翻回第一页",
+        p_back.page_no == 0,
+        format!("第 {} 页 {:?}", p_back.page_no, texts(&p_back)),
+    );
     eng.clear();
     eng.set_input("menpiao");
     let mp = eng.snapshot();

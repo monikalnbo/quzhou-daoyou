@@ -214,7 +214,9 @@ impl RimeEngine {
         // 的是 librime 1.7.3，表里没有它。表够长就调它，否则退回 Page_Up /
         // Page_Down 按键（navigator 从 1.0 起就处理翻页），两边行为一致。
         if super::ffi::has_member(api, super::ffi::offset_of_change_page()) {
-            (api.change_page)(self.sid, delta);
+            // 形参叫 `backward`，不是「页数差」：传 true 才往回翻。早先直接把
+            // delta 传进去，1 被当成「后退」，`shi` 翻页停在 page 0，probe 红过。
+            (api.change_page)(self.sid, (delta < 0) as c_int);
         } else {
             let key = if delta < 0 { keysym::PAGE_UP } else { keysym::PAGE_DOWN };
             (api.process_key)(self.sid, key, 0);

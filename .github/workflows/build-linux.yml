@@ -234,7 +234,9 @@ jobs:
             echo "==== release 资产：SanXiaoYao-Linux-${GITHUB_REF_NAME}.tar.gz ===="
           fi
           echo "==== 包头 ===="
-          tar -tzf SanXiaoYao-Linux.tar.gz | head -40
+          # 用 sed 截前 40 行，不用 head：pipefail 下 head 提前关管道会让 tar
+          # 报 "stdout: write error" 并以 2 退出（包里加了 rime 库后条目变多就中招）。
+          tar -tzf SanXiaoYao-Linux.tar.gz | sed -n '1,40p'
           echo "==== 包大小 ===="
           ls -l SanXiaoYao-Linux.tar.gz
           du -sh pkg/SanXiaoYao-Linux

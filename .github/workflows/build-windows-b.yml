@@ -175,7 +175,8 @@ jobs:
             d="${t%%:*}"; exe="${t##*:}.exe"
             [ -s "dist-b/$d/$exe" ] || { echo "MISSING dist-b/$d/$exe"; fail=1; }
             [ -s "dist-b/$d/怎么运行.txt" ] || { echo "MISSING dist-b/$d/怎么运行.txt"; fail=1; }
-            for dll in sanguai_domain.dll sanguai_application.dll sanguai_infrastructure.dll sanguai_visitor.dll; do
+            # visitor 是 bin crate，不产出 sanguai_visitor.dll；只查三个业务 dll。
+            for dll in sanguai_domain.dll sanguai_application.dll sanguai_infrastructure.dll; do
               [ -s "dist-b/$d/$dll" ] || { echo "MISSING dist-b/$d/$dll"; fail=1; }
             done
             ls "dist-b/$d"/std-*.dll >/dev/null 2>&1 || { echo "MISSING dist-b/$d/std-*.dll"; fail=1; }
