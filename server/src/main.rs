@@ -670,13 +670,17 @@ impl eframe::App for AdminApp {
             .exact_width(168.0)
             .show(ctx, |ui| {
                 ui.add_space(24.0);
+                // 评审第 5 项：导航位置漂移的根因是头部高度不定——
+                // 图片没加载时少占 120px，下面菜单整体上移，点到别的项上。
+                // 这里改成「固定占位」：图片区永远 120×120，有没有图都占同样高度。
                 ui.vertical_centered(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(120.0, 120.0), egui::Sense::hover());
                     if let Some(t) = self.assets.tex.get("group") {
-                        ui.add(
-                            egui::Image::new(t)
-                                .max_size(egui::vec2(120.0, 120.0))
-                                .rounding(egui::Rounding::same(14.0)),
-                        );
+                        egui::Image::new(t)
+                            .fit_to_exact_size(egui::vec2(120.0, 120.0))
+                            .rounding(egui::Rounding::same(14.0))
+                            .paint_at(ui, rect);
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new("三小妖上岗").size(17.0).strong().color(kit::C_TEAL));
