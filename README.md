@@ -217,6 +217,9 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 **Windows 用户不会命令行？** 先看 [`README-WINDOWS-快速开始.md`](README-WINDOWS-快速开始.md)：
 从 Actions 下载 artifact → 解压 → 双击哪个 exe → 防火墙放行 → 常见报错 → 彻底卸载，一步一句。
 
+**Debian 用户？** 先看 [`README-DEBIAN-快速开始.md`](README-DEBIAN-快速开始.md)：
+系统版本确认（Debian 12+）→ 白板机准备 → 自检 → 无界面 / 桌面两种启动 → systemd 自启 → 常见报错 → 彻底卸载。Ubuntu 22.04+ 步骤基本一致，通用教程见下文「Linux 部署教程」。
+
 ### 动画资源（阶段 2）
 
 - 源视频：`assets/videos/{dujiao,baibu,yaguai}.mp4`，各 10 秒 / 24fps / 960×960 / H.264。
