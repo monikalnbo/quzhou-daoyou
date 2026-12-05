@@ -88,11 +88,11 @@ curl -s -X POST http://127.0.0.1:8642/v1/admin/login \
 curl -s http://127.0.0.1:8642/v1/admin/models \
   -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <上一步的 token>"
 
-# 改额度后，商家端拉到的就是新值
-curl -s -X PUT http://127.0.0.1:8642/v1/admin/quota \
+# 改额度后，商家端拉到的就是新值（额度按店记，shop_id 指定改哪家店）
+curl -s -X PUT "http://127.0.0.1:8642/v1/admin/quota?shop_id=techang" \
   -H "X-App-Token: sanguai-demo" -H "X-Admin-Token: <token>" \
   -H "Content-Type: application/json" -d '{"quota_used":3,"quota_total":9}'
-curl -s http://127.0.0.1:8642/v1/merchant/quota -H "X-App-Token: sanguai-demo"
+curl -s "http://127.0.0.1:8642/v1/merchant/quota?shop_id=techang" -H "X-App-Token: sanguai-demo"
 ```
 
 完整接口清单见 `docs/api-contract.md` 第 3 节（`/admin/*` 段）。

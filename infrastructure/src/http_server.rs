@@ -28,7 +28,7 @@ use crate::api_contract::{
     MerchantReplyRequest, MerchantSessionView, MonsterSelectRequest, PlanChangeRequest,
     SupportClaimRequest, SupportLoginRequest, SupportReplyRequest, VisitorMessagesResponse,
 };
-use crate::support::{BillingStore, MerchantStore, SupportStore};
+use crate::support::{BillingStore, MerchantStore, SupportStore, UNBOUND_SHOP};
 use crate::telemetry::event::{
     EventProps, HandoffAcceptedProps, HandoffToHumanRequestedProps, OrderCreatedProps,
     OrderFailedProps, OrderPaidProps, PlanChangedProps, QuotaExhaustedProps, SupportLoginProps,
@@ -522,9 +522,13 @@ async fn chat(
     let traces = st.traces.clone();
     // 额度旁路（22 项）：每次提问消耗一次额度；用尽返回确定错误码（402），
     // UI 可直接把 message 弹给用户。额度判断与自增在计费存储的同一把锁里完成。
-    if let Err(e) = st.billing.consume_one() {
+    //
+    // 额度按店记：带 shop_id 的提问只扣这家店的，没带的（游客端不知道店铺）
+    // 落到 `UNBOUND_SHOP` 这一格，互不影响。
+    let quota_shop = req.shop_id.as_deref().unwrap_or(UNBOUND_SHOP).to_string();
+    if let Err(e) = st.billing.consume_one(&quota_shop) {
         if e.code == crate::api_contract::code::QUOTA_EXHAUSTED {
-            let q = st.billing.quota().ok();
+            let q = st.billing.quota(&quota_shop).ok();
             crate::telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
                 plan_id: q.as_ref().map(|v| v.plan_id.clone()).unwrap_or_default(),
                 quota_total: q.as_ref().map(|v| v.quota_total).unwrap_or(0),
@@ -548,12 +552,22 @@ async fn chat(
                 crate::applog::warn("追踪", format!("额度失败链路落盘失败：{e}"));
             }
             // 客户端回执随后到，会把这条记录合并成一条更完整的 trace。
-            // 只回人话，不回显 `code=40201` —— 客户端靠状态码判断用尽，
-            // 界面上不该出现错误码这类技术信息。
-            return Err((
-                StatusCode::PAYMENT_REQUIRED,
-                "今天的免费次数用完了，明天再来吧".to_string(),
-            ));
+            // message 只给人话（「本套餐额度已用尽」），不拼堆栈 / 诊断信息。
+            //
+            // 注意：`Err((status, 字符串))` 走的是 axum 默认的纯文本响应，
+            // 外壳中间件会按状态码补一个通用 code，402 不在 `from_status`
+            // 的显式映射里，会被归成 40001。所以这里自己把契约外壳拼好：
+            // 状态码 402、`code=40201`，message 仍是给游客看的那句人话
+            // （与 `/quota/consume` 返回的错误码一致，只是文案面向游客）。
+            let body = serde_json::to_vec(
+                &crate::api_contract::Envelope::<serde_json::Value>::err(
+                    crate::api_contract::code::QUOTA_EXHAUSTED,
+                    "今天的免费次数用完了，明天再来吧",
+                    trace_id.as_str(),
+                ),
+            )
+            .unwrap_or_default();
+            return Ok((StatusCode::PAYMENT_REQUIRED, axum::body::Body::from(body)).into_response());
         }
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
     }
@@ -1274,8 +1288,18 @@ struct VisitorMsgQuery {
 
 // ================= 计费上下文（22~26 项） =================
 
-async fn plans_list(State(st): State<ServerState>) -> Json<Vec<crate::api_contract::PlanView>> {
-    Json(st.billing.all_plans())
+async fn plans_list(
+    State(st): State<ServerState>,
+    Query(q): Query<QuotaQuery>,
+) -> Json<Vec<crate::api_contract::PlanView>> {
+    Json(st.billing.all_plans(q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP)))
+}
+
+/// 额度接口的店铺参数：带 `?shop_id=` 就看这家店的额度，不带按未绑定归账。
+#[derive(serde::Deserialize)]
+struct QuotaQuery {
+    #[serde(default)]
+    shop_id: Option<String>,
 }
 
 /// `/v1/quota`：同一路径，按调用身份给不同视图。
@@ -1284,9 +1308,17 @@ async fn plans_list(State(st): State<ServerState>) -> Json<Vec<crate::api_contra
 /// * 带客服 token（管理端）→ 完整的 `QuotaView`（含套餐标识与内部计数）。
 ///
 /// 这样游客端「能调用的接口」里根本没有拿到内部计数的路径，而不是靠界面上不显示。
-async fn quota_get(State(st): State<ServerState>, req: Request<axum::body::Body>) -> Response {
+///
+/// 额度按店算：`?shop_id=` 缺省就是未绑定那一格。游客端界面问的是「今天还能问几次」，
+/// 不带店铺时看的就是它自己的那格。
+async fn quota_get(
+    State(st): State<ServerState>,
+    Query(q): Query<QuotaQuery>,
+    req: Request<axum::body::Body>,
+) -> Response {
     let is_admin = st.support.verify_token(&support_token(&req)).is_ok();
-    match st.billing.quota() {
+    let shop = q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP);
+    match st.billing.quota(shop) {
         Ok(q) if is_admin => Json(q).into_response(),
         Ok(q) => Json(crate::api_contract::VisitorQuotaView::from(&q)).into_response(),
         Err(e) => api_err(e),
@@ -1294,12 +1326,13 @@ async fn quota_get(State(st): State<ServerState>, req: Request<axum::body::Body>
 }
 
 /// 消耗一次额度（真实业务里由「产生一次付费能力调用」触发；演示里给显式入口）。
-async fn quota_consume(State(st): State<ServerState>) -> Response {
-    match st.billing.consume_one() {
+async fn quota_consume(State(st): State<ServerState>, Query(q): Query<QuotaQuery>) -> Response {
+    let shop = q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP);
+    match st.billing.consume_one(shop) {
         Ok(q) => Json(q).into_response(),
         Err(e) => {
             if e.code == crate::api_contract::code::QUOTA_EXHAUSTED {
-                let q = st.billing.quota().ok();
+                let q = st.billing.quota(shop).ok();
                 crate::telemetry::track(EventProps::QuotaExhausted(QuotaExhaustedProps {
                     plan_id: q.as_ref().map(|v| v.plan_id.clone()).unwrap_or_default(),
                     quota_total: q.as_ref().map(|v| v.quota_total).unwrap_or(0),
@@ -1394,7 +1427,7 @@ async fn cancel_order(State(st): State<ServerState>, Path(id): Path<String>) -> 
 }
 
 async fn change_plan(State(st): State<ServerState>, Json(req): Json<PlanChangeRequest>) -> Response {
-    let from = st.billing.quota().map(|q| q.plan_id).unwrap_or_default();
+    let from = st.billing.quota(UNBOUND_SHOP).map(|q| q.plan_id).unwrap_or_default();
     match st.billing.change_plan(&req.plan_id) {
         Ok(p) => {
             crate::telemetry::track(EventProps::PlanChanged(PlanChangedProps {
@@ -1533,10 +1566,12 @@ async fn support_request_handler(
 
 /// 商家端顶部额度：套餐名 + 剩余 / 已用 / 总额。
 ///
-/// 与游客那条 `/quota` 不同：这里给商家看完整套餐信息（商家自己的账）。
+/// 与游客那条 `/quota` 不同：这里给商家看完整套餐信息（这家店自己的账）。
+/// 额度按店记，所以必须带 `?shop_id=`；缺省按未绑定那一格。
 /// 数据全部来自服务端 `BillingStore`，前端不硬编码任何数字。
-async fn merchant_quota(State(st): State<ServerState>) -> Response {
-    match (st.billing.plan_view(), st.billing.quota()) {
+async fn merchant_quota(State(st): State<ServerState>, Query(q): Query<QuotaQuery>) -> Response {
+    let shop = q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP);
+    match (st.billing.plan_view(shop), st.billing.quota(shop)) {
         (Ok(p), Ok(q)) => Json(MerchantQuotaView {
             plan_id: p.plan_id,
             plan_name: p.name,

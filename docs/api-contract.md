@@ -129,14 +129,14 @@
 | POST | `/support/{session_id}/reply` | **需客服 token**：回复游客 | `SupportReplyResponse` |
 | POST | `/support/{session_id}/close` | **需客服 token**：结束会话 `→ closed` | `SupportSessionView` |
 | GET | `/visitor/messages?session_key=&after=` | 游客端增量拉取人工回复 | `VisitorMessagesResponse` |
-| GET | `/quota` | 按调用身份返回：游客/商家 → `VisitorQuotaView`（只有 `remaining`）；带客服 token → `QuotaView` | `VisitorQuotaView` / `QuotaView` |
-| GET | `/merchant/quota` | 商家端顶部额度（套餐名 + 剩余 / 已用 / 总额） | `MerchantQuotaView` |
+| GET | `/quota?shop_id=` | 按调用身份返回：游客/商家 → `VisitorQuotaView`（只有 `remaining`）；带客服 token → `QuotaView`。**额度按店记**，`shop_id` 缺省 = 未绑定店铺那一格 | `VisitorQuotaView` / `QuotaView` |
+| GET | `/merchant/quota?shop_id=` | 商家端顶部额度（套餐名 + 剩余 / 已用 / 总额）；按 `shop_id` 取本店那一格 | `MerchantQuotaView` |
 | GET / PUT | `/merchant/shops/{shop_id}/monster` | 本店值班小妖配置：读回 / 换一只（写回店铺聚合） | `MerchantMonsterView` |
 | GET / POST | `/merchant/shops/{shop_id}/session` | 本店会话状态 / 点「转人工」（`bot → waiting_human`） | `MerchantSessionView` |
 | POST | `/merchant/shops/{shop_id}/reply` | 本店人工回复（首次即接单，`waiting_human → human`） | `MerchantSessionView` |
 | GET | `/merchant/shops/{shop_id}/auto-replies?limit=` | 本店自动回复记录（游客问 + 小妖答，最近优先） | `[ConsultationRecord]` |
 | GET | `/plans` | **需客服 token**：套餐列表（free / pro，含价格整数分与额度） | `[PlanView]` |
-| POST | `/quota/consume` | **需客服 token**：扣一次额度（用尽 → 402/`40201`） | `QuotaView` |
+| POST | `/quota/consume?shop_id=` | **需客服 token**：扣一次额度（用尽 → 402/`40201`）；只扣 `shop_id` 那家店 | `QuotaView` |
 | POST | `/billing/plan` | **需客服 token**：切换套餐 | `PlanView` |
 | POST | `/billing/orders` | **需客服 token**：创建订单（`pending`） | `OrderView` |
 | GET | `/billing/orders/{id}` | **需客服 token**：查订单 | `OrderView` |
@@ -154,8 +154,8 @@
 | GET / PUT | `/admin/routing` | **需管理员 token**：全局默认 + 每只小妖路由 | `RoutingConfig` |
 | GET / PUT | `/admin/personas` | **需管理员 token**：小妖人设（名字 / 提示词 / 可用模型） | `[PersonaConfig]` |
 | GET / PUT | `/admin/endpoints` | **需管理员 token**：三端 + 控制层集中端点 | `EndpointConfig` |
-| GET / PUT | `/admin/quota` | **需管理员 token / 客服 token**：读 / 改额度与套餐 | `{current, quota, plans}` |
-| GET | `/admin/plans` | **需管理员/客服 token**：套餐列表 | `[PlanView]` |
+| GET / PUT | `/admin/quota?shop_id=` | **需管理员 token / 客服 token**：读 / 改额度与套餐；`shop_id` 决定看/改哪家店的已用，另回 `usage`（各店已用列表） | `{shop_id, current, quota, plans, usage}` |
+| GET | `/admin/plans?shop_id=` | **需管理员/客服 token**：套餐列表（`quota_used` 取该店） | `[PlanView]` |
 | GET | `/admin/audit` | **需管理员 token**：审计日志（不含密钥 / 密码） | `[AuditEntry]` |
 | GET | `/admin/stats` | **需管理员 token**：调用统计（成功 / 失败 / 回退 / 按来源） | `CallStats` |
 | GET | `/admin/control` | **需管理员 token**：Python 控制层状态 | `ControlLayerStatus` |
@@ -526,7 +526,8 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 商家端是「一个老板守一家店」的单人视图：不排队、不抢单、不切号，也不使用客服账号体系。
 所以 `/merchant/...` 这组端点**只带 `X-App-Token`**，按 `shop_id` 取本店数据：
 
-* **额度** `GET /v1/merchant/quota` → `{plan_id, plan_name, quota_total, quota_used, quota_remaining}`。
+* **额度** `GET /v1/merchant/quota?shop_id=<本店>` → `{plan_id, plan_name, quota_total, quota_used, quota_remaining}`。
+  额度**按店记**：每家店各有一份「已用」，A 店打满不影响 B 店；套餐总量是平台级的，各店同一上限。
   数字全部由服务端 `BillingStore` 现算，前端一个都不写死。
 * **小妖** `GET|PUT /v1/merchant/shops/{shop_id}/monster` → `{shop_id, monster, monster_name, options:[{id,name}]}`。
   PUT 请求体 `{ "monster": "dujiao|baibu|yaguai" }`，写回 `Shop` 聚合并同步店铺标识；
@@ -552,7 +553,8 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 | 免费 | `free` | 20 | 0 |
 | 专业 | `pro` | 2000 | 9900（= 99.00 元） |
 
-- 用量在**服务端**（`BillingStore`）。`GET /v1/quota` 按调用身份返回不同视图：
+- 用量在**服务端**（`BillingStore`），**按店分开记账**（键是 `shop_id`；没带店铺的请求落「未绑定」那一格）。
+  `GET /v1/quota?shop_id=` 按调用身份返回不同视图：
   游客端 / 商家端（只有 `X-App-Token`）拿 `{ "remaining": 17 }`；客服 token 才拿到
   含 `plan_id` / `quota_total` / `quota_used` 的完整管理视图。
 - 每次 `POST /v1/chat` 先扣一次额度；用尽 → **`402` / `40201`**。错误 body 的
@@ -566,7 +568,7 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
   客服 token**；游客端程序里连这些调用入口都没有（见下文「游客端接口白名单」）。
 - **全系统金额只用整数分**（`amount_cents: i64`），任何地方都不出现浮点元。
 
-`GET /v1/plans` → `[PlanView]`：
+`GET /v1/plans?shop_id=` → `[PlanView]`（`quota_used` 是该店已用）：
 
 ```json
 [
@@ -575,7 +577,7 @@ reasoning / token 用量由服务端在同一 `trace_id` 下另行记录，客�
 ]
 ```
 
-`GET /v1/quota`（游客 / 商家）→ `{ "remaining": 17 }`
+`GET /v1/quota`（游客 / 商家，`shop_id` 缺省 = 未绑定那一格）→ `{ "remaining": 17 }`
 
 `GET /v1/quota`（带客服 token）→ `{ "plan_id": "free", "quota_total": 20, "quota_used": 3, "quota_remaining": 17 }`
 

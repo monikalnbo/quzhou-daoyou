@@ -280,6 +280,9 @@ struct AdminApp {
     /// 各页自己的输入框
     import_json: String,
     new_source_id: String,
+    /// 额度按店记：这一栏填哪家店，下面的「已用次数」就看/改哪家店。
+    /// 留空 = 未绑定店铺那一格（游客端不带店铺的提问落这里）。
+    quota_shop_input: String,
     quota_used_input: String,
     quota_total_input: String,
     quota_plan_input: String,
@@ -340,7 +343,7 @@ impl AdminApp {
         let routing = admin.routing();
         let personas = admin.personas();
         let endpoints = admin.endpoints();
-        let (quota_used, quota_total, quota_plan) = match billing.quota() {
+        let (quota_used, quota_total, quota_plan) = match billing.quota("") {
             Ok(q) => (q.quota_used, q.quota_total, q.plan_id),
             Err(_) => (0, 0, String::new()),
         };
@@ -370,6 +373,7 @@ impl AdminApp {
             endpoints,
             import_json: String::new(),
             new_source_id: String::new(),
+            quota_shop_input: String::new(),
             quota_used_input: quota_used.to_string(),
             quota_total_input: quota_total.to_string(),
             quota_plan_input: quota_plan,
@@ -411,7 +415,9 @@ impl AdminApp {
         self.routing = self.admin.routing();
         self.personas = self.admin.personas();
         self.endpoints = self.admin.endpoints();
-        if let Ok(q) = self.billing.quota() {
+        // 先克隆出来：quota() 内部加锁，和 `self` 的可变借用不能同时挂着。
+        let shop = self.quota_shop_input.clone();
+        if let Ok(q) = self.billing.quota(&shop) {
             self.quota_used_input = q.quota_used.to_string();
             self.quota_total_input = q.quota_total.to_string();
             self.quota_plan_input = q.plan_id;
@@ -507,15 +513,22 @@ impl AdminApp {
             return;
         }
         let actor = self.actor_name();
+        // 已用次数是按店的：这一栏为空表示改「未绑定店铺」那一格。
+        let shop = self.quota_shop_input.trim().to_string();
         let plan = self.quota_plan_input.trim().to_string();
         let used = self.quota_used_input.trim().parse::<u64>();
         let total = self.quota_total_input.trim().parse::<u32>();
         if let Ok(u) = used {
-            if let Err(e) = self.billing.set_quota_used(u) {
+            if let Err(e) = self.billing.set_quota_used(&shop, u) {
                 self.admin_status = format!("改已用失败：{}", e.message);
                 return;
             }
-            self.admin.audit(&actor, "quota.update", "billing", format!("已用改为 {u}"));
+            self.admin.audit(
+                &actor,
+                "quota.update",
+                "billing",
+                format!("店铺「{}」已用改为 {u}", shop_label(&shop)),
+            );
         }
         if let Ok(t) = total {
             match self.billing.set_plan_quota(&plan, t) {
@@ -1074,26 +1087,39 @@ impl AdminApp {
 
     fn view_quota(&mut self, ui: &mut egui::Ui) {
         kit::header(ui, "额度与套餐", "后台改了，商家端下一次轮询就能拉到", "平台上下文");
-        let plans = self.billing.all_plans();
-        let quota = self.billing.quota().ok();
+        let shop = self.quota_shop_input.trim().to_string();
+        let plans = self.billing.all_plans(&shop);
+        let quota = self.billing.quota(&shop).ok();
+        let usage = self.billing.usage_by_shop();
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(q) = &quota {
                 ui.label(format!(
-                    "当前套餐：{} · 已用 {} / 共 {} · 剩余 {}",
+                    "当前套餐：{} · 本店已用 {} / 共 {} · 剩余 {}",
                     q.plan_id, q.quota_used, q.quota_total, q.quota_remaining
                 ));
             }
             ui.add_space(10.0);
             let fw = ui.available_width().min(420.0);
+            kit::form_label(ui, "看/改哪家店（留空 = 未绑定店铺）");
+            kit::form_input(ui, &mut self.quota_shop_input, "店铺 id，如 techang", fw);
             kit::form_label(ui, "当前套餐 id");
             kit::form_input(ui, &mut self.quota_plan_input, "free / pro", fw);
-            kit::form_label(ui, "已用次数");
+            kit::form_label(ui, "该店已用次数");
             kit::form_input(ui, &mut self.quota_used_input, "0", fw);
-            kit::form_label(ui, "该套餐总量");
+            kit::form_label(ui, "该套餐总量（每店同额）");
             kit::form_input(ui, &mut self.quota_total_input, "20", fw);
             if kit::primary_button(ui, "保存额度与套餐", kit::C_TEAL).clicked() {
                 self.do_save_quota();
+            }
+            if !usage.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("各店已用（每店各算各的）").size(13.0).color(kit::C_GREY));
+                for row in &usage {
+                    let label = row["label"].as_str().unwrap_or("");
+                    let used = row["quota_used"].as_u64().unwrap_or(0);
+                    ui.label(RichText::new(format!("· {label}：已用 {used} 次")).size(13.0));
+                }
             }
         });
         ui.add_space(12.0);
@@ -2179,4 +2205,13 @@ fn logs_range_since_ms(range: &str) -> Option<i64> {
 /// 导出文件名用的时间戳（UTC，无特殊字符）。
 fn utc_stamp() -> String {
     chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+/// 额度审计里的店铺展示名：空串统一写成「未绑定店铺」。
+fn shop_label(shop_id: &str) -> &str {
+    if shop_id.trim().is_empty() {
+        "未绑定店铺"
+    } else {
+        shop_id
+    }
 }

@@ -271,25 +271,56 @@ fn quota_edit_visible_to_merchant() {
     wait_ready(&ctx.base);
     let token = login(&ctx.base);
 
-    // 后台把已用改成 3、free 套餐总量改成 9
+    // 后台把「跨店验证铺」的已用改成 3、free 套餐总量改成 9
     let (code, v) = req(
         "PUT",
-        &format!("{}/v1/admin/quota", ctx.base),
+        &format!("{}/v1/admin/quota?shop_id=techang", ctx.base),
         Some(&token),
         Some(serde_json::json!({"plan_id": "free", "quota_used": 3, "quota_total": 9})),
     );
     assert_eq!(code, 200, "改额度失败：{v}");
 
-    // 商家端拉额度（只带应用 token）应看到同样的数字
-    let (code, v) = req("GET", &format!("{}/v1/merchant/quota", ctx.base), None, None);
+    // 商家端拉额度（只带应用 token + 本店 id）应看到同样的数字
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/merchant/quota?shop_id=techang", ctx.base),
+        None,
+        None,
+    );
     assert_eq!(code, 200, "商家拉额度失败：{v}");
     let d = data(&v);
     assert_eq!(d["quota_used"], 3, "商家端没拉到新的已用次数：{d}");
     assert_eq!(d["quota_total"], 9, "商家端没拉到新的总额度：{d}");
     assert_eq!(d["quota_remaining"], 6);
 
+    // 别家店看自己的：已用还是 0，但套餐总量是同一份（平台级）。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/merchant/quota?shop_id=minsu", ctx.base),
+        None,
+        None,
+    );
+    assert_eq!(code, 200, "别家拉额度失败：{v}");
+    assert_eq!(data(&v)["quota_used"], 0, "改 A 店不该动 B 店：{v}");
+    assert_eq!(data(&v)["quota_total"], 9, "套餐总量是平台级的：{v}");
+
+    // 后台视图：各店用量能一次列出来，且能看到刚改的那家。
+    let (code, v) = req(
+        "GET",
+        &format!("{}/v1/admin/quota", ctx.base),
+        Some(&token),
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    let usage = data(&v)["usage"].as_array().unwrap().clone();
+    let row = usage
+        .iter()
+        .find(|r| r["shop_id"] == "techang")
+        .expect("后台应列出这家店的用量");
+    assert_eq!(row["quota_used"], 3, "后台用量表不对：{row}");
+
     // 内存里同一个实例也必须是新值（证明界面 / HTTP 共享同一份）
-    let q = ctx.billing.quota().unwrap();
+    let q = ctx.billing.quota("techang").unwrap();
     assert_eq!(q.quota_used, 3);
     assert_eq!(q.quota_total, 9);
 }

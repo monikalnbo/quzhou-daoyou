@@ -354,14 +354,17 @@ impl MerchantApp {
         let now = std::time::Instant::now();
         if now >= self.next_quota_poll {
             self.next_quota_poll = now + std::time::Duration::from_secs(15);
+            // 额度按店记：带上本店 id 只取本店那一格，没有绑店就不轮询。
             let conn: ConnConfig = self.store.get("conn").unwrap_or_default();
-            let tx = self.quota_tx.clone();
-            std::thread::spawn(move || {
-                // 单店自营视图：套餐名 + 已用 + 剩余，一个接口全给。
-                if let Ok(q) = HttpBackendClient::new(&conn).merchant_quota() {
-                    let _ = tx.send(q);
-                }
-            });
+            if let Some(shop_id) = self.bound.clone() {
+                let tx = self.quota_tx.clone();
+                std::thread::spawn(move || {
+                    // 单店自营视图：套餐名 + 已用 + 剩余，一个接口全给。
+                    if let Ok(q) = HttpBackendClient::new(&conn).merchant_quota(&shop_id) {
+                        let _ = tx.send(q);
+                    }
+                });
+            }
         }
     }
 

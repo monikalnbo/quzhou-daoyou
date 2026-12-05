@@ -332,8 +332,10 @@ impl HttpBackendClient {
     // ---------------- 商家上下文（旁路：单商家自营） ----------------
 
     /// 商家端顶部额度：套餐名 + 剩余 / 已用 / 总额（全部来自后台，前端不硬编码）。
-    pub fn merchant_quota(&self) -> Result<crate::api_contract::MerchantQuotaView, String> {
-        self.get("/v1/merchant/quota")
+    ///
+    /// 额度按店记，必须带本店 `shop_id`，否则看到的会是「未绑定」那一格。
+    pub fn merchant_quota(&self, shop_id: &str) -> Result<crate::api_contract::MerchantQuotaView, String> {
+        self.get(&format!("/v1/merchant/quota?shop_id={shop_id}"))
     }
 
     /// 本店小妖配置（当前值班小妖 + 全量候选）。

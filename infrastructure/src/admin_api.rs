@@ -4,7 +4,7 @@
 //! 业务逻辑一概不在这里，方便控制层（Python）以后原样接管同一批语义。
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::Request,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::api_contract::{code, AdminLoginRequest, AdminLoginResponse, AdminPasswordRequest,
     AdminQuotaRequest, ApiError};
 use crate::http_server::{api_err, support_token, ServerState};
+use crate::support::UNBOUND_SHOP;
 
 /// 当前管理员身份（中间件写入请求扩展）。
 #[derive(Clone)]
@@ -593,30 +594,48 @@ async fn admin_endpoints_put(State(st): State<ServerState>, req: Request<axum::b
 }
 
 /// 额度视图：套餐表 + 当前套餐 + 已用。
-fn quota_view(st: &ServerState) -> Result<serde_json::Value, ApiError> {
-    let plan = st.billing.plan_view()?;
-    let quota = st.billing.quota()?;
-    let plans = st.billing.all_plans();
+///
+/// 已用按店记：`shop_id` 决定 `current` / `quota` 看哪家店；
+/// `usage` 一次列出所有有记录的店，后台能一眼看到各店各用了多少。
+fn quota_view(st: &ServerState, shop_id: &str) -> Result<serde_json::Value, ApiError> {
+    let plan = st.billing.plan_view(shop_id)?;
+    let quota = st.billing.quota(shop_id)?;
+    let plans = st.billing.all_plans(shop_id);
     Ok(serde_json::json!({
+        "shop_id": shop_id,
         "current": plan,
         "quota": quota,
         "plans": plans,
+        "usage": st.billing.usage_by_shop(),
         "updated_ms": now_ms(),
     }))
+}
+
+/// 后台额度接口的店铺参数：`?shop_id=` 看/改这家店；不带 = 未绑定那一格。
+#[derive(serde::Deserialize)]
+struct AdminQuotaQuery {
+    #[serde(default)]
+    shop_id: Option<String>,
 }
 
 fn now_ms() -> i64 {
     sanguai_domain::now_ms()
 }
 
-async fn admin_quota_get(State(st): State<ServerState>) -> Response {
-    match quota_view(&st) {
+async fn admin_quota_get(State(st): State<ServerState>, Query(q): Query<AdminQuotaQuery>) -> Response {
+    let shop = q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP);
+    match quota_view(&st, shop) {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(e),
     }
 }
 
-async fn admin_quota_put(State(st): State<ServerState>, req: Request<axum::body::Body>) -> Response {
+async fn admin_quota_put(
+    State(st): State<ServerState>,
+    Query(q): Query<AdminQuotaQuery>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let shop = q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP).to_string();
     let c = caller(&req);
     let body = match read_json::<AdminQuotaRequest>(req).await {
         Ok(b) => b,
@@ -638,8 +657,9 @@ async fn admin_quota_put(State(st): State<ServerState>, req: Request<axum::body:
     }
     if let Some(used) = body.quota_used {
         let used = used as u64;
-        match st.billing.set_quota_used(used) {
-            Ok(()) => detail.push(format!("已用改为 {used}")),
+        // 已用是按店的：`?shop_id=` 改哪家就是哪家，不带就是未绑定那一格。
+        match st.billing.set_quota_used(&shop, used) {
+            Ok(()) => detail.push(format!("店铺「{}」已用改为 {used}", shop_label(&shop))),
             Err(e) => return api_err(e),
         }
     }
@@ -657,17 +677,31 @@ async fn admin_quota_put(State(st): State<ServerState>, req: Request<axum::body:
     st.admin
         .audit(&c.name, "quota.update", "billing", detail.join("；"));
     // 商家端最多 15 秒轮询一次 `/merchant/quota`，这里改完下一次轮询就能拉到。
-    match quota_view(&st) {
+    match quota_view(&st, &shop) {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(e),
     }
 }
 
-async fn admin_plans_get(State(st): State<ServerState>) -> Response {
+/// 审计/回包里的店铺展示名：空串统一显示成「未绑定店铺」，别在日志里留空白。
+fn shop_label(shop_id: &str) -> &str {
+    if shop_id.trim().is_empty() {
+        "未绑定店铺"
+    } else {
+        shop_id
+    }
+}
+
+async fn admin_plans_get(
+    State(st): State<ServerState>,
+    Query(q): Query<AdminQuotaQuery>,
+) -> Response {
+    let shop = q.shop_id.as_deref().unwrap_or(UNBOUND_SHOP);
     Json(serde_json::json!({
-        "plans": st.billing.all_plans(),
-        "current_plan_id": st.billing.plan_view().map(|p| p.plan_id).unwrap_or_default(),
-        "quota": st.billing.quota().ok(),
+        "plans": st.billing.all_plans(shop),
+        "current_plan_id": st.billing.plan_view(shop).map(|p| p.plan_id).unwrap_or_default(),
+        "quota": st.billing.quota(shop).ok(),
+        "usage": st.billing.usage_by_shop(),
     }))
     .into_response()
 }
