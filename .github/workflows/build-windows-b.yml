@@ -45,7 +45,7 @@ jobs:
           cargo build --release -p sanguai-merchant
           cargo build --release -p sanguai-server
           cargo build --release -p sanguai-support
-      - name: Build release visitor (B: no embedded IME)
+      - name: "Build release visitor (B: no embedded IME)"
         run: cargo build --release -p sanguai-visitor --no-default-features
 
       # 硬证据：B 版 dll 里不许再有 A 版的候选条文案 / 内嵌词库内容。
@@ -88,7 +88,7 @@ jobs:
           }
           Write-Host "==== B 版共用界面/退出测试全绿 ===="
 
-      - name: Stage distribution (B: no rime.dll, no probe)
+      - name: "Stage distribution (B: no rime.dll, no probe)"
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
