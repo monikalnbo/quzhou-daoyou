@@ -688,8 +688,8 @@ impl eframe::App for AdminApp {
                             .paint_at(ui, rect);
                     }
                     ui.add_space(8.0);
-                    ui.label(RichText::new("三小妖上岗").size(17.0).strong().color(kit::C_TEAL));
-                    ui.label(RichText::new("后台 · 平台上下文").size(12.5).color(kit::C_GREY));
+                    ui.label(RichText::new("三小妖上岗").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
+                    ui.label(RichText::new("后台 · 平台上下文").size(kit::FS_SUB).color(kit::C_GREY));
                 });
                 ui.add_space(24.0);
                 for (view, label) in [
@@ -710,7 +710,7 @@ impl eframe::App for AdminApp {
                     let selected = self.view == view;
                     let btn = egui::Button::new(
                         RichText::new(label)
-                            .size(15.0)
+                            .size(kit::FS_BODY)
                             .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
                     )
                     .fill(if selected { kit::C_TEAL } else { egui::Color32::TRANSPARENT })
@@ -817,7 +817,7 @@ impl AdminApp {
             ui.label(RichText::new("修改密码").size(16.0).strong().color(kit::C_TEAL));
             ui.label(
                 RichText::new("改密后所有已登录的管理员 token 立刻失效，需要重新登录；游客端「退出密码」也跟着变。")
-                    .size(12.5)
+                    .size(kit::FS_SUB)
                     .color(kit::C_GREY),
             );
             ui.add_space(8.0);
@@ -868,7 +868,7 @@ impl AdminApp {
                     ui.checkbox(&mut src.enabled, "启用");
                     ui.label(
                         RichText::new(format!("来源 {}", src.id))
-                            .size(15.0)
+                            .size(kit::FS_BODY)
                             .strong()
                             .color(kit::C_TEAL),
                     );
@@ -977,7 +977,7 @@ impl AdminApp {
             ui.label(RichText::new("JSON 导入 / 导出").size(16.0).strong().color(kit::C_TEAL));
             ui.label(
                 RichText::new("非法 JSON 或字段不合法时会整批拒绝，线上配置不会变化。导出的 Key 已打码。")
-                    .size(12.5)
+                    .size(kit::FS_SUB)
                     .color(kit::C_GREY),
             );
             ui.add_space(6.0);
@@ -1025,7 +1025,7 @@ impl AdminApp {
             if let Some(src) = self.admin.resolve_source("") {
                 ui.label(
                     RichText::new(format!("实际生效：{} / {}", src.model, src.alias))
-                        .size(12.5)
+                        .size(kit::FS_SUB)
                         .color(kit::C_TEAL),
                 );
             }
@@ -1054,7 +1054,7 @@ impl AdminApp {
             if let Some(src) = self.admin.resolve_source(mid) {
                 ui.label(
                     RichText::new(format!("实际生效：{} / {}", src.model, src.alias))
-                        .size(12.5)
+                        .size(kit::FS_SUB)
                         .color(kit::C_TEAL),
                 );
             }
@@ -1215,7 +1215,7 @@ impl AdminApp {
                         .strong()
                         .color(kit::C_TEAL),
                 );
-                ui.label(RichText::new(format!("对象：{} · {}", e.target, e.detail)).size(12.5).color(kit::C_GREY));
+                ui.label(RichText::new(format!("对象：{} · {}", e.target, e.detail)).size(kit::FS_SUB).color(kit::C_GREY));
                 ui.add_space(8.0);
             }
         });
@@ -1226,7 +1226,7 @@ impl AdminApp {
         let stats = self.services.today_stats(None);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("服务状态").size(19.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("服务状态").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
             ui.add_space(8.0);
             match self.api_err.lock().ok().and_then(|g| g.clone()) {
                 Some(err) => {
@@ -1301,7 +1301,7 @@ impl AdminApp {
         kit::header(ui, "AI 配置", "OpenAI 协议 · 配在后台，游客端不接触 key", "平台上下文");
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("AI 增强").size(19.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("AI 增强").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
             ui.add_space(4.0);
             ui.label(
                 RichText::new("问答逻辑与现版一致：本地知识库先匹配，开启 AI 后拿命中内容作上下文润色表达，失败自动回退本地答案。回复简短约束写在小妖人设里。")
@@ -1347,7 +1347,7 @@ impl AdminApp {
                         );
                     }
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&shop.name).size(17.0).strong().color(kit::C_TEAL));
+                        ui.label(RichText::new(&shop.name).size(kit::FS_SECTION).strong().color(kit::C_TEAL));
                         ui.label(
                             RichText::new(format!(
                                 "{} · 值班：{} · 问答 {} 条 · 编号 {}",
@@ -1374,12 +1374,12 @@ impl AdminApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{}.", i + 1))
-                            .size(15.0)
+                            .size(kit::FS_BODY)
                             .strong()
                             .color(kit::C_RED),
                     );
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&item.q).size(15.0));
+                        ui.label(RichText::new(&item.q).size(kit::FS_BODY));
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width().min(420.0), 6.0),
                             egui::Sense::hover(),
@@ -1495,7 +1495,7 @@ impl AdminApp {
         let s_of = |k: &str| stats.get(k).cloned().unwrap_or(serde_json::Value::Null);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("落盘状态").size(17.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("落盘状态").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
             ui.add_space(4.0);
             let enabled = self.trace_cfg.enabled;
             ui.label(
@@ -1520,7 +1520,7 @@ impl AdminApp {
                     s_of("recent_levels")["debug"],
                     s_of("retention_days"),
                 ))
-                .size(12.5)
+                .size(kit::FS_SUB)
                 .color(kit::C_GREY),
             );
         });
@@ -1573,7 +1573,7 @@ impl AdminApp {
                     self.do_trace_export();
                 }
                 if !self.tr_status.is_empty() {
-                    ui.label(RichText::new(&self.tr_status).size(12.5).color(kit::C_GREY));
+                    ui.label(RichText::new(&self.tr_status).size(kit::FS_SUB).color(kit::C_GREY));
                 }
             });
         });
@@ -1584,7 +1584,7 @@ impl AdminApp {
             ui.label(RichText::new("记录列表（最新在前）").size(16.0).strong().color(kit::C_TEAL));
             ui.add_space(4.0);
             if self.tr_rows.is_empty() {
-                ui.label(RichText::new("还没有加载记录：点上面的「查询」，或等客户端上报。").size(12.5).color(kit::C_GREY));
+                ui.label(RichText::new("还没有加载记录：点上面的「查询」，或等客户端上报。").size(kit::FS_SUB).color(kit::C_GREY));
             }
             let rows = self.tr_rows.clone();
             for r in rows {
@@ -1610,7 +1610,7 @@ impl AdminApp {
                     _ if r.failed => red,
                     _ => kit::C_TEAL,
                 };
-                let btn = egui::Button::new(RichText::new(label).size(12.5).color(color))
+                let btn = egui::Button::new(RichText::new(label).size(kit::FS_SUB).color(color))
                 .fill(egui::Color32::TRANSPARENT)
                 .stroke(egui::Stroke::NONE);
                 if ui.add(btn).clicked() {
@@ -1668,7 +1668,7 @@ impl AdminApp {
                 RichText::new(
                     "热数据保留期满后自动走归档：warning / error 长期留着当故障线索，info / debug 清掉。",
                 )
-                .size(12.5)
+                .size(kit::FS_SUB)
                 .color(kit::C_GREY),
             );
             ui.add_space(6.0);
@@ -1719,7 +1719,7 @@ impl AdminApp {
                 None => {
                     ui.label(
                         RichText::new("还没有清理记录：启动或保存配置后会跑一轮。")
-                            .size(12.5)
+                            .size(kit::FS_SUB)
                             .color(kit::C_GREY),
                     );
                 }
@@ -1734,7 +1734,7 @@ impl AdminApp {
                             r.cleared,
                             r.kept
                         ))
-                        .size(12.5),
+                        .size(kit::FS_SUB),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -1761,7 +1761,7 @@ impl AdminApp {
                     if archive_alert && self.trace_cfg.disk_alert {
                         ui.label(
                             RichText::new("⚠ 归档体积已到上限的 90%：建议调大上限或缩短保留天数。")
-                                .size(12.5)
+                                .size(kit::FS_SUB)
                                 .color(red),
                         );
                     }
@@ -1777,7 +1777,7 @@ impl AdminApp {
         let red = egui::Color32::from_rgb(200, 60, 50);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("详情").size(17.0).strong().color(kit::C_TEAL));
+            ui.label(RichText::new("详情").size(kit::FS_SECTION).strong().color(kit::C_TEAL));
             ui.label(
                 RichText::new(format!(
                     "级别：{} · trace_id：{} · 会话：{} · 商家：{} · 端：{} · 渠道：{}",
@@ -1788,7 +1788,7 @@ impl AdminApp {
                     r.client,
                     r.context
                 ))
-                .size(12.5)
+                .size(kit::FS_SUB)
                 .color(kit::C_GREY),
             );
 
@@ -1804,7 +1804,7 @@ impl AdminApp {
                     .color(if ok { kit::C_TEAL } else { red }),
             );
             if !r.fault_hint.is_empty() {
-                ui.label(RichText::new(&r.fault_hint).size(12.5).color(if ok { kit::C_GREY } else { red }));
+                ui.label(RichText::new(&r.fault_hint).size(kit::FS_SUB).color(if ok { kit::C_GREY } else { red }));
             }
             if !r.client_hops.is_empty() {
                 block_title(ui, "端侧检查点（客户端沿途记录）");
@@ -1822,7 +1822,7 @@ impl AdminApp {
                     monster_name(&r.monster),
                     r.monster
                 ))
-                .size(12.5)
+                .size(kit::FS_SUB)
                 .color(kit::C_GREY),
             );
             ui.label(RichText::new(&r.question).size(14.0));
@@ -1830,7 +1830,7 @@ impl AdminApp {
             // 分块二：模型思考
             block_title(ui, "② 模型思考轨迹");
             if r.model_calls.is_empty() {
-                ui.label(RichText::new("本次没有调用模型（本地知识库直接回答）。").size(12.5).color(kit::C_GREY));
+                ui.label(RichText::new("本次没有调用模型（本地知识库直接回答）。").size(kit::FS_SUB).color(kit::C_GREY));
             }
             for (i, c) in r.model_calls.iter().enumerate() {
                 ui.label(
@@ -1877,8 +1877,8 @@ impl AdminApp {
                     });
                 }
                 if c.reasoning.returned {
-                    ui.label(RichText::new("reasoning：").size(12.5).strong().color(kit::C_TEAL));
-                    ui.label(RichText::new(&c.reasoning.text).size(12.5));
+                    ui.label(RichText::new("reasoning：").size(kit::FS_SUB).strong().color(kit::C_TEAL));
+                    ui.label(RichText::new(&c.reasoning.text).size(kit::FS_SUB));
                 } else {
                     ui.label(
                         RichText::new(format!("reasoning：无（字段 {}）", c.reasoning.field))
@@ -1909,7 +1909,7 @@ impl AdminApp {
                     "来源：{}",
                     if r.answer_source.is_empty() { "-" } else { r.answer_source.as_str() }
                 ))
-                    .size(12.5)
+                    .size(kit::FS_SUB)
                     .color(kit::C_GREY),
             );
             ui.label(RichText::new(&r.answer).size(14.0));
@@ -1929,7 +1929,7 @@ impl AdminApp {
                     r.timings.server_ms,
                     model_ms,
                 ))
-                .size(12.5)
+                .size(kit::FS_SUB)
                 .color(kit::C_GREY),
             );
 
@@ -1938,11 +1938,11 @@ impl AdminApp {
             if r.failed {
                 ui.label(RichText::new(format!("本次失败：{}", r.error)).size(13.0).color(red));
             } else {
-                ui.label(RichText::new("无报错。").size(12.5).color(kit::C_GREY));
+                ui.label(RichText::new("无报错。").size(kit::FS_SUB).color(kit::C_GREY));
             }
             if !r.notes.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("附注：").size(12.5).strong().color(kit::C_TEAL));
+                ui.label(RichText::new("附注：").size(kit::FS_SUB).strong().color(kit::C_TEAL));
                 for n in &r.notes {
                     ui.label(RichText::new(format!("· {n}")).size(12.0).color(kit::C_GREY));
                 }
@@ -1973,7 +1973,7 @@ impl AdminApp {
                      · 回复渲染：模型已经答出来，但回答没交回给端（服务端返回失败）→ 看渲染 / 回传报错\n\
                      · 「全链路追踪」里没有对应 trace_id → 服务端追踪落盘失败（server_store）",
                 )
-                .size(12.5)
+                .size(kit::FS_SUB)
                 .color(kit::C_GREY),
             );
             if !self.rl_stored_path.is_empty() {
@@ -2034,7 +2034,7 @@ impl AdminApp {
                     self.do_run_logs_query();
                 }
                 if !self.rl_status.is_empty() {
-                    ui.label(RichText::new(&self.rl_status).size(12.5).color(kit::C_GREY));
+                    ui.label(RichText::new(&self.rl_status).size(kit::FS_SUB).color(kit::C_GREY));
                 }
             });
         });
@@ -2046,7 +2046,7 @@ impl AdminApp {
             if self.rl_rows.is_empty() {
                 ui.label(
                     RichText::new("还没有日志：点「查询」；若一直空，先看客户端是不是没连上后台 / 没开上报。")
-                        .size(12.5)
+                        .size(kit::FS_SUB)
                         .color(kit::C_GREY),
                 );
             }
@@ -2088,7 +2088,7 @@ impl AdminApp {
                 let ts = sel.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
                 ui.label(
                     RichText::new(format!("日志详情 · [{level}] {app} · {channel} · {}", ms_to_local(&ts)))
-                        .size(15.0)
+                        .size(kit::FS_BODY)
                         .strong()
                         .color(kit::C_TEAL),
                 );
@@ -2183,7 +2183,7 @@ impl AdminApp {
                         monster_name(&rec.monster),
                         if rec.source == "ai" { "AI增强" } else { "本地知识库" }
                     ))
-                    .size(12.5)
+                    .size(kit::FS_SUB)
                     .color(kit::C_GREY),
                 );
                 ui.label(RichText::new(format!("问：{}", rec.user)).size(14.0));

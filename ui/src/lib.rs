@@ -33,9 +33,13 @@ pub const C_CARD: Color32 = Color32::WHITE;
 pub const C_TEAL: Color32 = Color32::from_rgb(0x14, 0x42, 0x4E);
 pub const C_TEAL_SOFT: Color32 = Color32::from_rgb(0xE9, 0xEF, 0xEE);
 pub const C_RED: Color32 = Color32::from_rgb(0xB0, 0x3A, 0x2E);
-pub const C_GOLD: Color32 = Color32::from_rgb(0xA8, 0x7C, 0x2A);
+/// 金描边 / 金色强调。字体不大时按正文级的深金走（原 0xA8,0x7C,0x2A 在米白上只有 3.37:1）。
+pub const C_GOLD: Color32 = Color32::from_rgb(0x8A, 0x64, 0x20);
+/// 装饰用亮金（描边线、图标底），**不要**拿来当小字颜色：对比只有 3.37:1。
+pub const C_GOLD_LINE: Color32 = Color32::from_rgb(0xA8, 0x7C, 0x2A);
 pub const C_INK: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x26);
-pub const C_GREY: Color32 = Color32::from_rgb(0x8A, 0x86, 0x7C);
+/// 次级文字。原 0x8A,0x86,0x7C 在白卡上 3.63:1，做提示字不达标；加深到 4.8:1 以上。
+pub const C_GREY: Color32 = Color32::from_rgb(0x6E, 0x6A, 0x60);
 pub const C_LINE: Color32 = Color32::from_rgb(0xE4, 0xDD, 0xCC);
 pub const C_IMG_BG: Color32 = Color32::from_rgb(0xF4, 0xEA, 0xE2);
 /// 悬停浅底（比卡片略暖一点点，不用整块色）
@@ -114,6 +118,21 @@ pub const FS_BODY: f32 = T_BODY;
 pub const FS_SUB: f32 = T_AUX;
 /// 小字标注 / 标签
 pub const FS_TINY: f32 = T_AUX;
+
+// ---------------- 四端页眉统一常量 ----------------
+/// 页眉外框左右内边距（四端一致）。
+pub const HEADER_PAD_X: f32 = SP5;
+/// 页眉外框上下内边距（四端一致）。
+pub const HEADER_PAD_Y: f32 = SP3;
+/// 页眉标题行到下一行（页签 / 状态行）的间距。
+pub const HEADER_GAP: f32 = SP3;
+
+/// 四端共用的页眉外框：米白底 + 统一内边距，别再各写一份 `Frame + Margin`。
+pub fn header_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(C_BG)
+        .inner_margin(egui::Margin::symmetric(HEADER_PAD_X, HEADER_PAD_Y))
+}
 
 // ---------------- 字体与全局样式 ----------------
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -466,6 +485,41 @@ pub fn chip(ui: &mut egui::Ui, text: &str) -> bool {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
+}
+
+/// 顶部数据条（评审第 13 项）：一行三格「标签 + 数值」，分别给出本店今日咨询量 /
+/// 套餐剩余额度 / 待人工会话数。整条落在一张白卡里，和页面其他卡片同一档圆角与描边，
+/// 不新造配色。`items` 为空时不画（例如都还没取到数据）。
+pub fn data_bar(ui: &mut egui::Ui, items: &[(&str, String, Color32)]) {
+    if items.is_empty() {
+        return;
+    }
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let n = items.len() as f32;
+            let gap = SP4;
+            let cell_w = ((ui.available_width() - gap * (n - 1.0)) / n).max(80.0);
+            for (i, (label, value, color)) in items.iter().enumerate() {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(cell_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.add(egui::Label::new(RichText::new(*label).size(T_AUX).color(C_GREY)).truncate());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(value).size(T_TITLE).strong().color(*color),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                if i + 1 < items.len() {
+                    ui.add_space(gap);
+                }
+            }
+        });
+    });
 }
 
 pub fn card_frame() -> egui::Frame {
@@ -1009,6 +1063,8 @@ impl DemoPlan {
 pub const STAGE_HEIGHT: f32 = 212.0;
 /// 圆框半径：直径 152，与原来的头像图同尺寸。
 pub const STAGE_CIRCLE_R: f32 = 76.0;
+/// 商家端值班页的精简头像台：圆径 104（每屏多留 ~100px 给消息与统计）。
+pub const STAGE_COMPACT_R: f32 = 52.0;
 const ANIM_FPS: f64 = 7.0;
 
 /// 顶部头像台（旧签名，保留兼容）：内部转调用 `avatar_stage2`。
@@ -1121,6 +1177,41 @@ pub fn avatar_stage2(
     switch_t: f64,
     extra_status: Option<&str>,
 ) {
+    avatar_stage_sized(ui, assets, monster, busy, anim_on, switch_t, extra_status, STAGE_CIRCLE_R);
+}
+
+/// 同 [`avatar_stage2`]，但圆径可指定（评审第 13 项：商家端值班页用 [`STAGE_COMPACT_R`]，
+/// 名字/状态/角标字号与偏移全部按圆径等比缩，不再各写一套坐标）。
+pub fn avatar_stage_sized(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    busy: bool,
+    anim_on: bool,
+    switch_t: f64,
+    extra_status: Option<&str>,
+    circle_r: f32,
+) {
+    let k = circle_r / STAGE_CIRCLE_R;
+    // 默认圆径时恰好等于 STAGE_HEIGHT（212 = 圆 152 + 上下 48 + 文字余量 12），
+    // 小圆径按同一比例缩，四端头像台之间的空隙不会因为换圆径而变。
+    let stage_h = STAGE_HEIGHT * k;
+    avatar_stage_impl(ui, assets, monster, busy, anim_on, switch_t, extra_status, circle_r, stage_h, k);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn avatar_stage_impl(
+    ui: &mut egui::Ui,
+    assets: &Assets,
+    monster: &Monster,
+    busy: bool,
+    anim_on: bool,
+    switch_t: f64,
+    extra_status: Option<&str>,
+    circle_r: f32,
+    stage_h: f32,
+    k: f32,
+) {
     let time = ui.input(|i| i.time);
     let switching = switch_t >= 0.0 && time - switch_t < 0.45;
     // 通用设置里关掉动画时：不放帧，只显示静态立绘；状态仍是「回复中…」。
@@ -1136,14 +1227,13 @@ pub fn avatar_stage2(
     };
 
     let (area, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), STAGE_HEIGHT), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), stage_h), egui::Sense::hover());
     let painter = ui.painter_at(area);
 
     // 宽窗口限宽：头像台内容跟着首页正文列一起居中，不随窗口无限拉开。
     let col = area.width().min(PAGE_MAX);
     let cx = area.left() + (area.width() - col) * 0.5 + col * 0.5;
-    let circle_c = egui::pos2(cx, area.top() + STAGE_CIRCLE_R + 6.0);
-    let circle_r = STAGE_CIRCLE_R;
+    let circle_c = egui::pos2(cx, area.top() + circle_r + 6.0);
     // 角色画面按圆径的 1.6 倍铺（R=76 → 边长约 122），而不是撑满 152。
     // 立绘/动画帧自带留白，按 152 满铺时人物两侧会被圆切掉（实测动画帧最多
     // 有 8.9% 像素落在圆外）；缩到 1.6R 后最坏也只有 0.3%，人物完整居中。
@@ -1186,10 +1276,10 @@ pub fn avatar_stage2(
 
     // 名字与状态：普通文字，直接落在页面米白上。
     painter.text(
-        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + SP5),
+        egui::pos2(cx, area.top() + circle_r * 2.0 + SP5 * k),
         egui::Align2::CENTER_CENTER,
         monster.name,
-        egui::FontId::new(T_TITLE, egui::FontFamily::Proportional),
+        egui::FontId::new(T_TITLE * k.max(0.7), egui::FontFamily::Proportional),
         C_TEAL,
     );
     // 状态：在线 / 回复中… / 离开，只用黛青与灰，不闪。
@@ -1201,10 +1291,10 @@ pub fn avatar_stage2(
         ("在线", C_TEAL)
     };
     painter.text(
-        egui::pos2(cx, area.top() + STAGE_CIRCLE_R * 2.0 + SP5 + SP5),
+        egui::pos2(cx, area.top() + circle_r * 2.0 + SP5 * k + SP5 * k),
         egui::Align2::CENTER_CENTER,
         status,
-        egui::FontId::new(FS_SUB, egui::FontFamily::Proportional),
+        egui::FontId::new(FS_SUB * k.max(0.8), egui::FontFamily::Proportional),
         status_color,
     );
 

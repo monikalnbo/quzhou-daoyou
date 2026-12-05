@@ -328,9 +328,7 @@ impl eframe::App for SupportApp {
 
         egui::TopBottomPanel::top("support-top")
             .frame(
-                egui::Frame::none()
-                    .fill(kit::C_BG)
-                    .inner_margin(egui::Margin::symmetric(24.0, 12.0)),
+                kit::header_frame(),
             )
             .show(ctx, |ui| {
                 let right = if self.logged_in() {
@@ -387,7 +385,7 @@ impl SupportApp {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("客服登录")
-                        .size(19.0)
+                        .size(kit::FS_SECTION)
                         .strong()
                         .color(kit::C_TEAL),
                 );
