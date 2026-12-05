@@ -22,6 +22,7 @@ use sanguai_infrastructure::telemetry::event::*;
 use sanguai_infrastructure::{applog, ConnConfig, LocalStore};
 use sanguai_ui as kit;
 
+use sanguai_domain::{ChatMessage, Role};
 use sanguai_infrastructure::api_contract::{
     SupportConversationView, SupportPendingItem, SupportSessionView,
 };
@@ -675,10 +676,28 @@ impl SupportApp {
                     ui.set_width(ui.available_width());
                     if let Some(c) = &self.conv {
                         if !c.visitor_summary.is_empty() {
-                            bubble(ui, "游客（摘要）", &c.visitor_summary, false);
+                            kit::msg_label(ui, "游客（摘要）", false);
+                            kit::msg_row(
+                                ui,
+                                None,
+                                &ChatMessage {
+                                    role: Role::User,
+                                    text: c.visitor_summary.clone(),
+                                    tag: None,
+                                },
+                            );
                         }
                         for r in &c.replies {
-                            bubble(ui, "我（人工客服）", &r.text, true);
+                            kit::msg_label(ui, "我（人工客服）", true);
+                            kit::msg_row(
+                                ui,
+                                None,
+                                &ChatMessage {
+                                    role: Role::Bot,
+                                    text: r.text.clone(),
+                                    tag: None,
+                                },
+                            );
                         }
                         if c.replies.is_empty() {
                             ui.label(
@@ -739,33 +758,6 @@ impl SupportApp {
     }
 }
 
-fn bubble(ui: &mut egui::Ui, who: &str, text: &str, mine: bool) {
-    let (fill, align, text_color) = if mine {
-        (kit::C_TEAL, egui::Align::RIGHT, egui::Color32::WHITE)
-    } else {
-        (kit::C_TEAL_SOFT, egui::Align::LEFT, kit::C_INK)
-    };
-    let layout = egui::Layout::top_down(align);
-    ui.with_layout(layout, |ui| {
-        ui.set_max_width(ui.available_width() * 0.78);
-        egui::Frame::none()
-            .fill(fill)
-            .rounding(egui::Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new(who).size(11.0).color(
-                    if mine {
-                        egui::Color32::from_white_alpha(190)
-                    } else {
-                        kit::C_GREY
-                    },
-                ));
-                ui.label(RichText::new(text).size(14.0).color(text_color));
-            });
-        ui.add_space(6.0);
-    });
-}
-
 fn state_label(state: &str) -> &str {
     match state {
         "bot" => "机器人",
@@ -787,10 +779,7 @@ fn state_color(state: &str) -> egui::Color32 {
 
 /// UTC 毫秒（漏斗事件的 props.ts）。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    sanguai_domain::now_ms()
 }
 
 fn wait_text(ms: i64) -> String {

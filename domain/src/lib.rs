@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 pub mod data_layer;
 pub use data_layer::*;
 
+// ================= 时间 =================
+
+/// 当前 UTC 毫秒时间戳。
+///
+/// 各层原来各写一份同样的 `SystemTime::now()...as_millis()`，统一到这里。
+/// 时钟回拨等异常（早于 1970）按 0 处理，不 panic。
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 // ================= 实体 =================
 
 /// 小妖（实体）：传说出身即岗位，人设即领域规则。

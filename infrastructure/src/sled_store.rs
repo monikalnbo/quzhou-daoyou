@@ -81,13 +81,6 @@ impl SledPlatformStore {
         chrono::Local::now().format("%Y-%m-%d").to_string()
     }
 
-    fn now_ms() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    }
-
     fn day_of(at_ms: i64) -> String {
         chrono::Local
             .timestamp_millis_opt(at_ms)
@@ -268,7 +261,7 @@ impl ShopRepository for SledPlatformStore {
             name: stored.name.clone(),
             monster: stored.monster.clone(),
             typ: stored.typ.clone(),
-            updated_at_ms: Self::now_ms(),
+            updated_at_ms: sanguai_domain::now_ms(),
         });
     }
 }
@@ -388,7 +381,7 @@ impl ConsultationRepository for SledPlatformStore {
         let start = Self::legacy_at_ms(&day, "00:00:00");
         let mut logs = self.query(&ConsultationQuery {
             from_ms: Some(start),
-            to_ms: Some(Self::now_ms()),
+            to_ms: Some(sanguai_domain::now_ms()),
             limit: Some(QUERY_MAX_LIMIT),
             ..Default::default()
         });
@@ -526,7 +519,7 @@ impl SessionRepository for SledPlatformStore {
         if monster_by_id(&monster).id != monster {
             return Err(StoreError::invalid(format!("未知小妖：{monster}")));
         }
-        let now = Self::now_ms();
+        let now = sanguai_domain::now_ms();
         let day = Self::day_of(now);
 
         let existing = self
@@ -588,7 +581,7 @@ impl SessionRepository for SledPlatformStore {
         if !monster.trim().is_empty() {
             session.monster = monster.trim().to_string();
         }
-        session.last_active_ms = Self::now_ms();
+        session.last_active_ms = sanguai_domain::now_ms();
         session.turn_count += 1;
         self.save_session(&session)?;
         Ok(session)
@@ -639,7 +632,7 @@ impl SessionRepository for SledPlatformStore {
 
 impl DeviceRepository for SledPlatformStore {
     fn upsert(&self, reg: &DeviceRegistration) -> Result<DeviceProfile, StoreError> {
-        let now = Self::now_ms();
+        let now = sanguai_domain::now_ms();
         let device_id = if reg.device_id.trim().is_empty() {
             new_id("dev")
         } else {
@@ -777,7 +770,7 @@ impl PlatformMetaRepository for SledPlatformStore {
                 name: shop.name.clone(),
                 monster: shop.monster.clone(),
                 typ: shop.typ.clone(),
-                updated_at_ms: Self::now_ms(),
+                updated_at_ms: sanguai_domain::now_ms(),
             };
             tree_put(&self.t_shops, &identity.shop_id, &identity)?;
             shop_identities += 1;
@@ -791,7 +784,7 @@ impl PlatformMetaRepository for SledPlatformStore {
         }
         tree_put(&self.t_meta, K::KEY_SERVER_ID, &server_id)?;
         tree_put(&self.t_meta, K::KEY_SCHEMA_VERSION, &SCHEMA_VERSION)?;
-        tree_put(&self.t_meta, K::KEY_MIGRATED_AT, &Self::now_ms())?;
+        tree_put(&self.t_meta, K::KEY_MIGRATED_AT, &sanguai_domain::now_ms())?;
         self.db
             .flush()
             .map_err(|e| StoreError::io(format!("迁移落盘失败：{e}")))?;
@@ -995,7 +988,7 @@ mod tests {
     #[test]
     fn consultation_record_lands_in_new_keyspace_and_legacy_keys() {
         let (store, dir) = open_store("record");
-        let now = SledPlatformStore::now_ms();
+        let now = sanguai_domain::now_ms();
         store.record(sample_record(Some("techang"), "dujiao", "江郎山门票多少钱", now));
         store.record(sample_record(Some("techang"), "baibu", "民宿能带宠物吗", now + 1));
 
@@ -1022,7 +1015,7 @@ mod tests {
     #[test]
     fn weekly_aggregate_groups_by_shop_topic_and_window() {
         let (store, dir) = open_store("aggregate");
-        let now = SledPlatformStore::now_ms();
+        let now = sanguai_domain::now_ms();
         store.record(sample_record(Some("techang"), "dujiao", "门票多少钱", now));
         store.record(sample_record(Some("techang"), "dujiao", "门票有优惠吗", now - 60_000));
         store.record(sample_record(Some("minsu"), "baibu", "带宠物和小孩可以吗", now - 120_000));
@@ -1144,7 +1137,7 @@ mod tests {
     #[test]
     fn query_filters_by_monster_device_and_paginates() {
         let (store, dir) = open_store("query");
-        let now = SledPlatformStore::now_ms();
+        let now = sanguai_domain::now_ms();
         for i in 0..5 {
             let mut rec = sample_record(Some("techang"), "dujiao", "门票怎么买", now + i);
             rec.device_id = Some(format!("dev-{i}"));

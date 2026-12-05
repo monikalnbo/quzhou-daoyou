@@ -1123,7 +1123,6 @@ impl AdminApp {
             kit::form_input(ui, &mut ep.visitor_base, "http://127.0.0.1:8642", fw);
             ui.add_space(8.0);
             ui.checkbox(&mut ep.control_layer_enabled, "启用 Python 控制层（模型调用 / 限流 / 统计交给它）");
-            ui.checkbox(&mut ep.control_layer_autostart, "启动时自动拉起控制层进程");
             kit::form_label(ui, "控制层地址");
             kit::form_input(ui, &mut ep.control_layer_base, "http://127.0.0.1:8650", fw);
             if kit::primary_button(ui, "保存端点", kit::C_TEAL).clicked() {
@@ -1135,7 +1134,7 @@ impl AdminApp {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("控制层状态").size(16.0).strong().color(kit::C_TEAL));
-            ui.label(format!("启用：{} · 自动拉起：{} · 地址：{}", c.enabled, c.autostart, if c.base_url.is_empty() { "未填" } else { &c.base_url }));
+            ui.label(format!("启用：{} · 地址：{}", c.enabled, if c.base_url.is_empty() { "未填" } else { &c.base_url }));
             ui.label(format!("最近探测：{} {}", c.state, c.detail));
         });
         if !self.admin_status.is_empty() {
