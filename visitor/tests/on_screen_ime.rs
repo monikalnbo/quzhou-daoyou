@@ -46,10 +46,12 @@ struct Kiosk {
     cand_rects: Vec<egui::Rect>,
     /// 上一帧画出来的键：文字 → 矩形（数字键、字母键、功能键都在里面）。
     key_rects: Vec<(String, egui::Rect)>,
-    /// 「中 / 英」键矩形（中文模式下才画）。
+    /// 「中 / 英」键矩形（功能行里**始终**画，与主界面一致）。
     lang_rect: Option<egui::Rect>,
     /// 「发送」键矩形。
     send_rect: Option<egui::Rect>,
+    /// 上一帧键盘面板矩形：点击前用它断言键没被排到面板外。
+    panel_rect: egui::Rect,
     /// 最近一次 `snapshot()` 拿到的组字原文（只在测试里用于诊断空候选）。
     preedit: String,
 }
@@ -75,6 +77,7 @@ impl Kiosk {
             key_rects: Vec::new(),
             lang_rect: None,
             send_rect: None,
+            panel_rect: egui::Rect::NOTHING,
             preedit: String::new(),
         }
     }
@@ -175,7 +178,11 @@ impl Kiosk {
             egui::pos2(screen.left(), screen.bottom() - target_h),
             screen.max,
         );
-        let key_h = kiosk_input::key_row_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H);
+        let key_h =
+            (kiosk_input::key_row_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H)
+                - kiosk_input::GAP * 0.5)
+                .max(8.0);
+        self.panel_rect = panel;
 
         let mut cand_click = None;
         let mut pressed: Option<AskKey> = None;
@@ -191,6 +198,8 @@ impl Kiosk {
 
                 // 候选条（同 `draw_cn_candidates`：拼音回显、候选按钮）。
                 // 「中/英」键不在这里 —— 见下面功能行；界面上只有**一个**中/英键。
+                // 面板高度**恒定含候选条那一行**（`panel_height_with(..., CAND_H)`），
+                // 所以中文态出现候选时不会把下面的字符键整体推下去。
                 if self.cn_zh_builtin() {
                     let h = kiosk_input::CAND_H;
                     ui.horizontal(|ui| {
@@ -213,7 +222,13 @@ impl Kiosk {
 
                 for row in kiosk_input::rows_for(Layer::Alpha) {
                     ui.horizontal(|ui| {
-                        let w = row_w / row.len() as f32;
+                        // 同 main.rs：键宽先扣掉行间距（`GAP * 0.5`），10 个键
+                        // 刚好铺满一行。直接 `row_w / n` 每行会多出 9 个间距，
+                        // 最后一列被挤出面板右侧 —— 点击时按的是「上一帧布局」
+                        // 算出的中心点，两份布局一有位移就会点到隔壁键上。
+                        let gap = kiosk_input::GAP * 0.5;
+                        let n = row.len() as f32;
+                        let w = (row_w - gap * (n - 1.0)) / n;
                         for k in row {
                             if let AskKey::Char(c) = k {
                                 let b = ui.add(
@@ -282,6 +297,12 @@ impl Kiosk {
                     }
                 }
                 AskKey::Lang => {
+                    // 换层后键盘是另一套键位，旧矩形一律作废：下一次点击必须先
+                    // 停一帧按新布局取键位，不能拿上一层的坐标去点。
+                    self.key_rects.clear();
+                    self.cand_rects.clear();
+                    self.lang_rect = None;
+                    self.send_rect = None;
                     self.phase = self.phase.toggled();
                     self.candidates.clear();
                     self.composing = false;
@@ -418,6 +439,20 @@ fn click_pos(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, pos: egui::Pos
     );
 }
 
+/// 键位必须整块落在键盘面板里：被排到面板外（或被底边裁掉）的键，
+/// 点它的中心点会点到别处 / 点空。
+fn assert_hit_panel(k: &Kiosk, what: &str, rect: egui::Rect) {
+    assert!(
+        rect.width() > 1.0 && rect.height() > 1.0,
+        "{what} 矩形无效：{rect:?}"
+    );
+    assert!(
+        k.panel_rect.contains_rect(rect),
+        "{what} 被排到键盘面板外：键 {rect:?} 面板 {:?}",
+        k.panel_rect
+    );
+}
+
 /// 点一下屏幕上写着 `label` 的键；返回是否找到。
 fn click_key(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, label: &str) -> bool {
     let Some(rect) = k
@@ -428,6 +463,7 @@ fn click_key(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, label: &str) -
     else {
         return false;
     };
+    assert_hit_panel(k, &format!("键 {label:?}"), rect);
     click_pos(ctx, k, scr, rect.center());
     true
 }
@@ -437,6 +473,7 @@ fn click_candidate(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, i: usize
     let Some(rect) = k.cand_rects.get(i).copied() else {
         return false;
     };
+    assert_hit_panel(k, &format!("候选 {i}"), rect);
     click_pos(ctx, k, scr, rect.center());
     true
 }
@@ -444,10 +481,14 @@ fn click_candidate(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, i: usize
 /// 点「发送」键。
 fn click_send(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect) {
     let rect = k.send_rect.expect("键盘上必须有发送键");
+    assert_hit_panel(k, "发送键", rect);
     click_pos(ctx, k, scr, rect.center());
 }
 
 /// 用屏幕键盘点出一串拼音字母（每一键都是真鼠标点击）。
+///
+/// 每点一下都断言「这个字母真的落进了输入框」—— 点空了（点被丢掉）当场红，
+/// 不会拖到后面候选对不上才报一个看不出原因的错。
 fn type_pinyin(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, pinyin: &str) {
     for ch in pinyin.chars() {
         let label = ch.to_string();
@@ -457,6 +498,12 @@ fn type_pinyin(ctx: &egui::Context, k: &mut Kiosk, scr: egui::Rect, pinyin: &str
             k.key_rects.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>()
         );
         idle(ctx, k, scr);
+        assert!(
+            k.cn_typed().ends_with(&label),
+            "点键 {label:?} 后拼音串末尾应是它：text={:?} typed={:?}",
+            k.text,
+            k.cn_typed()
+        );
     }
 }
 
@@ -469,6 +516,7 @@ fn mouse_on_screen_keyboard_types_and_sends_a_full_chinese_sentence() {
     // 第一帧排出键盘，切到中文（屏幕键盘上的「中/英」键）。
     idle(&ctx, &mut k, scr);
     let lang = k.lang_rect.expect("键盘上要有中/英键");
+    assert_hit_panel(&k, "中/英键", lang);
     click_pos(&ctx, &mut k, scr, lang.center());
     assert_eq!(k.phase, Phase::Zh, "点「中」后应进入中文态");
     idle(&ctx, &mut k, scr);
@@ -553,6 +601,7 @@ fn space_and_digit_keys_select_candidates_like_a_real_ime() {
     let mut k = engine_kiosk();
     idle(&ctx, &mut k, scr);
     let lang = k.lang_rect.expect("键盘上要有中/英键");
+    assert_hit_panel(&k, "中/英键", lang);
     click_pos(&ctx, &mut k, scr, lang.center());
     idle(&ctx, &mut k, scr);
 
