@@ -289,6 +289,8 @@ struct AdminApp {
     old_pwd: String,
     new_pwd: String,
     admin_status: String,
+    /// 登录表单里的即时错误（评审第 7 项：紧贴输入框显示）。
+    login_error: Option<String>,
     // ---- 全链路追踪 ----
     traces: Arc<sanguai_infrastructure::trace::TraceStore>,
     trace_cfg: sanguai_infrastructure::trace::TraceConfig,
@@ -380,6 +382,7 @@ impl AdminApp {
             old_pwd: String::new(),
             new_pwd: String::new(),
             admin_status: String::new(),
+            login_error: None,
             traces,
             trace_cfg,
             tr_trace_id: String::new(),
@@ -436,19 +439,21 @@ impl AdminApp {
     }
 
     fn do_admin_login(&mut self) {
+        self.login_error = None;
         let pw = self.admin_pwd.trim().to_string();
         if pw.is_empty() {
-            self.admin_status = "请先输入管理员密码。".to_string();
+            self.login_error = Some("请先输入管理员密码。".to_string());
             return;
         }
         match self.admin.login(self.admin_user.trim(), &pw) {
             Ok((token, _)) => {
                 self.admin_token = Some(token);
                 self.admin_pwd.clear();
+                self.login_error = None;
                 self.admin_status = "登录成功：现在可以改模型、人格、额度、端点、密码。".to_string();
                 self.load_admin_state();
             }
-            Err(e) => self.admin_status = format!("登录失败：{}", e.message),
+            Err(e) => self.login_error = Some(format!("登录失败：{}", e.message)),
         }
     }
 
@@ -783,13 +788,22 @@ impl AdminApp {
                 kit::form_label(ui, "管理员账号");
                 kit::form_input(ui, &mut self.admin_user, "admin", fw);
                 kit::form_label(ui, "密码");
+                // 评审第 6 项：不要预画实心圆点冒充已填写，改浅灰提示语。
                 ui.add_sized(
                     [fw, 40.0],
-                    egui::TextEdit::singleline(&mut self.admin_pwd).password(true).hint_text("••••••"),
+                    egui::TextEdit::singleline(&mut self.admin_pwd)
+                        .password(true)
+                        .hint_text("请输入密码"),
                 );
                 ui.add_space(8.0);
                 if kit::primary_button(ui, "登录", kit::C_TEAL).clicked() {
                     self.do_admin_login();
+                }
+                // 评审第 7 项：登录失败的提示紧贴表单（按钮下方、红色、>=13px），
+                // 不再跟页面底部的「改密结果」共用同一段远距离状态。
+                if let Some(msg) = &self.login_error {
+                    ui.add_space(kit::SP2);
+                    ui.label(RichText::new(msg).size(13.0).color(kit::C_RED));
                 }
             } else {
                 if kit::ghost_button(ui, "退出登录").clicked() {
@@ -810,12 +824,16 @@ impl AdminApp {
             kit::form_label(ui, "原密码");
             ui.add_sized(
                 [fw, 40.0],
-                egui::TextEdit::singleline(&mut self.old_pwd).password(true).hint_text("••••••"),
+                egui::TextEdit::singleline(&mut self.old_pwd)
+                    .password(true)
+                    .hint_text("请输入原密码"),
             );
             kit::form_label(ui, "新密码（至少 6 位）");
             ui.add_sized(
                 [fw, 40.0],
-                egui::TextEdit::singleline(&mut self.new_pwd).password(true).hint_text("••••••"),
+                egui::TextEdit::singleline(&mut self.new_pwd)
+                    .password(true)
+                    .hint_text("请输入新密码"),
             );
             ui.add_space(8.0);
             if kit::primary_button(ui, "修改密码", kit::C_RED).clicked() {
