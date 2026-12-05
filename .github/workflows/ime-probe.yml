@@ -12,6 +12,11 @@ jobs:
   probe:
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      # 上层 .cargo/config.toml 给 Linux 分发写了 prefer-dynamic + rpath，
+      # 对 Windows 探针没意义还会让 exe 依赖外部 std dll。探针要的是
+      # 自包含 exe，用它量静态体积，所以这里清掉、让 std 静态链进去。
+      RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,9 +49,21 @@ jobs:
           $ErrorActionPreference = "Stop"
           $base = (Get-Item ime_probe/target/release/baseline.exe).Length
           $probe = (Get-Item ime_probe/target/release/sanguai-ime-probe.exe).Length
+          $delta = $probe - $base
+          $deltaMib = $delta / 1MB
           Write-Host ("baseline.exe      = {0} B" -f $base)
           Write-Host ("sanguai-ime-probe = {0} B" -f $probe)
-          Write-Host ("delta             = {0} B ({1:N2} MiB)" -f ($probe - $base) (($probe - $base) / 1MB))
+          Write-Host ("delta             = {0} B ({1:N2} MiB)" -f $delta, $deltaMib)
+      - name: Run probe (real candidates)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = & ime_probe/target/release/sanguai-ime-probe.exe 2>&1
+          $code = $LASTEXITCODE
+          $out | Tee-Object -FilePath probe.log | Write-Host
+          if ($code -ne 0) { throw "探针运行失败（退出码 $code）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "== PROBE OK ==") { throw "探针没有输出完成标记" }
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -54,4 +71,5 @@ jobs:
           name: ime-probe-logs
           path: |
             build.log
+            probe.log
           if-no-files-found: ignore
