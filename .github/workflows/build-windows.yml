@@ -10,6 +10,9 @@ on:
 
 permissions:
   contents: write
+  # 打 tag 时要用 `gh run download` 取同一轮 control-layer job 上传的 artifact，
+  # 只给 contents 不够，显式给 actions: read。
+  actions: read
 
 jobs:
   # Python 控制层：纯标准库，不需要 Rust；在 Actions 上跑自检 + PyInstaller 打包 +
