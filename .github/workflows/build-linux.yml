@@ -126,6 +126,11 @@ jobs:
             "$pkg/server/sanguai-server" "$pkg/visitor/sanguai-visitor" \
             "$pkg/merchant/sanguai-merchant" "$pkg/support/sanguai-support"
           tar -C pkg -czf SanXiaoYao-Linux.tar.gz SanXiaoYao-Linux
+          # 打 tag 时 release 资产要用带版本号的名字，人能看懂并区分版本。
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            cp SanXiaoYao-Linux.tar.gz "SanXiaoYao-Linux-${GITHUB_REF_NAME}.tar.gz"
+            echo "==== release 资产：SanXiaoYao-Linux-${GITHUB_REF_NAME}.tar.gz ===="
+          fi
           echo "==== 包头 ===="
           tar -tzf SanXiaoYao-Linux.tar.gz | head -40
           echo "==== 包大小 ===="
@@ -362,11 +367,40 @@ jobs:
           done
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"
 
-      # 只有打 tag 时才挂到 GitHub Release（asset 就是上面那个 tar.gz）
+      # 只有打 tag 时才挂到 GitHub Release；资产名带版本号。
+      # Windows 流水线也往同一个 release 挂它的 zip，两个 workflow 的 body 保持一致。
       - name: Publish GitHub Release (Linux asset)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SanXiaoYao-Linux.tar.gz
+          files: SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           name: 三小妖上岗 ${{ github.ref_name }}
+          body: |
+            三小妖上岗 —— 衢州文旅 / 商家双客服桌面程序（游客端、商家端、客服端 + 后台）。
+
+            ## 下载哪个
+
+            - **Windows**：下 `SanXiaoYao-Windows-${{ github.ref_name }}.zip`，解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
+            - **Linux**：下 `SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz`：
+              ```bash
+              tar -xzf SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz
+              cd SanXiaoYao-Linux
+              ./start.sh --check    # 自检：共享库、控制层、后台探活，全过会打印 PKG-CHECK OK
+              ./start.sh            # 起后台（8642）和控制层（8650）
+              ./start.sh server     # 只起后台，适合服务器 / 无桌面环境
+              ./start.sh visitor    # 界面端（需要桌面环境；merchant / support 同理）
+              ```
+              端口被占：`SANGUAI_PORT=8643 ./start.sh server`。中文显示成方块：`sudo apt-get install -y fonts-noto-cjk`。
+
+            ## 不用另装 Python
+
+            Linux 包里的控制层是打包好的单文件程序（`control_layer/sanguai-control`），Windows 包同样自带，用户不需要装 Python。控制层只是模型调用 / 路由那一层，起不来也不影响后台自带兜底回复。
+
+            ## 配置
+
+            模型地址、模型名、密钥都不写死，首次运行在设置里填，保存在本机。仓库里没有任何真实密钥。
+
+            ## 授权
+
+            个人非商业使用免费；禁止修改与再分发；商业使用须事先书面授权并支付授权费。详见仓库 LICENSE，联系：2725854295@qq.com。
