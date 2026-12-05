@@ -1252,12 +1252,34 @@ impl AdminApp {
             ui.add_space(16.0);
             ui.label(RichText::new("Tailscale 组网").size(16.0).strong().color(kit::C_TEAL));
             ui.add_space(4.0);
+            // 评审第 10 项：原来把 1）2）3）4）挤在一段里，改成真正的分行编号列表。
+            for (i, step) in [
+                "三台设备都装 Tailscale 并登录同一账号。",
+                "在这台后台机上看它的 100.x 地址。",
+                "把地址填到下面「本机对外地址备忘」。",
+                "游客端 / 商家端设置里填 http://100.x.x.x:8642 + 同一个 Token 即可互联。",
+            ]
+            .iter()
+            .enumerate()
+            {
+                ui.horizontal_top(|ui| {
+                    ui.add_sized(
+                        [18.0, 20.0],
+                        egui::Label::new(
+                            RichText::new(format!("{}.", i + 1))
+                                .size(13.5)
+                                .strong()
+                                .color(kit::C_TEAL),
+                        ),
+                    );
+                    ui.label(RichText::new(*step).size(13.5).color(kit::C_GREY));
+                });
+                ui.add_space(kit::SP1);
+            }
             ui.label(
-                RichText::new(
-                    "1）三台设备都装 Tailscale 并登录同一账号；2）在这台后台机上看它的 100.x 地址；3）把地址填到下面备忘；4）游客端 / 商家端设置里填 http://100.x.x.x:8642 + 同一个 Token 即可互联。局域网 / 本机回环同样可用。",
-                )
-                .size(13.5)
-                .color(kit::C_GREY),
+                RichText::new("局域网 / 本机回环同样可用。")
+                    .size(13.5)
+                    .color(kit::C_GREY),
             );
             ui.add_space(12.0);
             let fw = ui.available_width().min(520.0);
