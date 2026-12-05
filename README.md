@@ -201,6 +201,13 @@ Windows 下把 `target/release` 里的三个 exe、三个 dll 与 `std-*.dll` �
 | 游客端 | `sanguai_visitor_db/`（连接配置、聊天记录） |
 | 商家端 | `sanguai_merchant_db/`（连接配置、绑定店铺、本店聊天记录） |
 
+Linux 发布包（`Build Linux` 工作流）固定在 **ubuntu-22.04** runner 上构建，
+产物要求 **GLIBC ≤ 2.35**：Ubuntu 22.04 及更新的系统（22.04 / 24.04 / Debian 12 等）
+都能直接运行。构建末尾有一道闸门（`scripts/linux-package/check-glibc.sh`），
+会把整包里所有 ELF（四个可执行文件 + `libsanguai_*.so` + `libstd-*.so` + 控制层单文件）
+的 GLIBC 需求扫一遍，超过 2.35 直接让 CI 变红，不会再出现「README 写 22.04、实际却要 2.43」。
+排查命令：`./start.sh --check` 第一步失败、或报 `version 'GLIBC_2.43' not found`，就是包编错了。
+
 GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 整 workspace 构建，把产物按端拆成 `visitor/`、`merchant/`、`server/` 三个一级文件夹
 （每个都带同一套 dll 与 std dll），连同资源与清单打成一个 artifact
