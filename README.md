@@ -265,6 +265,96 @@ GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
 
 正式分发包在 [GitHub Releases](https://github.com/monikalnbo/quzhou-daoyou/releases) 下载：解压后任选一端文件夹（visitor / merchant / server / support）拷走即可运行，exe 与同目录 dll 不可拆开。
 
+## Linux 部署教程
+
+**白板 Linux 能不能用：能。** 后台和控制层不依赖任何预装软件（不用装 Python、不用装运行时），解压就能跑；只有三个界面端需要图形桌面。以下以 Ubuntu / Debian 为例。
+
+### 系统要求
+
+- x86_64 架构；glibc ≥ 2.35，即 Ubuntu 22.04+ / Debian 12+（太老的系统自检会直接报 GLIBC 版本不够，升级系统即可，没有绕法）。
+- 后台 + 控制层：无界面模式运行，**不需要桌面**，白板服务器版系统即可。
+- 游客端 / 商家端 / 客服端：需要图形桌面会话（本机桌面或远程桌面均可）。
+
+### 白板机先装两样（只有界面端需要）
+
+```bash
+sudo apt-get update
+sudo apt-get install -y fonts-noto-cjk curl   # 中文字体（不装的话界面文字是方块）+ 自检要用的 curl
+```
+
+Ubuntu 桌面版自带中文字体，可跳过字体那一步；服务器版系统请务必装。
+
+### 部署步骤
+
+```bash
+# 1. 到 Releases 下载 Linux 包并解压
+tar -xzf SanXiaoYao-Linux-vX.Y.Z.tar.gz
+cd SanXiaoYao-Linux
+
+# 2. 自检：验共享库、控制层、真起一次后台探活，全过打印 PKG-CHECK OK
+./start.sh --check
+
+# 3. 启动（二选一）
+./start.sh          # 后台（8642）+ 控制层（8650）一起起，无界面，Ctrl+C 退出
+./start.sh server   # 只起后台
+```
+
+界面端在桌面上另开终端（或直接双击对应目录里的可执行文件）：
+
+```bash
+./start.sh visitor    # 游客端（景区公用机：全屏、无键盘、点选提问）
+./start.sh merchant   # 商家端
+./start.sh support    # 客服端
+```
+
+- 端口被占：`SANGUAI_PORT=8643 ./start.sh server`（控制层端口改 `SANGUAI_CONTROL_PORT`）。
+- 别的机器要连这台后台，放行防火墙：`sudo ufw allow 8642/tcp`。
+
+### 首次配置（后台界面，桌面上运行 `server/` 里的可执行文件）
+
+1. **改管理员密码**：「管理员账号」页登录（默认账号 `admin`，密码 `admin123`），登录后立刻改掉。无桌面、纯无头部署时可用环境变量 `SANGUAI_ADMIN_PASSWORD` 指定密码。
+2. **改应用 Token**：「总览」页的应用 Token 默认 `sanguai-demo`，正式使用请改成自己的；三端连接时填同一个 Token。
+3. **配 AI（可选）**：「AI 兜底配置」打开 AI 增强，填任意 OpenAI 协议的接口地址 / Key / 模型名。不配也能用——本地知识库照常答，只是没有 AI 润色。
+4. **客服账号**：客服端演示账号 `kefu / sanxiao123`，正式使用请在后台改掉。
+
+### 多机部署
+
+后台放一台机器，三端放其他机器：在各端的连接设置里把后台地址填成后台机的局域网 IP 或 Tailscale 100.x 地址（端口 8642）+ 同一个应用 Token。组网步骤见上文「Tailscale 组网步骤」。
+
+### 数据在哪 / 怎么备份
+
+- 店铺、问答、后台配置：`server/sanguai_db/`（后台目录下，随程序走）。
+- 控制层配置：`control_layer/config.json`（含控制层 token，重启不丢）。
+- 备份就拷这两处。注意：各端可执行文件与同目录的 `.so` 是一套，不可拆开单独拷贝。
+
+### 开机自启（可选，systemd）
+
+```ini
+# /etc/systemd/system/sanxiaoyao.service
+[Unit]
+Description=三小妖上岗 后台+控制层
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/SanXiaoYao-Linux
+ExecStart=/opt/SanXiaoYao-Linux/start.sh
+Restart=on-failure
+User=YOUR_USER
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`sudo systemctl enable --now sanxiaoyao` 启用。
+
+### 常见问题
+
+- **自检报 GLIBC_x.xx not found**：系统太老，换 Ubuntu 22.04+ / Debian 12+。
+- **界面文字是方块**：没装中文字体，装 `fonts-noto-cjk` 后重开界面端。
+- **界面端双击没反应**：确认当前是图形桌面会话；纯 SSH 无桌面只能跑后台无界面模式。
+- **控制层起不来**：不影响聊天，后台自带本地兜底回复；控制层只影响模型调用的路由 / 限流 / 统计。
+- **端口被占退 3**：换端口（见上）或先停掉占用 8642 / 8650 的进程。
+
 ## 授权
 
 本项目采用商业许可协议（全文见 [LICENSE](LICENSE)）：
