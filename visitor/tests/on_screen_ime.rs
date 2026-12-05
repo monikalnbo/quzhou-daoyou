@@ -227,17 +227,18 @@ impl Kiosk {
                     });
                 }
 
-                // 功能行（同 main.rs）：中/英（仅中文态）、空格、退格、清空、发送。
+                // 功能行（同 main.rs）：中/英、空格、退格、清空、发送。
+                //
+                // 「中/英」在英文态也要画 —— 这是**唯一**能把键盘切进中文态的键；
+                // 只在中文态画就成了死锁（第一帧永远是英文态，永远没有这个键）。
                 ui.horizontal(|ui| {
-                    if self.cn_zh_builtin() {
-                        let b = ui.add(
-                            egui::Button::new(phase_label(self.phase))
-                                .min_size(egui::vec2(56.0, kiosk_input::FUNC_H)),
-                        );
-                        self.lang_rect = Some(b.rect);
-                        if b.clicked() {
-                            pressed = Some(AskKey::Lang);
-                        }
+                    let b = ui.add(
+                        egui::Button::new(phase_label(self.phase))
+                            .min_size(egui::vec2(56.0, kiosk_input::FUNC_H)),
+                    );
+                    self.lang_rect = Some(b.rect);
+                    if b.clicked() {
+                        pressed = Some(AskKey::Lang);
                     }
                     for (label, key) in [
                         ("空格", AskKey::Space),
