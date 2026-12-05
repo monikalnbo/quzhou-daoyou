@@ -10,3 +10,4 @@
 //! 测试框架的输出并不可靠；而 lib 的测试目标一定是普通控制台程序。
 pub mod idle;
 pub mod kiosk;
+pub mod kiosk_input;

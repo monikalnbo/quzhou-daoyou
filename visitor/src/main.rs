@@ -283,6 +283,21 @@ struct VisitorApp {
     vk_shift: bool,
     /// 虚拟键盘的符号层开关（true = 显示符号行，false = 显示字母数字行）。
     vk_sym: bool,
+    /// ── 游客提问的输入框 + 上滑虚拟键盘（微信式）─────────────────────────
+    /// 输入框里的草稿：真正的文字输入框绑这一份（原来「点一句直接问」只有按钮）。
+    ask_text: String,
+    /// 键盘是否展开（目标态）；实际高度用下面的 `kbd_anim` 插值滑出。
+    kbd_open: bool,
+    /// 键盘滑出进度 0..1（`animate_value_with_time`，时长见 kiosk_input::ANIM_SECS）。
+    kbd_anim: f32,
+    /// 当前键盘层：字母数字 / 符号（含中文标点）/ 常用词。
+    kbd_layer: AskLayer,
+    /// 输入框这一帧的屏幕矩形：判断「点在空白处」时用。
+    compose_rect: Option<egui::Rect>,
+    /// 键盘面板这一帧的屏幕矩形（按目标高度算，动画中也用它判点击）。
+    kbd_rect: Option<egui::Rect>,
+    /// 提问键盘的大小写开关（和退出密码键盘的 `vk_shift` 分开，互不影响）。
+    ask_shift: bool,
     exit_tx: Sender<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     exit_rx: Receiver<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     /// 上一次真正应用过的正文字号：滑条变化时才重排界面、落盘。
@@ -345,6 +360,7 @@ pub use sanguai_visitor::idle::{idle_limit_secs as context_idle_reset_secs, RESE
 
 use sanguai_visitor::idle::should_archive as context_should_archive;
 use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
+use sanguai_visitor::kiosk_input::{self, AskKey, Layer as AskLayer};
 
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
@@ -503,6 +519,13 @@ impl VisitorApp {
             exit_gate: Gate::new(),
             vk_shift: false,
             vk_sym: false,
+            ask_text: String::new(),
+            kbd_open: false,
+            kbd_anim: 0.0,
+            kbd_layer: AskLayer::Alpha,
+            compose_rect: None,
+            kbd_rect: None,
+            ask_shift: false,
             exit_tx,
             exit_rx,
             last_font: pf.font_body,
@@ -746,6 +769,121 @@ impl VisitorApp {
         self.chats.clear();
         let m = self.cur.clone();
         self.new_session(m);
+    }
+
+    /// 上滑虚拟键盘：自绘按键铺满键盘面板（不用系统输入法）。
+    ///
+    /// 布局全部来自 [`kiosk_input`]（字母/符号/常用词三层 + 功能行），
+    /// 这里只负责画和收点击，返回被按下的键。`kbd_h` 是**动画中的**面板高度：
+    /// 按键按目标高度排版、整块从面板底部推上来，所以滑出的过程是连续的。
+    fn draw_ask_keyboard(&mut self, ui: &mut egui::Ui, kbd_h: f32) -> Option<AskKey> {
+        let target_h = kiosk_input::panel_height(ui.ctx().screen_rect().height(), self.kbd_layer);
+        let mut pressed = None;
+        // 面板高度是动画中的 kbd_h，内容却按完整的 target_h 排版、贴面板底往上长：
+        // 面板还矮的时候上半截被裁掉，看上去就是从底边连续推上来的。
+        let panel = ui.max_rect();
+        let content = egui::Rect::from_min_max(
+            egui::pos2(panel.left(), panel.bottom() - target_h),
+            panel.right_bottom(),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(panel);
+        let ui = &mut child;
+        // 键盘专用方键：比密码键盘矮一点的高亮区块，行高固定，横向铺满。
+        let key = |ui: &mut egui::Ui, label: &str, disabled: bool, w: f32, h: f32| {
+            ui.add_enabled(
+                !disabled,
+                egui::Button::new(RichText::new(label).size(kit::T_BODY).color(kit::C_INK))
+                    .min_size(egui::vec2(w.max(24.0), h))
+                    .fill(kit::C_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                    .rounding(egui::Rounding::same(kit::R_XS)),
+            )
+            .clicked()
+        };
+        egui::Frame::none()
+            .fill(kit::C_CARD)
+            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+            .inner_margin(egui::Margin::symmetric(kit::SP3, kiosk_input::PAD))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let layer = self.kbd_layer;
+                // 行宽必须在进 horizontal 之前取：横向布局里的 available_width
+                // 是「加完当前控件后的剩余」，拿它算每个键的宽度会越算越窄。
+                let row_w = ui.available_width();
+                for row in kiosk_input::rows_for(layer) {
+                    ui.horizontal(|ui| {
+                        match layer {
+                            AskLayer::Word => {
+                                let gap = kit::SP2;
+                                let w = (row_w - gap * (row.len() as f32 - 1.0))
+                                    / row.len() as f32;
+                                for k in row {
+                                    if let AskKey::Phrase(i) = k {
+                                        let label = kiosk_input::WORDS.get(i).copied().unwrap_or("");
+                                        if key(ui, label, false, w, kiosk_input::ROW_H) {
+                                            pressed = Some(k);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                let gap = kiosk_input::GAP * 0.5;
+                                let n = row.len() as f32;
+                                let w = (row_w - gap * (n - 1.0)) / n;
+                                for k in row {
+                                    if let AskKey::Char(c) = k {
+                                        // 符号层不受「大写」影响。
+                                        let shown = if layer == AskLayer::Alpha && self.ask_shift {
+                                            c.to_ascii_uppercase()
+                                        } else {
+                                            c
+                                        };
+                                        if key(ui, &shown.to_string(), false, w, kiosk_input::ROW_H) {
+                                            pressed = Some(k);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(kiosk_input::GAP);
+                }
+                // ── 功能行：层切换 / 大写 / 空格 / 退格 / 清空 / 收起 / 发送 ──
+                let can_send = !self.thinking && !self.input_offline()
+                    && !self.ask_text.trim().is_empty();
+                let w = (row_w - kiosk_input::GAP * 6.0) / 7.0;
+                ui.horizontal(|ui| {
+                    let fh = kiosk_input::FUNC_H;
+                    let alpha_label = if self.kbd_layer == AskLayer::Symbol { "字母" } else { "符号" };
+                    if key(ui, alpha_label, false, w, fh) {
+                        pressed = Some(AskKey::Sym);
+                    }
+                    if key(ui, "常用词", self.kbd_layer == AskLayer::Word, w, fh) {
+                        pressed = Some(AskKey::Word);
+                    }
+                    if key(ui, if self.ask_shift { "小写" } else { "大写" }, false, w, fh) {
+                        pressed = Some(AskKey::Shift);
+                    }
+                    if key(ui, "空格", false, w, fh) {
+                        pressed = Some(AskKey::Space);
+                    }
+                    if key(ui, "退格", false, w, fh) {
+                        pressed = Some(AskKey::Back);
+                    }
+                    if key(ui, "收起", false, w, fh) {
+                        pressed = Some(AskKey::Hide);
+                    }
+                    if key(ui, "发送", !can_send, w, fh) {
+                        pressed = Some(AskKey::Send);
+                    }
+                });
+            });
+        pressed
     }
 
     fn do_send(&mut self, text: String) {
@@ -1648,6 +1786,8 @@ impl VisitorApp {
                 self.tab_stop(r.id);
                 if r.clicked() {
                     self.exit_open = true;
+                    // 退出密码门是独立一层，先把提问键盘收起来，免得两层叠着。
+                    self.kbd_open = false;
                     self.exit_pwd.clear();
                     self.exit_msg.clear();
                     self.vk_shift = false;
@@ -1678,6 +1818,14 @@ impl eframe::App for VisitorApp {
             target,
             if self.drawer_open { 0.18 } else { 0.14 },
         );
+        // 提问键盘滑出 / 收起：同样是逐帧插值，时长见 kiosk_input::ANIM_SECS。
+        // 键盘面板高度 = 目标高度 × 进度，输入条自动往上让位（bottom 面板顺序决定的）。
+        let kbd_target = if self.kbd_open { 1.0 } else { 0.0 };
+        self.kbd_anim = ctx.animate_value_with_time(
+            egui::Id::new("ask-kb-anim"),
+            kbd_target,
+            kiosk_input::ANIM_SECS,
+        );
         // 字号变化 → 当场写配置文件（同值不重复写）。
         if (self.prefs.font_body - self.last_font).abs() > f32::EPSILON {
             self.save_prefs();
@@ -1686,6 +1834,12 @@ impl eframe::App for VisitorApp {
 
         // ── 快捷键：Ctrl+, 设置抽屉 / F11 全屏 / Esc 分层关闭 ──
         self.handle_shortcuts(ctx);
+
+        // 退出密码门 / 设置抽屉 / 首次引导盖上来时，提问键盘一律先收起，
+        // 免得两层键盘叠在一起、或者被半透明遮罩挡住一半。
+        if self.exit_open || self.drawer_open || self.guide_open {
+            self.kbd_open = false;
+        }
 
         // 退出确认层打开时：底下整块不接收输入（用一层全屏交互层吃掉点击）。
         if self.exit_open {
@@ -1764,10 +1918,61 @@ impl eframe::App for VisitorApp {
                 });
             });
 
-        // ② 底部：胶囊输入条。先声明，中间区域吃剩余高度。
+        // ② 底部：输入条 + 上滑虚拟键盘（微信式）。
+        //    先声明键盘（bottom，贴屏幕底），再声明输入条（bottom，排在键盘上方），
+        //    最后的消息区（CentralPanel）自然只剩中间 —— 键盘一升，消息区随之变矮。
         let mut action = None;
         let sess = self.cur_sess.clone();
-        egui::TopBottomPanel::bottom("visitor-compose")
+        let target_h = kiosk_input::panel_height(screen.height(), self.kbd_layer);
+        let kbd_h = target_h * self.kbd_anim;
+        self.kbd_rect = if self.kbd_anim > 0.001 {
+            Some(egui::Rect::from_min_max(
+                egui::pos2(screen.left(), screen.bottom() - target_h),
+                screen.max,
+            ))
+        } else {
+            None
+        };
+        if kbd_h > 0.5 {
+            egui::TopBottomPanel::bottom("visitor-keyboard")
+                .exact_height(kbd_h)
+                .frame(egui::Frame::none().fill(kit::C_BG))
+                .show(ctx, |ui| {
+                    if let Some(k) = self.draw_ask_keyboard(ui, kbd_h) {
+                        match k {
+                            AskKey::Send => {
+                                let t = self.ask_text.trim().to_string();
+                                if !t.is_empty() && !self.thinking && !self.input_offline() {
+                                    action = Some(kit::ChatAction::Send(t));
+                                }
+                            }
+                            // 收起键：键盘滑回去，输入框跟着落到底部。
+                            AskKey::Hide => self.kbd_open = false,
+                            AskKey::Sym => {
+                                self.kbd_layer = if self.kbd_layer == AskLayer::Symbol {
+                                    AskLayer::Alpha
+                                } else {
+                                    AskLayer::Symbol
+                                };
+                            }
+                            AskKey::Word => {
+                                self.kbd_layer = if self.kbd_layer == AskLayer::Word {
+                                    AskLayer::Alpha
+                                } else {
+                                    AskLayer::Word
+                                };
+                            }
+                            AskKey::Shift => self.ask_shift = !self.ask_shift,
+                            other => {
+                                kiosk_input::apply(&mut self.ask_text, other, &mut self.ask_shift);
+                            }
+                        }
+                    }
+                });
+        }
+
+        let can_ask = !self.input_offline() && !self.thinking;
+        let compose = egui::TopBottomPanel::bottom("visitor-compose")
             .frame(
                 egui::Frame::none()
                     .fill(kit::C_BG)
@@ -1775,88 +1980,92 @@ impl eframe::App for VisitorApp {
             )
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
-                    ui.add_space(kit::SP2);
-                    // 景区公用机没有键盘：不画任何可输入的文本框（画了就会拉起系统软键盘），
-                    // 发问全部靠下面两行「点一句直接问」的按键。
-                    egui::Frame::none()
-                        .fill(kit::C_CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                        .rounding(egui::Rounding::same(kit::R_PILL))
-                        .inner_margin(egui::Margin::symmetric(kit::SP4, kit::SP1))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("这台公用机没有键盘，点下面的问题直接问小妖。")
-                                    .size(kit::T_BODY)
-                                    .color(kit::C_GREY),
-                            );
-                            ui.add_space(2.0);
-                        });
-                    // ① 点着问：三句常用问题，单击直接发（不需要打字）。
+                    // ── 真正的文字输入框（本轮恢复）──────────────────────────
+                    // 上一版把输入整个换成了「点一句直接问」的按钮，这里改回可自由输入的
+                    // 文本框：点它 → 下面那块自绘键盘滑上来，它自己抬到键盘上方。
+                    ui.horizontal(|ui| {
+                        let send_w = 104.0;
+                        let te_w = (ui.available_width() - send_w - kit::SP2).max(120.0);
+                        let resp = ui.add_sized(
+                            [te_w, kit::H_CTRL],
+                            egui::TextEdit::singleline(&mut self.ask_text)
+                                .hint_text("点这里打字问小妖")
+                                .font(egui::TextStyle::Body)
+                                .margin(egui::vec2(kit::SP3, kit::SP2))
+                                .char_limit(kiosk_input::MAX_ASK_LEN),
+                        );
+                        // 点框（或键盘收起后 Tab 进来）就打开键盘；键盘开着且框是空的，
+                        // 再点一下收起 —— 微信式规则，判定函数在 kiosk_input 里单测过。
+                        if resp.clicked() || resp.gained_focus() {
+                            let has_text = !self.ask_text.trim().is_empty();
+                            self.kbd_open =
+                                kiosk_input::input_click_toggles_open(self.kbd_open, has_text);
+                        }
+                        // 工作人员插了实体键盘：回车直接发送（和点「发送」同一路径）。
+                        if resp.has_focus() {
+                            let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if entered {
+                                let t = self.ask_text.trim().to_string();
+                                if !t.is_empty() && can_ask {
+                                    action = Some(kit::ChatAction::Send(t));
+                                }
+                            }
+                        }
+                        let send_live = can_ask && !self.ask_text.trim().is_empty();
+                        let send = ui.add_enabled(
+                            send_live,
+                            egui::Button::new(
+                                RichText::new("发送").size(kit::T_BODY).color(egui::Color32::WHITE),
+                            )
+                            .min_size(egui::vec2(send_w, kit::H_CTRL))
+                            .fill(if send_live { kit::C_TEAL } else { kit::C_LINE })
+                            .stroke(egui::Stroke::NONE)
+                            .rounding(egui::Rounding::same(kit::R_SM)),
+                        );
+                        if send.clicked() {
+                            let t = self.ask_text.trim().to_string();
+                            if !t.is_empty() && can_ask {
+                                action = Some(kit::ChatAction::Send(t));
+                            }
+                        }
+                    });
+                    // ① 点着问：只留一小排常用问句做辅助（不再是唯一输入方式）。
                     let mut quick: Vec<String> = self
                         .seed_visitor
                         .iter()
-                        .take(3)
+                        .take(2)
                         .map(|qa| qa.q.clone())
                         .collect();
                     if quick.is_empty() {
-                        // 资源包缺失时的兜底：也要保证公用机上永远有点得动的问题。
-                        quick = ["衢州有什么好玩的", "附近有什么好吃的", "怎么去江郎山"]
+                        quick = ["衢州有什么好玩的", "附近有什么好吃的"]
                             .iter()
                             .map(|s| s.to_string())
                             .collect();
                     }
-                    let can_ask = !self.input_offline() && !self.thinking;
-                    if !quick.is_empty() {
-                        ui.add_space(kit::SP1);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new("点一句直接问：")
-                                    .size(kit::T_AUX)
-                                    .color(kit::C_GREY),
-                            );
-                            // 评审第 9 项：问题胶囊大屏上 ≥56px 高、字号 ≥17px。
-                            let (q_size, q_h) = if big { (17.0, 56.0) } else { (kit::T_AUX, 34.0) };
-                            for q in &quick {
-                                let r = ui.add_enabled(
-                                    can_ask,
-                                    egui::Button::new(
-                                        RichText::new(q).size(q_size).color(kit::C_INK),
-                                    )
-                                    .min_size(egui::vec2(0.0, q_h))
-                                    .truncate()
-                                    .fill(kit::C_CARD)
-                                    .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-                                    .rounding(egui::Rounding::same(kit::R_PILL)),
-                                );
-                                if r.clicked() {
-                                    action = Some(kit::ChatAction::Send(q.clone()));
-                                }
-                            }
-                        });
-                    }
-                    // ② 上次的回答给了追问建议时，同样只靠点。
+                    // ② 上次回答给了追问建议时，再补两粒（点着问，辅助）。
                     let sugg: Vec<String> = self
                         .chats
                         .get(&sess)
-                        .map(|st| st.suggestions.clone())
+                        .map(|st| st.suggestions.iter().take(2).cloned().collect())
                         .unwrap_or_default();
-                    if !sugg.is_empty() {
+                    quick.extend(sugg);
+                    // 键盘展开时收起这排辅助胶囊：给键盘让高度，输入条只留一行。
+                    if !quick.is_empty() && can_ask && !self.kbd_open {
                         ui.add_space(kit::SP1);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("还可以问：").size(kit::T_AUX).color(kit::C_GREY),
+                                RichText::new("也可以点：")
+                                    .size(kit::T_AUX)
+                                    .color(kit::C_GREY),
                             );
-                            for q in sugg.iter().take(3) {
+                            let (q_size, q_h) = if big { (17.0, 56.0) } else { (kit::T_AUX, 32.0) };
+                            for q in quick.iter().take(4) {
                                 let r = ui.add_enabled(
                                     can_ask,
                                     egui::Button::new(
-                                        RichText::new(q)
-                                            .size(if big { 17.0 } else { kit::T_AUX })
-                                            .color(kit::C_TEAL),
+                                        RichText::new(q).size(q_size).color(kit::C_TEAL),
                                     )
-                                    .min_size(egui::vec2(0.0, if big { 56.0 } else { 34.0 }))
+                                    .min_size(egui::vec2(0.0, q_h))
                                     .truncate()
                                     .fill(kit::C_CARD)
                                     .stroke(egui::Stroke::new(1.0_f32, kit::C_TEAL))
@@ -1870,10 +2079,36 @@ impl eframe::App for VisitorApp {
                     }
                 });
             });
+        self.compose_rect = Some(compose.response.rect);
+
+        // ③ 键盘开着时点「键盘 + 输入条」以外的空白处 → 收起（点按事件，已单测判定）。
+        //    退出确认层 / 设置抽屉 / 首次引导盖在上面的情况不算，免得误收。
+        if self.kbd_open && !self.exit_open && !self.drawer_open && !self.guide_open {
+            let tap = ctx.input(|i| {
+                if i.pointer.any_pressed() {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                }
+            });
+            if let (Some(pos), Some(kb), Some(cp)) =
+                (tap, self.kbd_rect, self.compose_rect)
+            {
+                let t = |r: egui::Rect| (r.min.x, r.min.y, r.max.x, r.max.y);
+                if kiosk_input::tap_is_outside((pos.x, pos.y), t(kb), t(cp)) {
+                    self.kbd_open = false;
+                }
+            }
+        }
+
         match action {
             Some(kit::ChatAction::Send(t)) => {
                 self.drawer_prev_focus = None;
                 self.close_drawer(ctx);
+                // 发送后清空输入并收起键盘（和微信一致）：公用机上游客问完就走，
+                // 键盘留着只会挡住下一句话；想接着问再点一下输入框就回来。
+                self.ask_text.clear();
+                self.kbd_open = false;
                 self.do_send(t);
             }
             Some(kit::ChatAction::Story) => self.do_story(),

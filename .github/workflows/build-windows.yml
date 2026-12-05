@@ -191,6 +191,44 @@ jobs:
           }
           Write-Host "游客端密码门/虚拟键盘单测通过：$n 个"
 
+      # 游客提问：真实输入框 + 自绘上滑虚拟键盘（不走系统输入法）。
+      # 纯逻辑在 visitor/src/kiosk_input.rs（按键→输入缓冲区、键盘面板高度、收起判定），
+      # 界面路径在 visitor/tests/ask_keyboard.rs（真过 egui：点框滑出、键入落缓冲区、
+      # 回车发送、点空白收起、全屏/非全屏下输入条不压键盘）。
+      - name: Unit tests (visitor ask input box + slide-up keyboard)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --lib kiosk_input -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "游客端提问键盘单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 8) { throw "提问键盘单测只跑了 $n 个，少于预期的 8 个" }
+          foreach ($need in @("every_printable_ascii_is_typable", "chinese_punctuation_keys_exist", "input_click_toggles_open_wechat_style", "blank_tap_outside_keyboard_and_compose_collapses")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "游客端提问键盘纯逻辑单测通过：$n 个"
+
+      - name: Integration test (visitor ask box + keyboard through egui)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --test ask_keyboard -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "游客端提问键盘集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 4) { throw "提问键盘集成测试只跑了 $n 个，少于预期的 4 个" }
+          foreach ($need in @("click_input_slides_keyboard_up_and_lift_compose_above_it", "typed_text_reaches_the_input_buffer_and_enter_sends", "blank_tap_collapses_but_tapping_compose_does_not")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "游客端输入框/上滑键盘集成测试通过：$n 个"
+
       - name: Integration test (ESC force-exit through egui input pipeline)
         timeout-minutes: 15
         shell: pwsh
