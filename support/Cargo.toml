@@ -11,5 +11,6 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.29"
 serde_json = "1"
+sanguai-domain = { path = "../domain" }
 sanguai-infrastructure = { path = "../infrastructure" }
 sanguai-ui = { path = "../ui" }
