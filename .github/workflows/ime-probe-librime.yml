@@ -117,6 +117,10 @@ jobs:
         timeout-minutes: 20
         env:
           RIME_LIB_DIR: ${{ github.workspace }}\vendor\rime\lib
+          # 仓库根的 .cargo/config.toml 给 Linux 分发写了 prefer-dynamic + rpath，
+          # 对探针没意义：探针要自包含 exe，否则会依赖 std-*.dll（Run 3 实测
+          # 退出码 -1073741515 = 0xC0000135 STATUS_DLL_NOT_FOUND）。清掉它。
+          RUSTFLAGS: ""
         run: |
           $ErrorActionPreference = "Stop"
           $t0 = Get-Date
