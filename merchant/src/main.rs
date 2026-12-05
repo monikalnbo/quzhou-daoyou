@@ -687,6 +687,7 @@ impl eframe::App for MerchantApp {
                                 .size(14.5)
                                 .color(if selected { egui::Color32::WHITE } else { kit::C_TEAL }),
                         )
+                        .truncate()
                         .fill(if selected { kit::C_TEAL } else { kit::C_CARD })
                         .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
                         .rounding(egui::Rounding::same(10.0));
