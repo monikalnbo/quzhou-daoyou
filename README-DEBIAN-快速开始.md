@@ -26,7 +26,7 @@ lsb_release -d ; ldd --version | head -1
 3. 也可以在终端下（版本号换成页面上的实际版本）：
 
 ```bash
-curl -LO https://github.com/monikalnbo/quzhou-daoyou/releases/download/v0.4.3/SanXiaoYao-Linux-v0.4.3.tar.gz
+curl -LO https://github.com/monikalnbo/quzhou-daoyou/releases/download/v0.5.0/SanXiaoYao-Linux-v0.5.0.tar.gz
 ```
 
 ## 第 2 步：装两个基础包（白板机必做）
@@ -54,6 +54,7 @@ SanXiaoYao-Linux/
 ├── start.sh            ← 统一启动脚本（自检 / 后台 / 三端都走它）
 ├── server/             后台：sanguai-server + libsanguai_*.so + libstd-*.so
 ├── visitor/            游客端：sanguai-visitor + 同套 .so
+│   └── lib/            中文拼音引擎 librime.so.1 及依赖（只游客端用）
 ├── merchant/           商家端：sanguai-merchant + 同套 .so
 ├── support/            客服端：sanguai-support + 同套 .so
 ├── control_layer/      控制层单文件程序 sanguai-control（不用装 Python）
@@ -63,6 +64,10 @@ SanXiaoYao-Linux/
 
 **关键：每个文件夹里的可执行文件只能配自己文件夹里的 `.so`。**
 只拷单个可执行文件出去是打不开的；要单独拷走某一端，把**整个子文件夹**一起拷。
+
+游客端 `visitor/lib/` 里是中文拼音引擎（librime）和它的依赖，**不用在系统里安装
+librime**。自绘键盘打中文时用它；万一这份库起不来，程序会自动退回自带的景区常用词，
+仍然能打字。现场可以用 `visitor/rime_probe 一个临时目录` 自检引擎能不能用。
 
 ## 第 4 步：先自检，再启动
 

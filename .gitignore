@@ -5,3 +5,6 @@
 logs/
 **/logs/
 *.log
+
+# 运行时下载的第三方二进制（中文引擎），不入库；CI 每次按 SHA-256 拉取。
+/vendor/rime/

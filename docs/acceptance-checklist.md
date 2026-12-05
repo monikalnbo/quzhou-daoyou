@@ -31,7 +31,7 @@
 | 12. `/healthz` 只对本机开放，且不吐版本号 | 做到 | `http_server.rs:111`（`:114 ConnectInfo` 判回环） | 本机开 `http://127.0.0.1:8642/healthz` 返回 `{"data":{"ok":true}}`；用手机通过局域网访问同一个地址应拿不到 200 |
 | 13. 新路径 `/v1` 与旧 `/api` 同时可用 | 做到 | `http_server.rs:999 business_routes()`（同时挂 `/v1` 与 `/api`） | `http://127.0.0.1:8642/v1/ping` 和 `http://127.0.0.1:8642/api/ping` 都返回同样的东西 |
 | 14. 编译、测试、打包全在 Actions 上真跑，四个一级文件夹各自独立 | 做到 | `.github/workflows/build-windows.yml`：`Build release` → `Stage distribution files (four folders)` → 8 个测试/自检步骤 → `Upload exes + dlls`；每步都用 pwsh 断言「真有输出 / 用例数够」，0 用例也算失败 | 打开 Actions → 最新一次绿色运行，逐步骤看是不是全是绿勾 |
-| 15. artifact 解压后贴真实目录树 | 做到 | 本次运行 `Upload exes + dlls` 步骤 + 下方「三、artifacts 真实目录树」 | 自己下一次 `SanXiaoYao-Windows` artifact 解压，对照第三节 |
+| 15. artifact 解压后贴真实目录树 | 做到 | 本次运行 `Upload exes + dlls` 步骤 + 下方「三、artifacts 真实目录树」 | 自己下一次 `SanXiaoYao-Windows-A-内嵌输入法` / `-B-仅系统输入法` artifact 解压，对照第三节 |
 
 ---
 
@@ -125,13 +125,13 @@
 ## 四、artifacts 真实目录树
 
 来自 run **47154847704**（提交 `b6d48d2`，游客端区块收窄后的定稿，结论 **success**，
-24 个步骤全绿，含上传 artifact）的 `SanXiaoYao-Windows` artifact，解压后逐项
+24 个步骤全绿，含上传 artifact）的 A 版 `SanXiaoYao-Windows-A-内嵌输入法` artifact（B 版同结构、无 rime.dll），解压后逐项
 `find`/`ls` 的**真实结果**（本地证据文件：`evidence/artifact-tree-47154847704.txt`、
 `evidence/run-47154847704-full.log`；更早的全绿运行见
 `evidence/artifact-tree-47151770782.txt`、`evidence/artifact-tree-47147918844.txt`）。
 
 ```
-SanXiaoYao-Windows/
+SanXiaoYao-Windows-A-内嵌输入法/
 ├── visitor/     sanguai-visitor.exe   30342144 B
 │                sanguai_domain.dll     2006528 B
 │                sanguai_application.dll  111104 B
@@ -166,13 +166,13 @@ SanXiaoYao-Windows/
 
 1. 浏览器打开 `https://github.com/monikalnbo/quzhou-daoyou/actions`。
 2. 点最新一次带绿色对勾的 `Build Windows`（**run 47154847704**，提交 `b6d48d2`，`completed success`）。
-3. 页面拉到最下面 **Artifacts** → 点 **SanXiaoYao-Windows** 下载。
+3. 页面拉到最下面 **Artifacts** → 点 **SanXiaoYao-Windows-A-内嵌输入法**（或 B 版）下载。
 4. 解压到全英文无空格路径，例如 `D:\sanxiaoyao`（必须整个压缩包解压，不要只拖 exe）。
 
 解压后应有**四个**子文件夹（注意是四个，不是三个）：
 
 ```
-SanXiaoYao-Windows\
+SanXiaoYao-Windows-A-内嵌输入法\
 ├── visitor\     游客端  → sanguai-visitor.exe
 ├── merchant\    商家端  → sanguai-merchant.exe
 ├── server\      后台    → sanguai-server.exe   ← 先开这个

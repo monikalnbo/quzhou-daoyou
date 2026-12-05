@@ -101,11 +101,15 @@ DDD 每一层各是一个 Rust `dylib`：`sanguai_domain.dll`、`sanguai_applica
 
 ### 三端分发结构（从 Actions 下载的 artifact 长这样）
 
-artifact `SanXiaoYao-Windows` 解压后，**三个一级文件夹各装一个端**，每个文件夹都是
-「exe + 它运行所需的全部 dll + 一份怎么运行」的自包含组合：
+Windows 产物分**两个版本**，各自的 artifact 名字一眼可分：
+`SanXiaoYao-Windows-A-内嵌输入法`（自带拼音引擎，主机什么都不用装也能打中文）与
+`SanXiaoYao-Windows-B-仅系统输入法`（不打包引擎，中文靠主机自带输入法；
+主机没装中文输入法就打不出中文）。两个 artifact 解压后结构相同，
+**三个一级文件夹各装一个端**，每个文件夹都是「exe + 它运行所需的全部 dll + 一份怎么运行」
+的自包含组合（A 版游客端另带 `rime.dll` 与词库）：
 
 ```
-SanXiaoYao-Windows/
+SanXiaoYao-Windows-A-内嵌输入法/   （B 版目录名把 A-内嵌输入法 换成 B-仅系统输入法）
 ├── visitor/                     游客端
 │   ├── sanguai-visitor.exe
 │   ├── sanguai_domain.dll
@@ -208,10 +212,11 @@ Linux 发布包（`Build Linux` 工作流）固定在 **ubuntu-22.04** runner �
 的 GLIBC 需求扫一遍，超过 2.35 直接让 CI 变红，不会再出现「README 写 22.04、实际却要 2.43」。
 排查命令：`./start.sh --check` 第一步失败、或报 `version 'GLIBC_2.43' not found`，就是包编错了。
 
-GitHub Actions（`.github/workflows/build-windows.yml`）在 windows-latest 上
-整 workspace 构建，把产物按端拆成 `visitor/`、`merchant/`、`server/` 三个一级文件夹
-（每个都带同一套 dll 与 std dll），连同资源与清单打成一个 artifact
-`SanXiaoYao-Windows` 上传。打包时会自检：任一端缺 exe / 三个业务 dll / std dll
+GitHub Actions 在 windows-latest 上整 workspace 构建，把产物按端拆成 `visitor/`、
+`merchant/`、`server/` 三个一级文件夹（每个都带同一套 dll 与 std dll），连同资源与清单
+打成 artifact 上传：`.github/workflows/build-windows.yml` 出 **A 版**
+（`SanXiaoYao-Windows-A-内嵌输入法`），`.github/workflows/build-windows-b.yml` 出 **B 版**
+（`SanXiaoYao-Windows-B-仅系统输入法`，用 `--no-default-features` 编，不含引擎）。打包时会自检：任一端缺 exe / 三个业务 dll / std dll
 就直接让构建失败，不会上传残缺包。
 
 **Windows 用户不会命令行？** 先看 [`README-WINDOWS-快速开始.md`](README-WINDOWS-快速开始.md)：

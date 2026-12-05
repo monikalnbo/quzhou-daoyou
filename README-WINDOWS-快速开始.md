@@ -8,17 +8,25 @@
 ## 第 1 步：从 GitHub Release 下载安装包
 
 1. 用浏览器打开发布页：`https://github.com/monikalnbo/quzhou-daoyou/releases`。
-2. 选最上面那个版本（标题形如 `三小妖上岗 v0.4.3`，版本号比这里写的更新就用新的）。
-3. 在页面下方 **Assets** 里点 `SanXiaoYao-Windows-v<版本号>.zip` 下载。
+2. 选最上面那个版本（标题形如 `三小妖上岗 v0.5.0`，版本号比这里写的更新就用新的）。
+3. 在页面下方 **Assets** 里按需要挑**一个** Windows 包下载：
+   - `SanXiaoYao-Windows-A-内嵌输入法-v<版本号>.zip`（**A 版**，推荐）：
+     包里自带拼音输入法引擎，**电脑什么都不用装**，游客就能打中文（整句、候选、翻页）。
+   - `SanXiaoYao-Windows-B-仅系统输入法-v<版本号>.zip`（**B 版**，省体积）：不带输入法引擎。
+     中文完全靠电脑系统的中文输入法（Windows 自带的微软拼音即可）；
+     **如果这台电脑没装任何中文输入法，B 版打不出中文**，只能打字母和数字。
    - 文件名里的版本号跟着发布走，以页面上的实际名字为准。
    - 仓库是公开的，不需要登录 GitHub。
 
-> 想从 Actions 下也可以（需要登录 GitHub，产物会过期）：Actions → **Build Windows** →
-> 最新一次带绿色对勾的运行 → 页面最下面 **Artifacts** → `SanXiaoYao-Windows`。
+> 想从 Actions 下也可以（需要登录 GitHub，产物会过期）：Actions → **Build Windows**
+> （B 版是 **Build Windows B (system IME only)**）→ 最新一次带绿色对勾的运行 →
+> 页面最下面 **Artifacts** → `SanXiaoYao-Windows-A-内嵌输入法` /
+> `SanXiaoYao-Windows-B-仅系统输入法`。
 
 ## 第 2 步：解压
 
-1. 找到下载好的 `SanXiaoYao-Windows.zip`（一般在「下载」文件夹里）。
+1. 找到下载好的 Windows 包（`SanXiaoYao-Windows-A-内嵌输入法-….zip` 或
+   `SanXiaoYao-Windows-B-仅系统输入法-….zip`，一般在「下载」文件夹里）。
 2. 右键它，选 **全部解压缩…**（不要直接双击进压缩包再拖单个文件）。
 3. 解压到一个**全英文、没有空格的路径**，例如 `D:\sanxiaoyao`。
 4. 不要放在 `C:\Program Files` 下面，也不要放在网络盘或 OneDrive 同步目录里。
@@ -35,6 +43,8 @@ SanXiaoYao-Windows\
 │   ├── sanguai_application.dll
 │   ├── sanguai_infrastructure.dll
 │   ├── std-<一串字母数字>.dll       ← 工具链 dll，名字不固定，有就行
+│   ├── rime.dll                   ← 中文拼音引擎，必须和 exe 放一起（B 版没有这个文件）
+│   ├── rime_probe.exe             ← 现场自检用，平时不用点（B 版没有）
 │   └── 怎么运行.txt
 ├── merchant\       商家端
 │   ├── sanguai-merchant.exe       ← 双击这个
@@ -58,6 +68,10 @@ SanXiaoYao-Windows\
 **关键：每个文件夹里的 exe 只能配自己文件夹里的 dll。**
 只拷 exe 出去是打不开的；要单独拷走某一端，请把**整个子文件夹**（例如整个
 `visitor\`）一起拷。
+
+`visitor\rime.dll` 是自绘键盘打中文用的拼音引擎，**不用另外安装输入法**。
+它起不来时候选条会显示「自带词库」，程序自动退回自带的景区常用词，仍然能打字；
+把 `rime.dll` 放回 `visitor\` 后点一下候选条上的「重试」即可恢复，不用重启。
 
 ## 第 4 步：先开后台，再开游客端 / 商家端 / 客服端
 

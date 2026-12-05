@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-domain"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "三小妖上岗 — 领域层：实体 / 值对象 / 仓储 trait / 领域服务（不依赖任何框架）"
 

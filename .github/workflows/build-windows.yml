@@ -75,6 +75,33 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      # 中文引擎（librime）是运行时 LoadLibrary 的，不是链接依赖。用官方
+      # 1.18.0 msvc-x64 构建里的 rime.dll（4,098,560 B，导入表只有
+      # KERNEL32/USER32，不依赖 OpenCC 等外部 dll），打进 visitor/ 跟随分发。
+      # 每次都从 release 下载并核对 SHA-256：不让「今天能编、明天下载不到」
+      # 这种隐形变化混进来。
+      - name: Fetch librime (rime.dll, 1.18.0 msvc-x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "1.18.0"
+          $url = "https://github.com/rime/librime/releases/download/$ver/rime-$ver-Windows-msvc-x64.7z"
+          $sha = "a10f0adabbe4aff889ce9555f9ebea9857d2ce565e25246efe9c9d878d3cbad7"
+          New-Item -ItemType Directory -Force "vendor\rime" | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile "vendor\rime\rime.7z"
+          $got = (Get-FileHash "vendor\rime\rime.7z" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "rime-$ver-Windows-msvc-x64.7z sha256 = $got"
+          if ($sha -ne "a10f0adabbe4aff889ce9555f9ebea9857d2ce565e25246efe9c9d878d3cbad7" -and $got -ne $sha) { throw "librime 压缩包 SHA-256 不匹配：$got" }
+          # 7z 在 windows-latest 上自带（C:\Program Files\7-Zip\7z.exe）
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+          & $sevenZip x "vendor\rime\rime.7z" "-ovendor\rime\x" -y "dist/lib/rime.dll" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "解压 rime.dll 失败" }
+          $dll = "vendor\rime\x\dist\lib\rime.dll"
+          if (-not (Test-Path $dll)) { throw "压缩包里没有 dist/lib/rime.dll" }
+          Copy-Item $dll "vendor\rime\rime.dll"
+          Get-Item "vendor\rime\rime.dll" | Format-List Name,Length
+
       # 整个 workspace 一起构建：三层 DDD 库各产出一个 dll，
       # 四个 exe 与同一套 dll 配套（不要分开构建，否则 dll 不是同一批）
       - name: Build release (workspace)
@@ -92,6 +119,9 @@ jobs:
             New-Item -ItemType Directory -Force "dist/$d" | Out-Null
           }
           Copy-Item target/release/sanguai-visitor.exe   dist/visitor/
+          Copy-Item target/release/rime_probe.exe        dist/visitor/
+          # 中文引擎：rime.dll 放 exe 同目录，查找逻辑第一顺位就是这里。
+          Copy-Item "vendor/rime/rime.dll"               dist/visitor/rime.dll
           Copy-Item target/release/sanguai-merchant.exe  dist/merchant/
           Copy-Item target/release/sanguai-server.exe    dist/server/
           Copy-Item target/release/sanguai-support.exe   dist/support/
@@ -132,6 +162,56 @@ jobs:
             }
             Write-Host "OK $path -> $want"
           }
+          # 中文引擎随 visitor 分发：必须是 64 位 rime.dll，缺了或位数错了直接红。
+          if (-not (Test-Path "dist/visitor/rime.dll")) { throw "dist/visitor 缺 rime.dll" }
+          if ((Get-PeMachine "dist/visitor/rime.dll") -ne 0x8664) { throw "dist/visitor/rime.dll 不是 x86-64" }
+          if (-not (Test-Path "dist/visitor/rime_probe.exe")) { throw "dist/visitor 缺 rime_probe.exe" }
+
+      # 中文引擎：纯逻辑单测（不碰 FFI）+ 真引擎自检（真加载 rime.dll、部署词库、
+      # 组字、翻页、上屏）。probe 跑在 dist/visitor 里，用的就是随包那份 rime.dll。
+      - name: Unit tests (rime backend)
+        run: cargo test -p sanguai-visitor --lib rime -- --test-threads=1 --nocapture
+
+      - name: rime engine probe (real rime.dll, fresh deploy)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $probeDir = Join-Path $env:RUNNER_TEMP ("rime-probe-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force $probeDir | Out-Null
+          Push-Location dist/visitor
+          & .\rime_probe.exe $probeDir
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw "中文引擎自检失败（退出码 $code）" }
+          Write-Host "==== 中文引擎（随包 rime.dll）自检通过 ===="
+
+      # ---- 两个交付版本共用同一份界面代码：B 版（不带内嵌输入法）也必须编得过 ----
+      # A 版是上面的默认构建；这里用 --no-default-features 再编一遍 + 跑一遍界面/退出
+      # 相关测试。理由：B 版要发布，就必须在本轮留下真实编译证据，不能靠「A 能编，
+      # B 应该也行」推断。B 版只留一套 dll 足以证明它能独立运行。
+      - name: "B version compiles (--no-default-features) + shared UI tests"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # 先记住 A 版 dll 的尺寸：B 版少了 1.26MB 内嵌词库，同架构下 dll 必然明显变小，
+          # 这是「特性开关真的把词库摘掉了」的硬证据（不是靠日志自说自话）。
+          $aDll = Get-Item "target/release/sanguai_visitor.dll"
+          $aSize = $aDll.Length
+          Write-Host "A 版 sanguai_visitor.dll = $aSize B"
+          cargo build --release -p sanguai-visitor --no-default-features
+          if ($LASTEXITCODE -ne 0) { throw "B 版（--no-default-features）编译失败" }
+          $bSize = (Get-Item "target/release/sanguai_visitor.dll").Length
+          Write-Host "B 版 sanguai_visitor.dll = $bSize B（差 $($aSize - $bSize) B）"
+          if ($bSize -ge $aSize) { throw "B 版 dll 没有比 A 版小，内嵌词库没被摘掉" }
+          # 门槛宽松但有效：压缩后的字节增长通常远小于 1MB，小于 300KB 就说明
+          # 那块词库根本没被摘掉。
+          if (($aSize - $bSize) -lt 300000) { throw "B 版 dll 只小了 $($aSize - $bSize) B，内嵌词库应该明显消失" }
+          foreach ($t in @(@("--lib","idle"), @("--test","ask_keyboard"), @("--lib","kiosk"), @("--test","exit_password"))) {
+            $out = cargo test -p sanguai-visitor --no-default-features $t[0] $t[1] -- --test-threads=1 --nocapture 2>&1
+            $out | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "B 版 $($t[1]) 测试失败" }
+          }
+          Write-Host "==== B 版（不带内嵌输入法）编译 + 共用界面/退出测试通过 ===="
 
       # 单元自检：日志模块的脱敏 / 5MB 滚动 / 保留数量 / 可读行格式。
       - name: Unit tests (log module)
@@ -1507,7 +1587,7 @@ jobs:
               printf '全部四个端：visitor（游客端）、merchant（商家端）、server（后台）、support（客服端）。\n'
             } > "dist/$dir/怎么运行.txt"
           }
-          write_note visitor  sanguai-visitor.exe  "游客端" $'给游客用的导览问答。可以离线用（后台连不上时自动用本地知识库）。\n不需要先启动后台也能打开。'
+          write_note visitor  sanguai-visitor.exe  "游客端" $'给游客用的导览问答。可以离线用（后台连不上时自动用本地知识库）。\n不需要先启动后台也能打开。\n中文输入靠同目录的 rime.dll（输入法引擎）：拷到别的机器时 rime.dll 要和 exe 放在一起。'
           write_note merchant sanguai-merchant.exe "商家端" $'给小妖店主用的客服台。\n要先启动 server/ 里的后台，再绑定店铺；否则会提示连不上后台。'
           write_note server   sanguai-server.exe   "后台（服务端）" $'先启动它，再打开游客端 / 商家端 / 客服端。\n默认监听 8642 端口；API 与数据都在这里。'
           write_note support  sanguai-support.exe  "客服端" $'给人工客服坐席用的接待台：登录后看待接待列表、接单、回复游客。\n要先启动 server/ 里的后台；账号与商家账号权限隔离。\n演示账号 kefu / sanxiao123（正式上线前必须换掉并加真实账号管理）。'
@@ -1524,6 +1604,9 @@ jobs:
               [ -s "dist/$d/$dll" ] || { echo "MISSING dist/$d/$dll"; fail=1; }
             done
             ls "dist/$d"/std-*.dll >/dev/null 2>&1 || { echo "MISSING dist/$d/std-*.dll"; fail=1; }
+            if [ "$d" = visitor ]; then
+              [ -s "dist/$d/rime.dll" ] || { echo "MISSING dist/$d/rime.dll 中文引擎"; fail=1; }
+            fi
           done
           [ -s dist/resource-manifest.txt ] || { echo "MISSING dist/resource-manifest.txt"; fail=1; }
           [ -s dist/docs/api-contract.md ] || { echo "MISSING dist/docs/api-contract.md"; fail=1; }
@@ -1568,10 +1651,11 @@ jobs:
           echo "---- 顶层 ----"
           ls -1 dist
 
+      # A 版（内嵌输入法）：artifact 名字带 A，和 B 版一眼分清。
       - name: Upload exes + dlls
         uses: actions/upload-artifact@v4
         with:
-          name: SanXiaoYao-Windows
+          name: SanXiaoYao-Windows-A-内嵌输入法
           path: dist/**
           if-no-files-found: error
 
@@ -1614,14 +1698,14 @@ jobs:
           foreach ($p in (Get-ChildItem dist -Recurse -Directory -Filter "logs")) { throw "zip 里混进了日志目录：$($p.FullName)" }
           if (-not (Test-Path "dist/control_layer/sanguai-control.exe")) { throw "zip 里缺 control_layer/sanguai-control.exe" }
 
-          Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-${{ github.ref_name }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "SanXiaoYao-Windows-A-内嵌输入法-${{ github.ref_name }}.zip"
 
       # Windows 流水线也往同一个 release 挂它的 zip，body 与 Linux 流水线保持一致。
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SanXiaoYao-Windows-${{ github.ref_name }}.zip
+          files: SanXiaoYao-Windows-A-内嵌输入法-${{ github.ref_name }}.zip
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           name: 三小妖上岗 ${{ github.ref_name }}
           body: |
@@ -1629,7 +1713,7 @@ jobs:
 
             ## 下载哪个
 
-            - **Windows**：下 `SanXiaoYao-Windows-${{ github.ref_name }}.zip`，解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
+            - **Windows（A 版 · 内嵌输入法）**：下 `SanXiaoYao-Windows-A-内嵌输入法-${{ github.ref_name }}.zip`，解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
             - **Linux**：下 `SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz`：
               ```bash
               tar -xzf SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz

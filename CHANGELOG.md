@@ -1,5 +1,36 @@
 # 更新日志
 
+## v0.5.0（2026-12-05）
+
+游客端做成**两个可交付版本**，同一份 `main`，靠 Cargo 特性开关 + 两份独立的
+Windows 流水线区分（A / B 各一次真实 run，各一套 artifact）：
+
+- **A 版「内嵌输入法」**（默认，`--features embedded-ime`）：自带 librime 拼音引擎 +
+  65,125 条内嵌词库。**主机什么都没装，游客也能打整句中文**——有候选、能翻页、能上屏。
+- **B 版「仅系统输入法」**（`--no-default-features`）：不打包 `rime.dll`、不内嵌词库、
+  不编译 `rime` 模块，中文全交给主机系统输入法。**主机没装中文输入法时打不出中文**，
+  这是它省体积的已知代价，写在 `怎么运行.txt` 第一屏，不伪装、也不回落肉词库充数。
+
+两版的退出密码虚拟键盘、无 ESC 键、「判断失败落到能打字的路径」、组字中拦发送全部一致。
+
+- 新增 `visitor/src/rime/`：`ffi.rs`（`rime_get_api` 函数表 + `data_size` 探测）、
+  `dylib.rs`（`SANXIAOYAO_RIME_LIB` → exe 同目录 / `lib/` → 系统路径，找不到返回 `None` 不 panic）、
+  `engine.rs`（部署 / 整串重放 / 候选 / 翻页 / 上屏）、`backend.rs`（引擎失败自动落回自带景区词库）
+- 方案与词典（`pinyin_simp`，65,125 词条）由 `build.rs` `include_bytes!` 进 binary，
+  首启解包到可写目录；**运行时不下载任何东西**
+- 候选条画在键盘最上一行；失败时显示「自带词库·重试」，点一下就地重部署
+- Windows 包内带 `rime.dll`（4.1 MB，只导入 KERNEL32/USER32）；Linux 包内
+  `visitor/lib/librime.so.1` 及依赖 so，RUNPATH 全部为 `$ORIGIN`
+- 选型对比与搜狗结论（闭源商业软件、无嵌入授权，**不嵌入、不合包**）见
+  `evidence/ime-selection-2026-12-05.md`
+- `visitor/Cargo.toml` 新增 `embedded-ime` 特性（默认开）；B 版里 `rime` 模块换成同名空实现，
+  界面一行不用改，B 版也不会出现「引擎词库 / 自带词库」那一档
+- Artifact / zip 改名以便分辨：`SanXiaoYao-Windows-A-内嵌输入法`、
+  `SanXiaoYao-Windows-B-仅系统输入法`；B 版由独立流水线 `build-windows-b.yml` 产出
+- 版本号 0.5.0 全量对齐（各 crate、`Cargo.lock`、`control_layer/main.py VERSION`、README）
+
+完整说明见 `docs/updates/2026-12-05-v0.5.0.md`。
+
 ## v0.4.3（2026-12-05）
 
 v0.4.2 的收尾版：去掉一个写了没读的字段（`VisitorApp::exit_te_rect`），清掉编译期

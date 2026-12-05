@@ -28,7 +28,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libssl-dev
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libssl-dev \
+            librime-dev librime1 patchelf
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -41,11 +42,95 @@ jobs:
       - name: Build release (workspace)
         run: cargo build --release --workspace
 
+      # librime 是运行时 dlopen 的，不是链接依赖，但包里要带上它（景区机器
+      # 没网、也不一定装了输入法框架）。连带它自己的依赖 so 一起收，打包前
+      # 先证明「只带这些就够跑」——缺一个依赖，probe 会直接报 dlopen 失败。
+      - name: Collect librime shared libs
+        run: |
+          set -euo pipefail
+          # 旧 Ubuntu 的 dlopen 不展开 $ORIGIN（带斜杠的库名才展开），
+          # 所以把每个 so 的 RUNPATH 都改写成 $ORIGIN，让它先找同目录的依赖，
+          # 而不是构建机 /usr/lib 里那套（景区机器上根本不存在）。
+          echo "==== Ubuntu 上装了哪些 librime ===="
+          dpkg -l | grep -i librime || true
+          ldconfig -p | grep -i librime || true
+          # 包名是 librime1，soname 是 librime.so.1（不是 liblibrime.so.1）。
+          lib="$(ldconfig -p | awk '$1 == "librime.so.1" {print $NF; exit}')"
+          if [ -z "$lib" ]; then
+            lib="$(dpkg -L librime1 | awk '/\/librime\.so\.1$/ {print; exit}')"
+          fi
+          if [ -z "$lib" ] || [ ! -f "$lib" ]; then
+            echo "找不到 librime.so.1（librime1 包没装上？）" >&2; exit 1
+          fi
+          init="$(mktemp -d)"
+          mkdir -p vendor/rime/linux-x64
+          cp -L "$lib" "$init/librime.so.1"
+          # rename 去掉 dpkg 写进去的绝对 RUNPATH（指向构建机 /usr/lib）。
+          patchelf --remove-rpath "$init/librime.so.1"
+          cp "$init/librime.so.1" vendor/rime/linux-x64/librime.so.1
+          echo "librime: $lib"
+          # 依赖闭包（librime → libopencc / yaml-cpp / leveldb / marisa / glog …）
+          ldd "$lib" | awk '/=> \//{print $3}' | while read -r so; do
+            [ -f "$so" ] || continue
+            case "$(basename "$so")" in
+              libc.so*|libm.so*|libstdc++.so*|libgcc_s.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) continue ;;
+            esac
+            cp -L "$so" vendor/rime/linux-x64/
+          done
+          # 同目录依赖必须能直接找到：**每一个**收进来的 so 都设 RUNPATH=$ORIGIN。
+          # 只改 librime 不够——libopencc 之类自己的依赖（libmarisa 等）是按
+          # libopencc 的 RUNPATH 找的，dpkg 给的绝对路径在景区机器上不存在。
+          # 先 remove 再 set，避免旧的绝对路径残留在前。
+          for so in vendor/rime/linux-x64/*.so*; do
+            patchelf --remove-rpath "$so" 2>/dev/null || true
+            patchelf --set-rpath '$ORIGIN' "$so"
+          done
+          echo "---- RUNPATH ----"
+          patchelf --print-rpath vendor/rime/linux-x64/librime.so.1
+          ls -l vendor/rime/linux-x64
+
+      - name: rime engine unit tests
+        run: cargo test -p sanguai-visitor --lib rime -- --nocapture 2>&1 | tee /tmp/rime_unit.log
+
+      # 真引擎自检：全新数据目录 → 部署 → 组字 → 翻页 → 上屏。
+      # 不用系统装的 librime：把 exe 旁边那份 vendor/rime/linux-x64 给它，
+      # 同时用 SANXIAOYAO_RIME_LIB 明确指过去，证明「随包的那份」能跑。
+      - name: rime engine probe (real librime, fresh deploy)
+        run: |
+          set -euo pipefail
+          rm -rf vendor/rime/linux-x64/rime_probe
+          cp target/release/rime_probe vendor/rime/linux-x64/rime_probe
+          # prefer-dynamic 下 probe 自己也是动态链接的：不把它要的 libstd 和
+          # workspace 那 4 个 .so 放进「exe 同目录 / deps」，它连加载都过不去
+          # （查找靠二进制里的 $ORIGIN，不看 LD_LIBRARY_PATH）。
+          LIBDIR="$(rustc --print target-libdir)"
+          STD_SO="$(ls "$LIBDIR"/libstd-*.so | head -n1)"
+          cp target/release/*.so vendor/rime/linux-x64/
+          cp "$STD_SO" vendor/rime/linux-x64/
+          mkdir -p vendor/rime/linux-x64/deps
+          cp "$STD_SO" vendor/rime/linux-x64/deps/
+          work="$(mktemp -d)"
+          # 关键：不设 SANXIAOYAO_RIME_LIB，也不依赖系统 librime —— 让查找逻辑
+          # 走「exe 同目录」，证明随包的那份 + 它的依赖能独立跑起来。
+          env -u SANXIAOYAO_RIME_LIB -u LD_LIBRARY_PATH \
+            ./vendor/rime/linux-x64/rime_probe "$work" 2>&1 | tee /tmp/rime_probe.log
+          # 自检用完就撤：这几个是跑 probe 用的 Rust 依赖，不是要分发的东西
+          # （下一步会把 vendor/rime/linux-x64 整个拷进 visitor/lib/）。
+          rm -f vendor/rime/linux-x64/rime_probe vendor/rime/linux-x64/libsanguai_*.so \
+                vendor/rime/linux-x64/libstd-*.so
+          rm -rf vendor/rime/linux-x64/deps
+
       - name: Stage distribution files (four folders)
         run: |
           set -euo pipefail
           for d in visitor merchant server support; do mkdir -p "dist-linux/$d"; done
           cp target/release/sanguai-visitor  dist-linux/visitor/
+          cp target/release/rime_probe       dist-linux/visitor/
+          # 中文引擎跟游客端走：放在 visitor/lib/（查找顺序里 exe 同目录的 lib/），
+          # 不铺到根目录污染另外三端。
+          mkdir -p dist-linux/visitor/lib
+          cp -a vendor/rime/linux-x64/. dist-linux/visitor/lib/
+          rm -f dist-linux/visitor/lib/rime_probe
           cp target/release/sanguai-merchant dist-linux/merchant/
           cp target/release/sanguai-server   dist-linux/server/
           cp target/release/sanguai-support  dist-linux/support/
@@ -215,6 +300,21 @@ jobs:
             fi
           done
           echo "==== 三端可执行文件都能加载启动（共享库齐全）===="
+
+      # 包里的中文引擎自证：用包里 visitor/lib/ 那份 librime，全新目录部署，
+      # 打拼音出候选并上屏。跑的不是构建缓存，而是用户拿到的同一个包。
+      - name: Self-test Chinese engine from unpacked package
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          tar -xzf SanXiaoYao-Linux.tar.gz -C "$work"
+          cd "$work/SanXiaoYao-Linux/visitor"
+          [ -s lib/librime.so.1 ] || { echo "包里缺 lib/librime.so.1" >&2; exit 1; }
+          [ -x rime_probe ] || { echo "包里缺 visitor/rime_probe" >&2; exit 1; }
+          probe_dir="$(mktemp -d)"
+          env -u LD_LIBRARY_PATH -u SANXIAOYAO_RIME_LIB \
+            ./rime_probe "$probe_dir" 2>&1 | tee /tmp/rime_probe_pkg.log
+          echo "==== 分发包里的中文引擎自检通过 ===="
 
       # 与 Windows 同一条「日志全量回传」端到端（用户硬要求：日志必须全部传到后端）。
       # 真起 server 进程 + 真起 log_probe 进程（与三端同一套 set_upload 调用）。

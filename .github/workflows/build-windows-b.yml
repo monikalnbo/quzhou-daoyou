@@ -1,0 +1,236 @@
+name: Build Windows B (system IME only)
+
+# B 版：**不带内嵌输入法**的游客端。和 A 版（build-windows.yml）是两条独立的
+# 工作流、两次独立的 run —— 汇报里贴的是各自的 run id，不存在「A 绿了就当 B 也能编」。
+#
+# B 版是什么：
+#   * 不打包 rime.dll、不内嵌 1.26MB 词库、不编 `rime` 模块（`--no-default-features`）；
+#   * 中文**完全交给主机的系统输入法**（Windows 微软拼音那一套）：输入框走系统
+#     preedit / commit，点输入框拉起系统软键盘；
+#   * **主机如果没有任何中文输入法，B 版打不出中文** —— 这是省体积的代价，
+#     不伪装、也不回落到「一百来条景区肉词库」充数（那一档在 B 版里根本不存在）。
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-b:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          # 和 A 版分缓存，避免两版目标互相覆盖（同一份 target 里切换特性会全量重编）。
+          prefix-key: v1-b-system-ime
+
+      # B 版的构建命令只有一条差异：`--no-default-features`。
+      # 先按默认特性把三端（商家 / 后台 / 客服）编好，再单独用 --no-default-features
+      # 把游客端编成 B 版（`--workspace` 和 `-p` 不能同时给）。
+      - name: Build release (merchant / server / support)
+        run: |
+          cargo build --release -p sanguai-merchant
+          cargo build --release -p sanguai-server
+          cargo build --release -p sanguai-support
+      - name: Build release visitor (B: no embedded IME)
+        run: cargo build --release -p sanguai-visitor --no-default-features
+
+      # 硬证据：B 版 dll 里不许再有 A 版的候选条文案 / 内嵌词库内容。
+      - name: "Assert: B build really has no embedded IME"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dll = "target/release/sanguai_visitor.dll"
+          if (-not (Test-Path $dll)) { throw "B 版没有产出 $dll" }
+          $size = (Get-Item $dll).Length
+          Write-Host "B 版 sanguai_visitor.dll = $size B"
+          # 1.26MB 的 pinyin_simp.dict.yaml 编进去后，dll 不可能小于 1MB 还带着它。
+          if ($size -lt 200000) { throw "B 版 dll 尺寸异常（$size B），编译产物不对" }
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          $latin = [Text.Encoding]::ASCII.GetString($bytes)
+          $utf16 = [Text.Encoding]::Unicode.GetString($bytes)
+          foreach ($needle in @("引擎词库", "自带词库")) {
+            if ($utf16.Contains($needle) -or $latin.Contains($needle)) {
+              throw "B 版 dll 里还有 A 版文案「$needle」，特性开关没生效"
+            }
+          }
+          # 内嵌词库的表头行（YAML 的 name: pinyin_simp）不许出现在 B 版 dll 里。
+          if ($latin.Contains("pinyin_simp")) {
+            throw "B 版 dll 里还有内嵌词库（pinyin_simp），--no-default-features 没生效"
+          }
+          Write-Host "==== B 版产物确认：无 rime 模块、无内嵌词库 ===="
+
+      # 共用界面 + 退出闸门在 B 版下也必须全绿（不许因为砍特性把别人的功能弄坏）。
+      - name: "Unit tests (B: exit / kiosk / ask keyboard / idle)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($t in @(@("--lib","kiosk"), @("--lib","kiosk_input"), @("--lib","exit_guard"),
+                            @("--lib","ime_guard"), @("--lib","idle"),
+                            @("--test","ask_keyboard"), @("--test","exit_password"),
+                            @("--test","kiosk_escape"), @("--test","ime_input"))) {
+            $out = cargo test -p sanguai-visitor --no-default-features $t[0] $t[1] -- --test-threads=1 --nocapture 2>&1
+            $out | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "B 版 $($t[1]) 测试失败" }
+          }
+          Write-Host "==== B 版共用界面/退出测试全绿 ===="
+
+      - name: Stage distribution (B: no rime.dll, no probe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($d in @("visitor", "merchant", "server", "support")) {
+            New-Item -ItemType Directory -Force "dist-b/$d" | Out-Null
+          }
+          Copy-Item target/release/sanguai-visitor.exe   dist-b/visitor/
+          Copy-Item target/release/sanguai-merchant.exe  dist-b/merchant/
+          Copy-Item target/release/sanguai-server.exe    dist-b/server/
+          Copy-Item target/release/sanguai-support.exe   dist-b/support/
+
+          $libdir = (rustc --print target-libdir).Trim()
+          $stdDll = Get-ChildItem "$libdir/std-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $stdDll) { throw "找不到 Rust std 动态库 std-*.dll（$libdir）" }
+          foreach ($d in @("visitor", "merchant", "server", "support")) {
+            Copy-Item target/release/*.dll "dist-b/$d/"
+            Copy-Item $stdDll.FullName "dist-b/$d/"
+          }
+
+          # B 版**故意**没有 rime.dll / rime_probe.exe：体积就是从这里省下来的。
+          if (Test-Path "dist-b/visitor/rime.dll") { throw "B 版不该带 rime.dll" }
+          if (Test-Path "dist-b/visitor/rime_probe.exe") { throw "B 版不该带 rime_probe.exe" }
+          $exe = Get-Item "dist-b/visitor/sanguai-visitor.exe"
+          Write-Host "B 版 visitor exe = $($exe.Length) B"
+
+          # GUI 子系统硬校验（与 A 版同一标准）：双击不许弹黑框。
+          function Get-PeMachine($p) {
+            $fs = [IO.File]::OpenRead($p); $br = New-Object IO.BinaryReader($fs)
+            $fs.Position = 0x3c; $lfanew = $br.ReadInt32()
+            $fs.Position = $lfanew + 4; $m = $br.ReadUInt16()
+            $fs.Position = $lfanew + 24 + 68; $sub = $br.ReadUInt16()
+            $br.Close(); $fs.Close(); return @($m, $sub)
+          }
+          foreach ($t in @("visitor:sanguai-visitor", "merchant:sanguai-merchant", "server:sanguai-server", "support:sanguai-support")) {
+            $d = $t.Split(':')[0]; $path = "dist-b/$d/$($t.Split(':')[1]).exe"
+            $pe = Get-PeMachine $path
+            if ($pe[0] -ne 0x8664) { throw "$path 不是 x86-64 PE" }
+            if ($pe[1] -ne 2) { throw "$path 不是 GUI 子系统（会弹黑色命令行窗口）" }
+          }
+          Write-Host "==== B 版分发目录就绪：无 rime.dll、四端 GUI 子系统 ===="
+          Get-ChildItem dist-b -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
+
+      # 怎么运行.txt：B 版必须把「没有中文输入法就打不出中文」写在最显眼的位置。
+      - name: "Per-folder notes (B: state the no-IME limitation up front)"
+        shell: bash
+        run: |
+          write_note() {
+            local dir="$1" app="$2" title="$3" body="$4"
+            {
+              printf '《三小妖上岗》%s —— B 版（不带内嵌输入法）\n' "$title"
+              printf '========================================\n\n'
+              printf '1. 双击 %s\n' "$app"
+              printf '2. 本文件夹里的 dll 必须和 %s 放在一起，不要单独拷走 exe。\n' "$app"
+              printf '3. 首次运行若被 SmartScreen 拦截，点「更多信息 -> 仍要运行」。\n'
+              if [ "$dir" = visitor ]; then
+                printf '\n【重要：这一版不随包带中文输入法引擎】\n'
+                printf '  游客打字用的是**这台电脑系统的中文输入法**（Windows 自带的微软拼音就行）。\n'
+                printf '  如果这台电脑一个中文输入法都没装，游客**打不出中文**，只能打字母和数字。\n'
+                printf '  要能打中文，请管理员先在系统「设置 -> 时间和语言 -> 语言」里装上中文（简体）\n'
+                printf '  并设为默认输入法。这一步只需要做一次。\n'
+                printf '  选这一版通常是因为不需要 100%% 离线自带引擎、或者想少带文件；\n'
+                printf '  如果要求「主机什么都没装也能打中文」，请改用 A 版（内嵌输入法）。\n\n'
+                printf '4. 游客端默认连本机后台（http://127.0.0.1:8642），普通使用不需要任何设置。\n'
+                printf '   这台电脑是景区公用机：默认**全屏无标题栏**打开。\n'
+                printf '   问小妖：点输入条，系统软键盘 / 中文输入法会弹出来，和普通软件一样打字。\n'
+                printf '   **按 Esc 直接退出程序**（免密码，给现场工作人员应急用）。\n'
+                printf '   左上三条杠打开设置抽屉；鼠标退出走密码卡 + 屏幕虚拟键盘（点着输，圆点掩码）。\n'
+                printf '   退出密码由管理员在后台设置。出厂默认 admin123 只用于本机试用。\n\n'
+              else
+                printf '4. 要连后台时，在「设置」页填后台地址（默认 http://127.0.0.1:8642）和 token。\n\n'
+              fi
+              printf '5. 运行日志（出问题时看这里）\n'
+              printf '   默认写在 exe 同目录的 logs\\ 文件夹里；写不进去会自动改存到 %%LOCALAPPDATA%%\\SanXiaoYao\\logs\\\n'
+              printf '6. 隐私：事件日志只存本机、默认不上报。详见 docs/telemetry.md。\n\n'
+              printf '%s\n\n' "$body"
+              printf '四个端：visitor（游客端）、merchant（商家端）、server（后台）、support（客服端）。\n'
+            } > "dist-b/$dir/怎么运行.txt"
+          }
+          write_note visitor  sanguai-visitor.exe  "游客端" $'这一版靠系统中文输入法，主机没装中文输入法时打不出中文（见上面第 3 条）。'
+          write_note merchant sanguai-merchant.exe "商家端" $'要先启动 server/ 里的后台。'
+          write_note server   sanguai-server.exe   "后台（服务端）" $'先启动它，再打开游客端 / 商家端 / 客服端。'
+          write_note support  sanguai-support.exe  "客服端" $'要先启动 server/ 里的后台；演示账号 kefu / sanxiao123。'
+
+          fail=0
+          for t in visitor:sanguai-visitor merchant:sanguai-merchant server:sanguai-server support:sanguai-support; do
+            d="${t%%:*}"; exe="${t##*:}.exe"
+            [ -s "dist-b/$d/$exe" ] || { echo "MISSING dist-b/$d/$exe"; fail=1; }
+            [ -s "dist-b/$d/怎么运行.txt" ] || { echo "MISSING dist-b/$d/怎么运行.txt"; fail=1; }
+            for dll in sanguai_domain.dll sanguai_application.dll sanguai_infrastructure.dll sanguai_visitor.dll; do
+              [ -s "dist-b/$d/$dll" ] || { echo "MISSING dist-b/$d/$dll"; fail=1; }
+            done
+            ls "dist-b/$d"/std-*.dll >/dev/null 2>&1 || { echo "MISSING dist-b/$d/std-*.dll"; fail=1; }
+          done
+          grep -q "打不出中文" "dist-b/visitor/怎么运行.txt" || { echo "B 版说明没写清「没输入法打不出中文」"; fail=1; }
+          [ -e "dist-b/visitor/rime.dll" ] && { echo "B 版混进了 rime.dll"; fail=1; }
+          [ "$fail" = "0" ] || { echo "B 版分发自检失败"; exit 1; }
+          echo "==== B 版分发自检通过 ===="
+
+      - name: Upload B artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SanXiaoYao-Windows-B-仅系统输入法
+          path: dist-b/**
+          if-no-files-found: error
+
+      # 只有打 tag 时才打 zip 挂 Release（普通 push 只留 Actions artifact）。
+      - name: Package B zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item LICENSE dist-b/
+          if (Test-Path README-WINDOWS-快速开始.md) { Copy-Item README-WINDOWS-快速开始.md dist-b/ }
+          Compress-Archive -Path dist-b/* -DestinationPath "SanXiaoYao-Windows-B-仅系统输入法-${{ github.ref_name }}.zip"
+          $z = Get-Item "SanXiaoYao-Windows-B-仅系统输入法-${{ github.ref_name }}.zip"
+          Write-Host "B zip = $($z.Length) B"
+
+      - name: Publish B to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SanXiaoYao-Windows-B-仅系统输入法-${{ github.ref_name }}.zip
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
+          name: 三小妖上岗 ${{ github.ref_name }}
+          body: |
+            三小妖上岗 —— 衢州文旅 / 商家双客服桌面程序（游客端、商家端、客服端 + 后台）。
+
+            ## 两个游客端版本，按现场条件选
+
+            | 版本 | 文件名 | 打中文的条件 | 体积 |
+            |------|--------|--------------|------|
+            | **A 版 · 内嵌输入法** | `SanXiaoYao-Windows-A-内嵌输入法-…zip` | 主机**什么都不用装**，自带 librime 引擎 + 65,125 条词库 | 比 B 大约 5 MB |
+            | **B 版 · 仅系统输入法** | `SanXiaoYao-Windows-B-仅系统输入法-…zip` | 主机必须**先装好中文输入法**（微软拼音即可）；没有就打不出中文 | 比 A 小约 5 MB |
+
+            B 版是「省体积版」：不打包输入法引擎，中文 100% 交给系统输入法。
+            **如果公用机上没有中文输入法，B 版打不出中文**，这是已知代价，请按要求选版本。
+
+            Linux 只有 A 版（`SanXiaoYao-Linux-…tar.gz`）。
+
+            ## 通用说明
+
+            - 解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
+            - 不用另装 Python；`control_layer/` 是打包好的单文件程序。
+            - 模型地址、模型名、密钥都在设置里填，保存在本机。仓库里没有任何真实密钥。
+            - 授权：个人非商业使用免费；禁止修改与再分发；商业使用须事先书面授权。详见 LICENSE。

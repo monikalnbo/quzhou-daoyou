@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-server"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "三小妖上岗 — 后台端（平台上下文）：API 服务 + 管理窗口，只做协议适配与界面"
 

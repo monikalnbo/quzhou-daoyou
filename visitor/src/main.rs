@@ -315,10 +315,17 @@ struct VisitorApp {
     ime_block_submit: bool,
     /// 输入框的 egui id：键盘改完文本要把光标写回它的 state。
     ask_te_id: Option<egui::Id>,
-    /// Linux 自绘拼音输入的中/英模式（Windows 恒为 En，中文交给系统输入法）。
+    /// 内置键盘的中/英模式（Windows 系统路径恒为 En，中文交给系统输入法）。
     cn_phase: CnPhase,
-    /// 这一帧的候选列表（Linux 中文模式，按光标前的拼音算，绘制时同步算好）。
-    cn_candidates: Vec<&'static cn_input::Entry>,
+    /// 中文引擎（librime）或自带词库的统一出口；起不来也一定有个能出字的兜底。
+    cn: CnBackend,
+    /// 这一帧的候选（引擎模式是「本页 5 条」，自带词库同页数）。
+    cn_candidates: Vec<ImeCandidate>,
+    /// 这一帧有没有上一页 / 下一页（翻页按钮据此出现）。
+    cn_has_prev: bool,
+    cn_has_next: bool,
+    /// 这一帧是否「有拼音正在组字、有候选可上屏」（空格/数字键据此改成上屏）。
+    cn_composing: bool,
     /// 输入法策略结论：系统输入法（普通输入框 + 系统软键盘）还是内置自绘键盘。
     /// 启动时由 `sanguai_ui::input_mode::decide` 算一次，探测失败/拉起失败会回落内置。
     input_path: InputPath,
@@ -387,6 +394,9 @@ pub use sanguai_visitor::idle::{idle_limit_secs as context_idle_reset_secs, RESE
 use sanguai_visitor::idle::should_archive as context_should_archive;
 use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
 use sanguai_visitor::cn_input::{self, Phase as CnPhase};
+// 候选条统一走 `CnBackend`。B 版（`--no-default-features`）里 `rime` 模块
+// 换成一组空实现（见 `rime/mod.rs`），界面这边一行不用改。
+use sanguai_visitor::rime::{Candidate as ImeCandidate, CnBackend};
 use sanguai_visitor::kiosk_input::{self, AskKey, Layer as AskLayer};
 use sanguai_visitor::ime_guard;
 use sanguai_visitor::exit_guard;
@@ -605,7 +615,11 @@ impl VisitorApp {
             ime_block_submit: false,
             ask_te_id: None,
             cn_phase: CnPhase::En,
+            cn: CnBackend::open(),
             cn_candidates: Vec::new(),
+            cn_has_prev: false,
+            cn_has_next: false,
+            cn_composing: false,
             input_path: input_decision.path,
             osk_path: input_decision.osk,
             exit_tx,
@@ -863,13 +877,23 @@ impl VisitorApp {
         let extra = self.ask_extra_h();
         let target_h = kiosk_input::panel_height_with(screen_h, self.kbd_layer, extra);
         let mut pressed = None;
-        // Linux 中文模式：先按光标前的拼音算好候选，候选条和点击都用这一份。
-        let cands = if self.builtin_input() && self.cn_phase == CnPhase::Zh {
-            cn_input::lookup(&self.cn_typed(), cn_input::MAX_CANDIDATES)
+        // 内置中文模式：先把光标前的拼音同步给引擎，再取当前页候选。
+        // 同步是整段重放（见 `rime::engine::RimeEngine::set_input`），
+        // 退格 / 清空 / 光标移到句子中间都不会让引擎状态和文本对不上。
+        if self.cn_zh_builtin() {
+            let typed = self.cn_typed();
+            self.cn.sync(&typed);
+            let snap = self.cn.snapshot();
+            self.cn_composing = !snap.candidates.is_empty();
+            self.cn_candidates = snap.candidates;
+            self.cn_has_prev = snap.has_prev;
+            self.cn_has_next = snap.has_next;
         } else {
-            Vec::new()
-        };
-        self.cn_candidates = cands;
+            self.cn_composing = false;
+            self.cn_candidates.clear();
+            self.cn_has_prev = false;
+            self.cn_has_next = false;
+        }
         let mut cand_click = None;
         // 面板高度是动画中的 kbd_h，内容却按完整的 target_h 排版、贴面板底往上长：
         // 面板还矮的时候上半截被裁掉，看上去就是从底边连续推上来的。
@@ -914,7 +938,7 @@ impl VisitorApp {
                 // 这里的 `cn` 只是再一次按输入路判定（与 `builtin_input` 同一结论）。
                 let cn = self.builtin_input();
                 // 内置路径中文：候选条放在字符键上面（键盘最上一行）。
-                if cn && self.cn_phase == CnPhase::Zh {
+                if cn && self.cn_zh_builtin() {
                     if let Some(i) = self.draw_cn_candidates(ui, row_w) {
                         cand_click = Some(i);
                     }
@@ -998,10 +1022,8 @@ impl VisitorApp {
             });
         // 候选条被点中时，在这里直接上屏（要改输入框文本和光标，键盘绘制函数只认得键）。
         if let Some(pos) = cand_click {
-            if let Some(word) = self.cn_candidates.get(pos).map(|e| e.word) {
-                let ctx = ui.ctx().clone();
-                self.commit_cn_candidate(&ctx, word);
-            }
+            let ctx = ui.ctx().clone();
+            self.commit_cn_candidate(&ctx, pos);
         }
         pressed
     }
@@ -1012,6 +1034,24 @@ impl VisitorApp {
     /// 这里改完文本立刻把 `ask_cursor` 写进 `TextEdit` 的 state，
     /// 下一帧 `TextEdit` 画出来的光标就在词后面，不会跳回末尾。
     fn apply_ask_key(&mut self, ctx: &egui::Context, key: AskKey) {
+        // 内置中文、拼音正在组字时，空格和数字键是「选字」而不是「打字符」：
+        // 这和所有输入法的习惯一致，也避免空格把拼音硬拼进句子里。
+        if self.cn_zh_builtin() && self.cn_composing {
+            match key {
+                AskKey::Space => {
+                    self.commit_cn_candidate(ctx, 0);
+                    return;
+                }
+                AskKey::Char(c) if c.is_ascii_digit() => {
+                    let n = c.to_digit(10).unwrap_or(0) as usize;
+                    if (1..=self.cn_candidates.len()).contains(&n) {
+                        self.commit_cn_candidate(ctx, n - 1);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if kiosk_input::apply_at(&mut self.ask_text, &mut self.ask_cursor, key, &mut self.ask_shift) {
             self.ask_cursor = self.ask_cursor.min(self.ask_text.chars().count());
             self.store_ask_cursor(ctx);
@@ -1056,9 +1096,16 @@ impl VisitorApp {
         if self.ime_block_submit {
             return true;
         }
-        if self.builtin_input() && self.cn_phase == CnPhase::Zh {
+        if self.cn_zh_builtin() {
+            // 光标前有字母、且引擎/词库给出了候选，就当「还在组字」：
+            // 这时回车 / 发送是选字，不是发问题。没有候选的字母串（比如在
+            // 中文模式下敲英文缩写）不拦，游客照样能发。
             let typed = self.cn_typed();
-            return typed.chars().any(|c| c.is_ascii_alphabetic()) && cn_input::first(&typed).is_some();
+            let has_letters = typed.chars().any(|c| c.is_ascii_alphabetic());
+            // 键盘收起时候选不刷新，`cn_composing` 可能停在上一帧；
+            // 这时退回「这段字母在自带词库里查得到词」的老判断，宁可拦一下，
+            // 也不把 `nihao` 这样的半截拼音当问题发出去。
+            return has_letters && (self.cn_composing || cn_input::first(&typed).is_some());
         }
         false
     }
@@ -1068,6 +1115,16 @@ impl VisitorApp {
     /// 系统路径下自绘键盘一律不画，「中/英」键也不出现 —— 中文交给系统输入法。
     fn builtin_input(&self) -> bool {
         self.input_path == InputPath::Builtin
+    }
+
+    /// 「自绘键盘 + 中文拼音候选」这一档是否生效。
+    ///
+    /// B 版是编译期的空实现，候选永远为空，所以再点「中」也只会让键盘打出
+    /// 英文字母 —— 与其画一个永远没候选的条，不如直接不给这一档。
+    fn cn_zh_builtin(&self) -> bool {
+        cfg!(feature = "embedded-ime")
+            && self.builtin_input()
+            && self.cn_phase == CnPhase::Zh
     }
 
     /// 系统路径：点输入框时拉起系统软键盘（Windows：`osk.exe` 或触控键盘 `TabTip.exe`）。
@@ -1102,9 +1159,16 @@ impl VisitorApp {
         self.kbd_open = true;
     }
 
-    /// 把光标前的拼音换成候选词（Linux 自绘输入的上屏动作）。
-    fn commit_cn_candidate(&mut self, ctx: &egui::Context, word: &'static str) {
+    /// 把光标前的拼音换成候选词 / 句子（内置中文路径的上屏动作）。
+    ///
+    /// `index` 是**当前页内**的下标：引擎和自带词库都按页给候选，
+    /// 上屏文本由 `CnBackend` 决定（引擎走 `select_candidate_on_current_page`
+    /// + `get_commit`，自带词库按页号换算词条）。
+    fn commit_cn_candidate(&mut self, ctx: &egui::Context, index: usize) {
         let typed = self.cn_typed();
+        let Some(word) = self.cn.commit(index) else {
+            return;
+        };
         // 拼音段里可能夹着分隔符（`'` / 空格），删的时候按**实际字符数**删，
         // 不能按规范化后的字母数删（否则会少删掉分隔符）。
         let typed_len = typed.chars().count();
@@ -1112,18 +1176,25 @@ impl VisitorApp {
             &mut self.ask_text,
             self.ask_cursor,
             typed_len,
-            word,
+            &word,
             kiosk_input::MAX_ASK_LEN,
         );
         self.store_ask_cursor(ctx);
+        // 上屏后引擎的 composition 没了，这一帧的候选要跟着清掉，
+        // 否则按上一帧的下标再点一次会重复上屏。
+        self.cn_candidates.clear();
+        self.cn_has_prev = false;
+        self.cn_has_next = false;
     }
 
-    /// Linux 键盘最上面那行候选条：拼音 → 候选字/词，点一下上屏。
+    /// 内置键盘最上面那行候选条：拼音回显 + 候选 + 翻页 + 当前词库标签。
     ///
     /// 返回被点中的候选下标（在 [`Self::cn_candidates`] 里的位置）。
-    fn draw_cn_candidates(&self, ui: &mut egui::Ui, row_w: f32) -> Option<usize> {
+    /// 翻页按钮只改引擎页号，候选由下一次绘制重新取（`sync` 输入没变，不会重放）。
+    fn draw_cn_candidates(&mut self, ui: &mut egui::Ui, row_w: f32) -> Option<usize> {
         let typed = self.cn_typed();
         let mut clicked = None;
+        let mut retry_engine = false;
         let h = kiosk_input::CAND_H;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = kiosk_input::GAP * 0.5;
@@ -1131,8 +1202,39 @@ impl VisitorApp {
             let echo = if typed.is_empty() { "中".to_string() } else { typed.clone() };
             let mut tag = egui::RichText::new(echo).size(kit::T_AUX);
             tag = if typed.is_empty() { tag.color(kit::C_GREY) } else { tag.color(kit::C_TEAL) };
-            let echo_w = (row_w * 0.18).clamp(56.0, 220.0);
+            let echo_w = (row_w * 0.15).clamp(48.0, 200.0);
             ui.add_sized([echo_w, h], egui::Label::new(tag).truncate());
+            // 词库来源（引擎 / 自带）——现场排查时一眼看出走的是哪一档。
+            // 引擎没起来时它是可点的「重试」：现场把库装上（或换机器）后，
+            // 游客/管理员不用重启整个程序，点一下就能重新部署。
+            let mode_label = self.cn.mode().label();
+            let mode_btn = if self.cn.failure.is_some() {
+                egui::Button::new(
+                    egui::RichText::new(format!("{mode_label}·重试"))
+                        .size(kit::T_AUX)
+                        .color(kit::C_TEAL),
+                )
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(egui::Stroke::new(1.0_f32, kit::C_TEAL))
+                .rounding(egui::Rounding::same(kit::R_XS))
+            } else {
+                egui::Button::new(
+                    egui::RichText::new(mode_label)
+                        .size(kit::T_AUX)
+                        .color(kit::C_GREY),
+                )
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(egui::Stroke::NONE)
+            };
+            let hint = self
+                .cn
+                .failure
+                .as_deref()
+                .map(sanguai_visitor::rime::startup_hint)
+                .unwrap_or_else(|| "当前用 librime 拼音引擎".to_string());
+            if ui.add(mode_btn).on_hover_text(hint).clicked() && self.cn.failure.is_some() {
+                retry_engine = true;
+            }
             if typed.is_empty() {
                 ui.label(
                     egui::RichText::new("点字母打拼音，右边选字；常用词在「常用词」层")
@@ -1149,15 +1251,41 @@ impl VisitorApp {
                 );
                 return;
             }
-            let rest = ui.available_width();
+            // 翻页：只有真有上一页/下一页才占位置，第一页不白占宽度。
+            let nav_w = 40.0;
+            if self.cn_has_prev {
+                if ui
+                    .add_sized(
+                        [nav_w, h],
+                        egui::Button::new(egui::RichText::new("‹").size(kit::T_BODY))
+                            .fill(kit::C_CARD)
+                            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                            .rounding(egui::Rounding::same(kit::R_XS)),
+                    )
+                    .clicked()
+                {
+                    self.cn.page(-1);
+                    // 翻页只改引擎页号，候选要下一帧重画才更新；显式要一帧，
+                    // 点完马上看到新候选，不用等下一次输入。
+                    ui.ctx().request_repaint();
+                }
+            }
             let n = self.cn_candidates.len() as f32;
-            let w = ((rest - kiosk_input::GAP * 0.5 * (n - 1.0)) / n).max(24.0);
+            let nav_total = if self.cn_has_prev { 1.0 } else { 0.0 }
+                + if self.cn_has_next { 1.0 } else { 0.0 };
+            let rest = (ui.available_width()
+                - nav_w * if self.cn_has_next { 1.0 } else { 0.0 }
+                - kiosk_input::GAP * 0.5 * (n + nav_total - 1.0))
+                .max(24.0);
+            let w = (rest / n).max(24.0);
             for (i, e) in self.cn_candidates.iter().enumerate() {
+                // 候选前带数字，和实体键盘 1–5 的习惯一致，也让游客知道点哪儿。
+                let label = format!("{} {}", i + 1, e.text);
                 if ui
                     .add_sized(
                         [w, h],
                         egui::Button::new(
-                            egui::RichText::new(e.word).size(kit::T_BODY).color(kit::C_INK),
+                            egui::RichText::new(label).size(kit::T_BODY).color(kit::C_INK),
                         )
                         .fill(kit::C_BG)
                         .stroke(egui::Stroke::new(1.0_f32, kit::C_TEAL))
@@ -1168,13 +1296,50 @@ impl VisitorApp {
                     clicked = Some(i);
                 }
             }
+            if self.cn_has_next {
+                if ui
+                    .add_sized(
+                        [nav_w, h],
+                        egui::Button::new(egui::RichText::new("›").size(kit::T_BODY))
+                            .fill(kit::C_CARD)
+                            .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
+                            .rounding(egui::Rounding::same(kit::R_XS)),
+                    )
+                    .clicked()
+                {
+                    self.cn.page(1);
+                    ui.ctx().request_repaint();
+                }
+            }
         });
+        if retry_engine {
+            self.retry_cn_engine();
+        }
         clicked
+    }
+
+    /// 现场恢复：重新加载 librime 并部署词库。
+    ///
+    /// 成功 → 候选条标签变回「引擎词库」，输入立刻走真引擎；
+    /// 失败 → 仍然留在自带词库（能打字），并再写一条日志说明为什么还是不行。
+    fn retry_cn_engine(&mut self) {
+        match self.cn.reopen(None) {
+            Ok(v) => {
+                self.cn_composing = false;
+                self.cn_candidates.clear();
+                self.cn_has_prev = false;
+                self.cn_has_next = false;
+                applog::info("输入法", format!("按用户操作重试：librime {v} 已恢复"));
+            }
+            Err(e) => {
+                applog::warn("输入法", format!("按用户操作重试仍失败：{e}"));
+            }
+        }
     }
 
     /// 键盘里除字符行以外的额外一行高度（候选条）。
     fn ask_extra_h(&self) -> f32 {
-        if self.builtin_input() && self.cn_phase == CnPhase::Zh {
+        if self.cn_zh_builtin() {
             kiosk_input::CAND_H
         } else {
             0.0
@@ -2327,15 +2492,22 @@ impl eframe::App for VisitorApp {
                     if let Some(k) = self.draw_ask_keyboard(ui) {
                         match k {
                             AskKey::Send => {
-                                let t = self.ask_text.trim().to_string();
-                                // 还有拼音没上屏（或系统输入法正在组字）时，发送键不生效：
-                                // 先选字/上屏，再发问题，别把半截拼音当问题发出去。
-                                if !t.is_empty()
-                                    && !self.thinking
-                                    && !self.input_offline()
-                                    && !self.ask_pending_pinyin()
+                                // 还有拼音没上屏时，第一下「发送」先把首选词打上去，
+                                // 第二下才发问题 —— 游客不用先找候选条再按发送。
+                                if self.cn_zh_builtin()
+                                    && self.cn_composing
                                 {
-                                    action = Some(kit::ChatAction::Send(t));
+                                    self.commit_cn_candidate(ctx, 0);
+                                } else {
+                                    let t = self.ask_text.trim().to_string();
+                                    // 系统输入法正在组字时发送键也不生效，别把半截拼音发出去。
+                                    if !t.is_empty()
+                                        && !self.thinking
+                                        && !self.input_offline()
+                                        && !self.ask_pending_pinyin()
+                                    {
+                                        action = Some(kit::ChatAction::Send(t));
+                                    }
                                 }
                             }
                             // 收起键：键盘滑回去，输入框跟着落到底部。
@@ -2360,6 +2532,10 @@ impl eframe::App for VisitorApp {
                             AskKey::Lang => {
                                 self.cn_phase = self.cn_phase.toggled();
                                 self.cn_candidates.clear();
+                                self.cn_composing = false;
+                                self.cn_has_prev = false;
+                                self.cn_has_next = false;
+                                self.cn.clear_synced();
                                 // 切回英文时把还没上屏的拼音留在输入框里，游客能看见、
                                 // 能退格；这里不替他删（删不删是游客自己的事）。
                             }
@@ -2443,6 +2619,7 @@ impl eframe::App for VisitorApp {
                         if !self.ime_block_submit
                             && resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !self.ask_pending_pinyin()
                         {
                             let t = self.ask_text.trim().to_string();
                             if !t.is_empty() && can_ask {
