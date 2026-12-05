@@ -282,8 +282,6 @@ struct VisitorApp {
     exit_cursor: usize,
     /// 密码输入框这一帧的 egui id：键盘改完文本把光标写回去。
     exit_te_id: Option<egui::Id>,
-    /// 密码框这一帧的屏幕矩形（自绘键盘贴着它下面画）。
-    exit_te_rect: Option<egui::Rect>,
     exit_msg: String,
     exit_busy: bool,
     /// 鼠标退出密码门：连续错误计数与 30 秒冷却（纯规则在 `sanguai_visitor::kiosk`）。
@@ -590,7 +588,6 @@ impl VisitorApp {
             exit_pwd: String::new(),
             exit_cursor: 0,
             exit_te_id: None,
-            exit_te_rect: None,
             exit_msg: String::new(),
             exit_busy: false,
             exit_gate: Gate::new(),
@@ -2122,7 +2119,6 @@ impl VisitorApp {
                     self.exit_pwd.clear();
                     self.exit_cursor = 0;
                     self.exit_te_id = None;
-                    self.exit_te_rect = None;
                     self.exit_msg.clear();
                     self.vk_shift = false;
                     self.vk_sym = false;
@@ -2727,7 +2723,6 @@ impl VisitorApp {
                             .show(ui);
                         let resp = out.response;
                         self.exit_te_id = Some(resp.id);
-                        self.exit_te_rect = Some(resp.rect);
                         // 游客用实体键盘/系统软键盘移动光标后，自绘键盘要跟着在光标处编辑。
                         if let Some(r) = out.cursor_range {
                             self.exit_cursor = r
