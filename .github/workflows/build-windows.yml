@@ -250,6 +250,25 @@ jobs:
           }
           Write-Host "自绘拼音输入法纯逻辑单测通过：$n 个"
 
+      # 系统输入法的「组字中不许发送」闸门：纯状态机在 visitor/src/ime_guard.rs，
+      # 与界面共用（main.rs / tests/ime_input.rs 都调它）。
+      - name: "Unit tests (visitor IME composition submit guard)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --lib ime_guard -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "输入法组字闸门单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 5) { throw "组字闸门单测只跑了 $n 个，少于预期的 5 个" }
+          foreach ($need in @("preedit_marks_composing_and_blocks_submit", "commit_ends_composition_and_next_idle_frame_allows_send", "enter_during_composition_never_sends", "commit_in_the_same_frame_as_enter_still_blocks")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "输入法组字闸门单测通过：$n 个"
+
       # Windows 原生输入法：这里不装 IME，而是把 winit 转给 egui 的那串
       # `egui::Event::Ime(Preedit/Commit)` 原样喂进 `TextEdit`，验证 egui 的真实行为：
       # 组字时 preedit 渲染成光标处的高亮选区、Commit 插在光标不在末尾、
