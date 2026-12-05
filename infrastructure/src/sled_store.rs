@@ -268,7 +268,7 @@ impl ShopRepository for SledPlatformStore {
 
 impl ConsultationRepository for SledPlatformStore {
     fn record(&self, mut rec: ConsultationRecord) {
-        let at_ms = rec.at_ms.unwrap_or_else(Self::now_ms);
+        let at_ms = rec.at_ms.unwrap_or_else(sanguai_domain::now_ms);
         let day = rec
             .day
             .clone()
