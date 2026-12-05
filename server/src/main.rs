@@ -21,10 +21,12 @@ use sanguai_infrastructure::platform_admin::{
     RoutingConfig,
 };
 use sanguai_infrastructure::sled_store::SledPlatformStore;
-use sanguai_infrastructure::support::{BillingStore, MerchantStore, SupportStore};
+use sanguai_infrastructure::support::{
+    Accounts, BillingStore, HandoffQueue, MerchantStore, SupportStore,
+};
 use sanguai_infrastructure::telemetry;
 use sanguai_infrastructure::telemetry::event::*;
-use sanguai_infrastructure::{applog, db_path};
+use sanguai_infrastructure::{applog, data_path};
 use sanguai_ui as kit;
 use std::sync::Arc;
 
@@ -33,11 +35,11 @@ fn build_services() -> (
     Arc<SledPlatformStore>,
     Arc<sanguai_infrastructure::platform_admin::PlatformAdmin>,
 ) {
-    let store = SledPlatformStore::open(db_path("sanguai_db"));
+    let store = SledPlatformStore::open(data_path("sanguai_db"));
     let config: Arc<dyn ConfigRepository> = store.clone();
     // 后台配置独立一个库：与业务库分开，坏了一个不影响另一个。
     let admin = sanguai_infrastructure::platform_admin::PlatformAdmin::open(
-        db_path("sanguai_admin_db"),
+        data_path("sanguai_admin_db"),
         None,
     );
     // 旁路挂接：应用层仍然只认 AiGateway::complete，这里在调用时实时读后台配置
@@ -60,16 +62,23 @@ fn build_services() -> (
     (services, store, admin)
 }
 
-/// 计费 / 客服 / 商家上下文：界面与 HTTP 用**同一份**（后台改额度，商家下一次轮询就能拉到）。
-fn build_stores() -> (
+/// 计费 / 客服 / 商家 / 工单队列：界面与 HTTP 用**同一份**（后台改额度，商家下一次轮询就能拉到）。
+///
+/// 四者都挂在平台业务库（`data/sanguai_db`）上：sled 同一路径只能打开一次，
+/// 所以共用 `SledPlatformStore` 已打开的句柄，启动时从库里回灌，写成功即落盘。
+fn build_stores(
+    db: sled::Db,
+) -> (
     Arc<SupportStore>,
     Arc<BillingStore>,
     Arc<MerchantStore>,
+    Arc<HandoffQueue>,
 ) {
     (
-        Arc::new(SupportStore::demo()),
-        Arc::new(BillingStore::demo()),
-        Arc::new(MerchantStore::demo()),
+        Arc::new(SupportStore::open_db(db.clone(), Accounts::demo())),
+        Arc::new(BillingStore::open_db(db.clone())),
+        Arc::new(MerchantStore::open_db(db.clone())),
+        Arc::new(HandoffQueue::open_db(db)),
     )
 }
 
@@ -97,9 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         site: "server".to_string(),
     }));
     let (services, store, admin) = build_services();
-    let (support, billing, merchant) = build_stores();
+    let (support, billing, merchant, handoffs) = build_stores(store.db().clone());
     // 全链路追踪：HTTP 接口与后台界面共用同一个实例（同一份目录 / 同一批文件）。
-    let traces = sanguai_infrastructure::trace::TraceStore::open(admin.traces());
+    // 后台没配目录时，默认落到数据根目录下的 `data/traces/`，与其它库同处一地。
+    let mut trace_cfg = admin.traces();
+    if trace_cfg.dir.trim().is_empty() {
+        trace_cfg.dir = data_path("traces").to_string_lossy().to_string();
+    }
+    let traces = sanguai_infrastructure::trace::TraceStore::open(trace_cfg);
 
     // 保留策略的定时清理：启动先跑一轮（`TraceStore::open` 已跑过），之后按
     // `prune_every_hours` 周期跑（默认 24 小时）。失败只记一条 warning，绝不影响主进程。
@@ -139,13 +153,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let headless = std::env::args().any(|a| a == "--headless")
         || std::env::var("SANGUAI_HEADLESS").map(|v| v == "1").unwrap_or(false);
     // 停机收尾钩子：SIGTERM / SIGINT 触发优雅停机后，由 store 显式 flush 数据库。
+    // 客服 / 计费 / 商家 / 工单与平台库共用同一个 sled 句柄，flush 一次即全部落盘。
     let shutdown_hook: Arc<dyn sanguai_infrastructure::http_server::ShutdownHook> = store.clone();
     if headless {
         applog::info("启动", "无窗口模式（--headless / SANGUAI_HEADLESS=1）：只跑 API");
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(sanguai_infrastructure::http_server::serve_with_shutdown_hook_router(
-            sanguai_infrastructure::http_server::router_with_stores_admin_traces(
-                services, support, billing, merchant, admin, traces,
+            sanguai_infrastructure::http_server::router_full(
+                services, support, billing, merchant, handoffs, admin, traces,
             ),
             &addr,
             shutdown_hook,
@@ -165,6 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let support = support.clone();
         let billing = billing.clone();
         let merchant = merchant.clone();
+        let handoffs = handoffs.clone();
         let traces = traces.clone();
         applog::info("启动", "API 服务在后台线程启动，管理窗口在主线程");
         let api_addr = addr.clone();
@@ -173,8 +189,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rt = tokio::runtime::Runtime::new().expect("tokio 运行时");
             if let Err(e) = rt.block_on(
                 sanguai_infrastructure::http_server::serve_with_shutdown_hook_router(
-                    sanguai_infrastructure::http_server::router_with_stores_admin_traces(
-                        services, support, billing, merchant, admin, traces,
+                    sanguai_infrastructure::http_server::router_full(
+                        services, support, billing, merchant, handoffs, admin, traces,
                     ),
                     &api_addr,
                     shutdown_hook,

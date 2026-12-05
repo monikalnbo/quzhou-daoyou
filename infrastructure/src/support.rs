@@ -9,12 +9,17 @@
 //! * 客服掉线 / 接单超时：`reap_offline` 把 `human` 且客服不在线的会话退回
 //!   `waiting_human`（不卡死）。演示里还提供显式接口主动触发。
 //!
-//! 存储是内存（演示口径）；接口形状与落库无关，后续换 sled 只换实现。
+//! 存储：默认内存（演示 / 单测）；服务端通过 [`SupportStore::open_db`] 接上
+//! 已有的 sled 库后，账号、token、会话状态机、回复、额度、订单、商家选择与
+//! 工单队列全部落盘——**每次写操作在返回成功前同步写库并 flush**，
+//! 重启后从同一个库回灌，客户端拿到成功即代表数据可读。
 
 use crate::api_contract::{
-    code, ApiError, OrderState, OrderView, PlanView, QuotaView, SessionState, SupportLoginRequest,
-    SupportLoginResponse, SupportPendingItem, SupportReplyResponse, SupportSessionView,
+    code, ApiError, HandoffTicket, OrderState, OrderView, PlanView, QuotaView, SessionState,
+    SupportLoginRequest, SupportLoginResponse, SupportPendingItem, SupportReplyResponse,
+    SupportSessionView,
 };
+use crate::{db_put_json, db_get_json};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -110,7 +115,7 @@ pub const DEMO_SUPPORT_USER: &str = "kefu";
 /// 演示密码。仅在文档与演示启动脚本里出现；上线前必须改成真实账号体系。
 pub const DEMO_SUPPORT_PASSWORD: &str = "sanxiao123";
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Account {
     username: String,
     display_name: String,
@@ -202,6 +207,7 @@ pub struct AccountView {
 
 /// 一条人工会话（内存态）。
 #[derive(Clone)]
+#[derive(Serialize, Deserialize)]
 struct SupportSession {
     session_id: String,
     state: SessionState,
@@ -245,10 +251,15 @@ fn illegal(from: SessionState, to: SessionState) -> ApiError {
     SessionState::illegal(from, to)
 }
 
-/// 客服上下文的内存存储。
+/// 客服上下文存储。
+///
+/// * `db: None` —— 纯内存（演示 / 单测）。
+/// * `db: Some(..)` —— 与服务端同一个 sled 库；**所有写操作在返回成功前落库并 flush**，
+///   启动时从库里回灌 token / 会话 / 回复（账号表本身是启动时从库读的，见 [`Self::open_db`]）。
 pub struct SupportStore {
     accounts: Accounts,
     inner: Mutex<SupportInner>,
+    db: Option<sled::Db>,
 }
 
 struct SupportInner {
@@ -261,6 +272,14 @@ struct SupportInner {
     /// session_id 的插入顺序（待接待排序稳定用）。
     order: Vec<String>,
 }
+
+/// 客服存储的键前缀（与服务端平台库共用一个 sled 库，按前缀分区）。
+pub const K_ACCOUNT: &str = "svc_acct:";
+/// token 签发记录：`svc_issued:<token>` → `(用户名, 签发时刻)`。
+pub const K_ISSUED: &str = "svc_issued:";
+pub const K_SESSION: &str = "svc_sess:";
+/// 会话插入顺序（一个 JSON 数组，待接待排序稳定用）。
+pub const K_ORDER: &str = "svc_order";
 
 /// token 有效期（演示口径 12 小时）。
 pub const TOKEN_TTL_MS: i64 = 12 * 60 * 60 * 1000;
@@ -302,6 +321,7 @@ impl SupportStore {
                 sessions: HashMap::new(),
                 order: Vec::new(),
             }),
+            db: None,
         }
     }
 
@@ -309,10 +329,112 @@ impl SupportStore {
         Self::new(Accounts::demo())
     }
 
+    /// 接上服务端平台库：账号、token、会话从库里回灌；写操作同步落库。
+    ///
+    /// 账号表：库里没有 `svc_acct:*` 时，把传进来的 `seed`（演示账号）**写进去**
+    /// 作为基线，以后改号 / 加号都改库，不靠代码里写死。
+    pub fn open_db(db: sled::Db, seed: Accounts) -> Self {
+        let mut stored: Vec<Account> = Vec::new();
+        for item in db.scan_prefix(K_ACCOUNT) {
+            let Ok((_, v)) = item else { continue };
+            if let Ok(a) = serde_json::from_slice::<Account>(&v) {
+                stored.push(a);
+            }
+        }
+        let accounts = if stored.is_empty() {
+            for item in seed.by_name.values() {
+                db_put_json(&db, &format!("{K_ACCOUNT}{}", item.username), item);
+            }
+            seed
+        } else {
+            Accounts::from_hashes(stored.into_iter().map(|a| {
+                (a.username, a.display_name, a.password_hash)
+            }))
+        };
+
+        let mut inner = SupportInner {
+            tokens: HashMap::new(),
+            token_issued: HashMap::new(),
+            sessions: HashMap::new(),
+            order: Vec::new(),
+        };
+        for item in db.scan_prefix(K_ISSUED) {
+            let Ok((k, v)) = item else { continue };
+            let Ok(key) = std::str::from_utf8(&k) else {
+                continue;
+            };
+            let Ok((user, ts)) = serde_json::from_slice::<(String, i64)>(&v) else {
+                continue;
+            };
+            let token = key.trim_start_matches(K_ISSUED).to_string();
+            inner.tokens.insert(token.clone(), user);
+            inner.token_issued.insert(token, ts);
+        }
+        for item in db.scan_prefix(K_SESSION) {
+            let Ok((_, v)) = item else { continue };
+            if let Ok(s) = serde_json::from_slice::<SupportSession>(&v) {
+                inner.sessions.insert(s.session_id.clone(), s);
+            }
+        }
+        inner.order = db_get_json::<Vec<String>>(&db, K_ORDER).unwrap_or_default();
+        let _ = db.flush();
+
+        let account_count = accounts.by_name.len();
+        let token_count = inner.tokens.len();
+        let session_count = inner.sessions.len();
+        crate::applog::info(
+            "存储",
+            format!(
+                "客服状态已从库回灌：账号 {account_count} 个 / 登录 token {token_count} 个 / 会话 {session_count} 条"
+            ),
+        );
+        Self {
+            accounts,
+            inner: Mutex::new(inner),
+            db: Some(db),
+        }
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, SupportInner>, ApiError> {
         self.inner
             .lock()
             .map_err(|_| ApiError::internal("客服存储锁失败"))
+    }
+
+    /// 写库并等待落盘（`db: None` 时什么都不做）。
+    ///
+    /// 所有改动状态的路径都按「改内存 → 写库 → flush → 返回成功」执行，
+    /// 保证接口成功返回时数据已经能扛住进程重启。
+    fn persist(&self, key: &str, val: &impl Serialize) -> Result<(), ApiError> {
+        // 先序列化再写：`db.insert` 的错误要能原样报给调用方，
+        // 不能用吞错的 `db_put_json`（它只适合「尽力而为」的场景）。
+        let bytes = serde_json::to_vec(val)
+            .map_err(|e| ApiError::internal(format!("客服状态序列化失败：{e}")))?;
+        if let Some(db) = &self.db {
+            db.insert(key, bytes)
+                .map_err(|e| ApiError::internal(format!("客服状态落盘失败：{e}")))?;
+            db.flush()
+                .map_err(|e| ApiError::internal(format!("客服状态落盘失败：{e}")))?;
+        }
+        Ok(())
+    }
+
+    fn persist_remove(&self, key: &str) -> Result<(), ApiError> {
+        if let Some(db) = &self.db {
+            db.remove(key)
+                .map_err(|e| ApiError::internal(format!("客服状态落盘失败：{e}")))?;
+            db.flush()
+                .map_err(|e| ApiError::internal(format!("客服状态落盘失败：{e}")))?;
+        }
+        Ok(())
+    }
+
+    fn persist_session(&self, s: &SupportSession) -> Result<(), ApiError> {
+        self.persist(&format!("{K_SESSION}{}", s.session_id), s)
+    }
+
+    fn persist_order(&self, order: &[String]) -> Result<(), ApiError> {
+        self.persist(K_ORDER, &order.to_vec())
     }
 
     // ---------- 登录 / token ----------
@@ -324,6 +446,10 @@ impl SupportStore {
             let mut g = self.lock()?;
             g.tokens.insert(token.clone(), acct.username.clone());
             g.token_issued.insert(token.clone(), now_ms());
+            self.persist(
+                &format!("{K_ISSUED}{token}"),
+                &(acct.username.clone(), now_ms()),
+            )?;
         }
         // 日志里只记用户名，绝不带 token 与密码。
         crate::applog::info("客服", format!("登录成功：{}", acct.username));
@@ -354,6 +480,7 @@ impl SupportStore {
         if now_ms().saturating_sub(issued) > TOKEN_TTL_MS {
             g.tokens.remove(token);
             g.token_issued.remove(token);
+            let _ = self.persist_remove(&format!("{K_ISSUED}{token}"));
             return Err(ApiError::unauthorized(
                 code::SUPPORT_TOKEN_INVALID,
                 "客服登录已过期，请重新登录",
@@ -366,6 +493,7 @@ impl SupportStore {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(u) = g.tokens.remove(token) {
                 g.token_issued.remove(token);
+                let _ = self.persist_remove(&format!("{K_ISSUED}{token}"));
                 crate::applog::info("客服", format!("登出：{u}"));
             }
         }
@@ -440,11 +568,12 @@ impl SupportStore {
                 replies: Vec::new(),
                 _visitor_messages: Vec::new(),
             };
-            g.order.push(session_id.to_string());
             g.sessions.insert(session_id.to_string(), s);
         }
+        // 同时借两个字段：会话本体与排队顺序（否则 `order` 与 `sessions` 会打架）。
+        let SupportInner { sessions, order, .. } = &mut *g;
         {
-            let s = g.sessions.get_mut(session_id).expect("刚插入的会话一定在");
+            let s = sessions.get_mut(session_id).expect("刚插入的会话一定在");
             if !shop_id.trim().is_empty() {
                 s.shop_id = shop_id.to_string();
             }
@@ -461,6 +590,15 @@ impl SupportStore {
             s.assigned_to = None;
             s.queued_ms = queued_ms;
             s.updated_ms = now;
+            if !order.iter().any(|o| o == session_id) {
+                order.push(session_id.to_string());
+            }
+        }
+        {
+            let snapshot = sessions.get(session_id).expect("刚迁移的会话一定在").clone();
+            let order_snapshot = order.clone();
+            self.persist_session(&snapshot)?;
+            self.persist_order(&order_snapshot)?;
         }
         let view = g
             .sessions
@@ -488,6 +626,8 @@ impl SupportStore {
                 s.last_message_summary = summary_of(summary);
                 s.last_activity_ms = now_ms();
                 s.updated_ms = now_ms();
+                let snapshot = s.clone();
+                let _ = self.persist_session(&snapshot);
             }
         }
     }
@@ -562,7 +702,10 @@ impl SupportStore {
         s.claimed_ms = now;
         s.last_activity_ms = now;
         s.updated_ms = now;
-        Ok(s.view())
+        let snapshot = s.clone();
+        let view = snapshot.view();
+        self.persist_session(&snapshot)?;
+        Ok(view)
     }
 
     /// 客服自己结束会话：`human → closed`（必须是自己接的单）。
@@ -585,7 +728,10 @@ impl SupportStore {
         s.state = SessionState::Closed;
         s.assigned_to = None;
         s.updated_ms = now;
-        Ok(s.view())
+        let snapshot = s.clone();
+        let view = snapshot.view();
+        self.persist_session(&snapshot)?;
+        Ok(view)
     }
 
     /// 访客主动结束 / 取消排队：任意未结束状态 → closed。
@@ -602,7 +748,10 @@ impl SupportStore {
         s.state = SessionState::Closed;
         s.assigned_to = None;
         s.updated_ms = now;
-        Ok(s.view())
+        let snapshot = s.clone();
+        let view = snapshot.view();
+        self.persist_session(&snapshot)?;
+        Ok(view)
     }
 
     // ---------- 客服回复 ----------
@@ -648,6 +797,8 @@ impl SupportStore {
         s.replies.push(reply.clone());
         s.last_activity_ms = now;
         s.updated_ms = now;
+        let snapshot = s.clone();
+        self.persist_session(&snapshot)?;
         Ok(reply)
     }
 
@@ -747,6 +898,7 @@ impl SupportStore {
             *entry = *entry || ok;
         }
         let mut reaped = Vec::new();
+        let mut snapshots = Vec::new();
         for s in g.sessions.values_mut() {
             if s.state != SessionState::Human {
                 continue;
@@ -762,9 +914,13 @@ impl SupportStore {
                 s.queued_ms = now;
                 s.updated_ms = now;
                 reaped.push(s.session_id.clone());
+                snapshots.push(s.clone());
             }
         }
         drop(g);
+        for snap in &snapshots {
+            let _ = self.persist_session(snap);
+        }
         for id in &reaped {
             crate::applog::info("客服", format!("会话 {id} 超过接单时限或客服离线，自动退回待接待队列"));
         }
@@ -830,7 +986,7 @@ struct BillingInner {
 /// 请求没带店铺时统一用它归账（与记录落库时的空串口径一致）。
 pub const UNBOUND_SHOP: &str = "";
 
-#[derive(Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Order {
     order_id: String,
     plan_id: String,
@@ -872,7 +1028,14 @@ pub struct BillingStore {
     /// 套餐表（后台可改总量 / 名称，用锁保护）。
     plans: Mutex<Vec<Plan>>,
     inner: Mutex<BillingInner>,
+    /// `Some` 时所有改动同步落库（与客服状态同一个 sled 库）。
+    db: Option<sled::Db>,
 }
+
+/// 计费存储的键前缀。
+pub const K_BILL_STATE: &str = "bill_state";
+pub const K_BILL_PLANS: &str = "bill_plans";
+pub const K_BILL_ORDER: &str = "bill_order:";
 
 impl BillingStore {
     pub fn new(plans: Vec<Plan>) -> Self {
@@ -884,11 +1047,80 @@ impl BillingStore {
                 orders: HashMap::new(),
                 order_seq: 0,
             }),
+            db: None,
         }
     }
 
     pub fn demo() -> Self {
         Self::new(default_plans())
+    }
+
+    /// 接上服务端平台库：套餐 / 已用额度 / 订单 / 序号从库里回灌。
+    ///
+    /// 库里没有套餐表时，把内置套餐（free / pro）写进去作基线。
+    pub fn open_db(db: sled::Db) -> Self {
+        let plans: Vec<Plan> = db_get_json(&db, K_BILL_PLANS).unwrap_or_else(|| {
+            let p = default_plans();
+            db_put_json(&db, K_BILL_PLANS, &p);
+            p
+        });
+        let mut inner = BillingInner {
+            plan_id: "free".to_string(),
+            used_by_shop: HashMap::new(),
+            orders: HashMap::new(),
+            order_seq: 0,
+        };
+        if let Some((plan_id, used, seq)) =
+            db_get_json::<(String, HashMap<String, u64>, u64)>(&db, K_BILL_STATE)
+        {
+            inner.plan_id = plan_id;
+            inner.used_by_shop = used;
+            inner.order_seq = seq;
+        }
+        for item in db.scan_prefix(K_BILL_ORDER) {
+            let Ok((_, v)) = item else { continue };
+            if let Ok(o) = serde_json::from_slice::<Order>(&v) {
+                inner.orders.insert(o.order_id.clone(), o);
+            }
+        }
+        let _ = db.flush();
+        crate::applog::info(
+            "存储",
+            format!(
+                "计费状态已从库回灌：套餐 {} 个 / 有额度的店 {} 家 / 订单 {} 笔",
+                plans.len(),
+                inner.used_by_shop.len(),
+                inner.orders.len()
+            ),
+        );
+        Self {
+            plans: Mutex::new(plans),
+            inner: Mutex::new(inner),
+            db: Some(db),
+        }
+    }
+
+    /// 同步落盘（`db: None` 时什么都不做）。
+    fn persist(&self, key: &str, val: &impl Serialize) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(val)
+            .map_err(|e| ApiError::internal(format!("计费状态序列化失败：{e}")))?;
+        if let Some(db) = &self.db {
+            db.insert(key, bytes)
+                .map_err(|e| ApiError::internal(format!("计费状态落盘失败：{e}")))?;
+            db.flush()
+                .map_err(|e| ApiError::internal(format!("计费状态落盘失败：{e}")))?;
+        }
+        Ok(())
+    }
+
+    /// 把「当前套餐 + 各店已用 + 订单序号」整体写库。
+    ///
+    /// 三样数据在业务上是一体的（换套餐会清空已用），一起写避免半新半旧。
+    fn persist_state(&self, g: &BillingInner) -> Result<(), ApiError> {
+        self.persist(
+            K_BILL_STATE,
+            &(g.plan_id.clone(), g.used_by_shop.clone(), g.order_seq),
+        )
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, BillingInner>, ApiError> {
@@ -950,7 +1182,9 @@ impl BillingStore {
             .find(|p| p.plan_id == plan_id)
             .ok_or_else(|| ApiError::bad_request(code::PLAN_UNKNOWN, format!("套餐不存在：{plan_id}")))?;
         p.quota_total = quota_total as u64;
-        Ok(())
+        let snapshot = g.clone();
+        drop(g);
+        self.persist(K_BILL_PLANS, &snapshot)
     }
 
     /// 后台改套餐名 / 价格（总量走 [`Self::set_plan_quota`]）。
@@ -971,7 +1205,9 @@ impl BillingStore {
             }
             p.price_cents = v;
         }
-        Ok(())
+        let snapshot = g.clone();
+        drop(g);
+        self.persist(K_BILL_PLANS, &snapshot)
     }
 
     /// 当前套餐 + **这家店**的额度（每店各算各的）。
@@ -1039,6 +1275,7 @@ impl BillingStore {
         }
         let now_used = used + 1;
         g.used_by_shop.insert(shop_key(shop_id), now_used);
+        self.persist_state(&g)?;
         Ok(QuotaView {
             plan_id: p.plan_id,
             quota_total: p.quota_total,
@@ -1051,7 +1288,7 @@ impl BillingStore {
     pub fn set_quota_used(&self, shop_id: &str, used: u64) -> Result<(), ApiError> {
         let mut g = self.lock()?;
         g.used_by_shop.insert(shop_key(shop_id), used);
-        Ok(())
+        self.persist_state(&g)
     }
 
     /// 所有有记录的店各用了多少（后台展示用；空串键代表未绑定店铺）。
@@ -1107,7 +1344,9 @@ impl BillingStore {
             credited: false,
         };
         let view = order.view();
+        self.persist(&format!("{K_BILL_ORDER}{order_id}"), &order)?;
         g.orders.insert(order_id, order);
+        self.persist_state(&g)?;
         Ok(view)
     }
 
@@ -1153,10 +1392,16 @@ impl BillingStore {
                 // 先算 view 再改字段，否则会报 E0499（run 47122922192 实测）。
                 let view = order.view();
                 let next_plan = order.plan_id.clone();
+                let snapshot = order.clone();
                 // 升级到订单里的套餐（额度重置语义：换套餐即按新套餐上限重新计）。
                 // 套餐是全平台级的，所以这里所有店铺的已用一起归零。
                 g.plan_id = next_plan;
                 g.used_by_shop.clear();
+                self.persist(
+                    &format!("{K_BILL_ORDER}{}", snapshot.order_id),
+                    &snapshot,
+                )?;
+                self.persist_state(&g)?;
                 return Ok((view, true));
             }
             other => {
@@ -1200,7 +1445,10 @@ impl BillingStore {
         }
         order.status = OrderState::Cancelled;
         order.refunded_ms = Some(now); // 不做退款，只记时间戳便于演示观察
-        Ok(order.view())
+        let snapshot = order.clone();
+        let view = snapshot.view();
+        self.persist(&format!("{K_BILL_ORDER}{}", snapshot.order_id), &snapshot)?;
+        Ok(view)
     }
 
     /// 切换套餐（演示）：换套餐会清空所有店铺的已用额度（套餐是全平台级的）。
@@ -1212,6 +1460,7 @@ impl BillingStore {
         let mut g = self.lock()?;
         g.plan_id = plan.plan_id.clone();
         g.used_by_shop.clear();
+        self.persist_state(&g)?;
         Ok(PlanView {
             plan_id: plan.plan_id,
             name: plan.name,
@@ -1233,10 +1482,15 @@ impl BillingStore {
 // * 会话本身仍落在 `SupportStore`（复用同一套状态机与回复序号），
 //   商家用自己的「本店会话键」直接驱动 `bot → waiting_human → human → closed`。
 
-/// 商家上下文的内存存储（演示口径；不落库，不改既有仓储）。
+/// 商家上下文存储：默认内存，服务端用 [`Self::open_db`] 接上 sled 后落盘。
 pub struct MerchantStore {
     inner: Mutex<MerchantInner>,
+    db: Option<sled::Db>,
 }
+
+/// 商家上下文键前缀。
+pub const K_MCH_MONSTER: &str = "mch_monster:";
+pub const K_MCH_SESSION: &str = "mch_session:";
 
 struct MerchantInner {
     /// shop_id → 选中的小妖 id
@@ -1252,11 +1506,67 @@ impl MerchantStore {
                 monsters: HashMap::new(),
                 active_session: HashMap::new(),
             }),
+            db: None,
         }
     }
 
     pub fn demo() -> Self {
         Self::new()
+    }
+
+    /// 接上服务端平台库：本店小妖选择 / 活动会话键从库里回灌。
+    pub fn open_db(db: sled::Db) -> Self {
+        let mut inner = MerchantInner {
+            monsters: HashMap::new(),
+            active_session: HashMap::new(),
+        };
+        for item in db.scan_prefix(K_MCH_MONSTER) {
+            let Ok((k, _)) = item else { continue };
+            let Ok(key) = std::str::from_utf8(&k) else {
+                continue;
+            };
+            if let Some(v) = db_get_json::<String>(&db, key) {
+                inner
+                    .monsters
+                    .insert(key.trim_start_matches(K_MCH_MONSTER).to_string(), v);
+            }
+        }
+        for item in db.scan_prefix(K_MCH_SESSION) {
+            let Ok((k, _)) = item else { continue };
+            let Ok(key) = std::str::from_utf8(&k) else {
+                continue;
+            };
+            if let Some(v) = db_get_json::<String>(&db, key) {
+                inner
+                    .active_session
+                    .insert(key.trim_start_matches(K_MCH_SESSION).to_string(), v);
+            }
+        }
+        let _ = db.flush();
+        crate::applog::info(
+            "存储",
+            format!(
+                "商家状态已从库回灌：店铺小妖选择 {} 家 / 活动会话 {} 家",
+                inner.monsters.len(),
+                inner.active_session.len()
+            ),
+        );
+        Self {
+            inner: Mutex::new(inner),
+            db: Some(db),
+        }
+    }
+
+    fn persist(&self, key: &str, val: &impl Serialize) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(val)
+            .map_err(|e| ApiError::internal(format!("商家状态序列化失败：{e}")))?;
+        if let Some(db) = &self.db {
+            db.insert(key, bytes)
+                .map_err(|e| ApiError::internal(format!("商家状态落盘失败：{e}")))?;
+            db.flush()
+                .map_err(|e| ApiError::internal(format!("商家状态落盘失败：{e}")))?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, MerchantInner>, ApiError> {
@@ -1278,7 +1588,10 @@ impl MerchantStore {
         let mut g = self.lock()?;
         g.monsters
             .insert(shop_id.to_string(), monster.to_string());
-        Ok(())
+        self.persist(
+            &format!("{K_MCH_MONSTER}{shop_id}"),
+            &monster.to_string(),
+        )
     }
 
     /// 本店当前转人工的会话键（没有返回 `None`）。
@@ -1294,11 +1607,111 @@ impl MerchantStore {
         let mut g = self.lock()?;
         g.active_session
             .insert(shop_id.to_string(), session_id.to_string());
-        Ok(())
+        self.persist(
+            &format!("{K_MCH_SESSION}{shop_id}"),
+            &session_id.to_string(),
+        )
     }
 }
 
 impl Default for MerchantStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ================= 转人工工单队列 =================
+
+/// 转人工工单队列：默认内存，服务端用 [`Self::open_db`] 接上 sled 后落盘。
+///
+/// 一个 JSON 数组存全部工单（最多 [`HANDOFF_CAP`] 条），先进先出。
+pub struct HandoffQueue {
+    inner: Mutex<Vec<HandoffTicket>>,
+    db: Option<sled::Db>,
+}
+
+/// 队列上限：与原先内存版的 500 条口径一致。
+pub const HANDOFF_CAP: usize = 500;
+/// 工单队列的键。
+pub const K_HANDOFFS: &str = "ho_tickets";
+
+impl HandoffQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Vec::new()),
+            db: None,
+        }
+    }
+
+    /// 接上服务端平台库：已有工单从库里回灌。
+    pub fn open_db(db: sled::Db) -> Self {
+        let tickets = db_get_json::<Vec<HandoffTicket>>(&db, K_HANDOFFS).unwrap_or_default();
+        crate::applog::info("存储", format!("工单队列已从库回灌：{} 条", tickets.len()));
+        Self {
+            inner: Mutex::new(tickets),
+            db: Some(db),
+        }
+    }
+
+    fn persist(&self, tickets: &[HandoffTicket]) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(&tickets.to_vec())
+            .map_err(|e| ApiError::internal(format!("工单队列序列化失败：{e}")))?;
+        if let Some(db) = &self.db {
+            db.insert(K_HANDOFFS, bytes)
+                .map_err(|e| ApiError::internal(format!("工单队列落盘失败：{e}")))?;
+            db.flush()
+                .map_err(|e| ApiError::internal(format!("工单队列落盘失败：{e}")))?;
+        }
+        Ok(())
+    }
+
+    /// 新工单入队（超过上限丢最旧的），返回入库后的快照。
+    pub fn push(&self, ticket: HandoffTicket) -> Result<Vec<HandoffTicket>, ApiError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| ApiError::internal("工单队列锁失败"))?;
+        g.push(ticket);
+        if g.len() > HANDOFF_CAP {
+            g.remove(0);
+        }
+        self.persist(&g)?;
+        Ok(g.clone())
+    }
+
+    /// 按店铺过滤列出工单（`None` 列出全部）。
+    pub fn list(&self, shop_id: Option<&str>) -> Vec<HandoffTicket> {
+        self.inner
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|t| shop_id.map(|s| s == t.shop_id).unwrap_or(true))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 接单：把工单状态改成 accepted 并落库。找不到 → 404。
+    pub fn accept(&self, ticket_id: &str) -> Result<HandoffTicket, ApiError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| ApiError::internal("工单队列锁失败"))?;
+        let t = g
+            .iter_mut()
+            .find(|t| t.ticket_id == ticket_id)
+            .ok_or_else(|| {
+                ApiError::not_found(code::NOT_FOUND, format!("工单不存在：{ticket_id}"))
+            })?;
+        t.status = "accepted".to_string();
+        let out = t.clone();
+        self.persist(&g)?;
+        Ok(out)
+    }
+}
+
+impl Default for HandoffQueue {
     fn default() -> Self {
         Self::new()
     }
@@ -1586,5 +1999,117 @@ mod tests {
         assert_eq!(o.code, code::ORDER_AMOUNT_INVALID);
         let o = b.create_order("pro", None).unwrap();
         assert_eq!(b.mock_fail(&o.order_id).unwrap().status, "pending");
+    }
+
+    // ---------- 落库：关库再用同一文件打开，状态必须回灌 ----------
+
+    fn temp_db(tag: &str) -> (sled::Db, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "sanguai-support-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        (sled::open(&dir).expect("打开临时 sled 库失败"), dir)
+    }
+
+    #[test]
+    fn support_store_reopens_with_login_token_and_session_state() {
+        let (db, dir) = temp_db("reopen");
+        let token;
+        {
+            let s = SupportStore::open_db(db.clone(), Accounts::demo());
+            let login = s
+                .login(&SupportLoginRequest {
+                    username: DEMO_SUPPORT_USER.to_string(),
+                    password: DEMO_SUPPORT_PASSWORD.to_string(),
+                })
+                .expect("登录失败");
+            token = login.token.clone();
+            s.request_human_at("sess-unit-1", "shop-u", "pseudo", "要人工", now_ms())
+                .expect("转人工失败");
+            s.claim("sess-unit-1", DEMO_SUPPORT_USER).expect("接单失败");
+        }
+        db.flush().unwrap();
+        drop(db);
+
+        // 同一个路径重新打开 = 模拟进程重启（sled 同一路径不能同时开两次，所以先 drop）。
+        let db2 = sled::open(&dir).expect("重新打开 sled 库失败");
+        let again = SupportStore::open_db(db2, Accounts::demo());
+        let mine = again.my_sessions(DEMO_SUPPORT_USER).expect("重启后读不到我的会话");
+        assert_eq!(mine.len(), 1, "重启后会话数不对：{mine:?}");
+        assert_eq!(mine[0].session_id, "sess-unit-1");
+        assert_eq!(mine[0].state, "human", "重启后会话状态丢了");
+        assert_eq!(mine[0].assigned_to.as_deref(), Some(DEMO_SUPPORT_USER));
+        // 原 token 在内存里已清空，但库里还在，重新登录不是必须的：
+        assert_eq!(
+            again.verify_token(&token).expect("重启后原客服 token 应仍然有效"),
+            DEMO_SUPPORT_USER
+        );
+        again.logout(&token);
+        assert!(again.verify_token(&token).is_err(), "登出后 token 应失效");
+    }
+
+    #[test]
+    fn billing_store_reopens_with_per_shop_quota_and_orders() {
+        let (db, dir) = temp_db("billing-reopen");
+        let order_id;
+        {
+            let b = BillingStore::open_db(db.clone());
+            b.consume_one("shop-a").unwrap();
+            b.consume_one("shop-a").unwrap();
+            b.consume_one("shop-b").unwrap();
+            order_id = b.create_order("pro", None).unwrap().order_id;
+        }
+        db.flush().unwrap();
+        drop(db);
+
+        let db2 = sled::open(&dir).expect("重新打开 sled 库失败");
+        let again = BillingStore::open_db(db2);
+        // 按店铺各算各的，重启后必须还是 2 / 1。
+        assert_eq!(again.quota("shop-a").unwrap().quota_used, 2);
+        assert_eq!(again.quota("shop-b").unwrap().quota_used, 1);
+        // 未支付订单也要还在。
+        let order = again.order(&order_id).expect("重启后订单丢了");
+        assert_eq!(order.status, "pending");
+        // 支付后再开一次：套餐变 pro、额度清零、订单 paid 都要从库里读回来。
+        let (paid, credited) = again.mock_pay(&order_id).unwrap();
+        assert!(credited);
+        assert_eq!(paid.status, "paid");
+        drop(again);
+        let db3 = sled::open(&dir).expect("第三次打开 sled 库失败");
+        let third = BillingStore::open_db(db3);
+        assert_eq!(third.quota("shop-a").unwrap().plan_id, "pro");
+        assert_eq!(third.quota("shop-a").unwrap().quota_used, 0);
+        assert_eq!(third.order(&order_id).unwrap().status, "paid");
+    }
+
+    #[test]
+    fn handoff_queue_reopens_with_accepted_ticket() {
+        let (db, dir) = temp_db("handoff-reopen");
+        let tid;
+        {
+            let q = HandoffQueue::open_db(db.clone());
+            let t = HandoffTicket {
+                ticket_id: "t-unit-1".to_string(),
+                status: "pending".to_string(),
+                shop_id: "shop-h".to_string(),
+                session_id: "sess-h".to_string(),
+                channel: "visitor".to_string(),
+                reason: "user_request".to_string(),
+                created_ms: now_ms(),
+            };
+            tid = t.ticket_id.clone();
+            q.push(t).unwrap();
+            q.accept(&tid).expect("接工单失败");
+        }
+        db.flush().unwrap();
+        drop(db);
+
+        let db2 = sled::open(&dir).expect("重新打开 sled 库失败");
+        let again = HandoffQueue::open_db(db2);
+        let list = again.list(Some("shop-h"));
+        assert_eq!(list.len(), 1, "重启后工单数不对：{list:?}");
+        assert_eq!(list[0].status, "accepted", "重启后工单状态丢了");
     }
 }

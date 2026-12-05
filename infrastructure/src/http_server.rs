@@ -42,9 +42,8 @@ pub struct ReqId(pub String);
 #[derive(Clone)]
 pub struct ServerState {
     pub services: Arc<SanGuaiServices>,
-    /// 转人工工单（内存队列：满足「转人工 → 商家接受」事件链路，不落库、
-    /// 不改动既有业务仓储）。
-    pub handoffs: Arc<Mutex<Vec<HandoffTicket>>>,
+    /// 转人工工单队列（内存或落库，由调用方决定；见 [`crate::support::HandoffQueue`]）。
+    pub handoffs: Arc<crate::support::HandoffQueue>,
     /// 客服上下文（16~21 项）：账号 / token / 会话状态机 / 抢单。
     pub support: Arc<SupportStore>,
     /// 计费上下文（22~26 项）：套餐 / 额度 / 订单。
@@ -159,11 +158,8 @@ async fn request_handoff(
         reason: req.reason.unwrap_or_else(|| "user_request".to_string()),
         created_ms: now_ms(),
     };
-    if let Ok(mut q) = st.handoffs.lock() {
-        q.push(ticket.clone());
-        if q.len() > 500 {
-            q.remove(0);
-        }
+    if let Err(e) = st.handoffs.push(ticket.clone()) {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.message));
     }
     crate::applog::info(
         "转人工",
@@ -189,17 +185,7 @@ async fn list_handoffs(
     State(st): State<ServerState>,
     Query(q): Query<HandoffQuery>,
 ) -> Json<Vec<HandoffTicket>> {
-    let items = st
-        .handoffs
-        .lock()
-        .map(|g| {
-            g.iter()
-                .filter(|t| q.shop_id.as_deref().map(|s| s == t.shop_id).unwrap_or(true))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Json(items)
+    Json(st.handoffs.list(q.shop_id.as_deref()))
 }
 
 /// 商家接受工单。
@@ -207,16 +193,13 @@ async fn accept_handoff(
     State(st): State<ServerState>,
     Json(req): Json<AcceptHandoff>,
 ) -> Result<Json<HandoffTicket>, (StatusCode, String)> {
-    let mut g = st
-        .handoffs
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "工单队列锁失败".to_string()))?;
-    let t = g
-        .iter_mut()
-        .find(|t| t.ticket_id == req.ticket_id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("工单不存在：{}", req.ticket_id)))?;
-    t.status = "accepted".to_string();
-    let out = t.clone();
+    let out = st.handoffs.accept(&req.ticket_id).map_err(|e| {
+        if e.code == crate::api_contract::code::NOT_FOUND {
+            (StatusCode::NOT_FOUND, e.message)
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.message)
+        }
+    })?;
     crate::applog::info("转人工", format!("工单已接受 {}", out.ticket_id));
     // 埋点旁路：商家接受工单；漏斗串联用客户端的 session_id。
     let ts = now_ms();
@@ -1820,7 +1803,7 @@ async fn merchant_auto_replies(
 pub fn router(services: Arc<SanGuaiServices>) -> Router {
     router_with_state(ServerState {
         services,
-        handoffs: Arc::new(Mutex::new(Vec::new())),
+        handoffs: Arc::new(crate::support::HandoffQueue::new()),
         support: Arc::new(SupportStore::demo()),
         billing: Arc::new(BillingStore::demo()),
         merchant: Arc::new(MerchantStore::demo()),
@@ -1852,9 +1835,33 @@ pub fn router_with_stores_admin_traces(
     admin: Arc<crate::platform_admin::PlatformAdmin>,
     traces: Arc<crate::trace::TraceStore>,
 ) -> Router {
+    router_full(
+        services,
+        support,
+        billing,
+        merchant,
+        Arc::new(crate::support::HandoffQueue::new()),
+        admin,
+        traces,
+    )
+}
+
+/// 全量注入：客服 / 计费 / 商家 / 工单队列 / 后台 / 追踪全部由调用方持有。
+///
+/// 服务端重启后要读回同一份数据（客服登录态、会话状态机、额度、工单），
+/// 这些实例必须由 `server/src/main.rs` 从**同一个 sled 库**构造后传进来。
+pub fn router_full(
+    services: Arc<SanGuaiServices>,
+    support: Arc<SupportStore>,
+    billing: Arc<BillingStore>,
+    merchant: Arc<MerchantStore>,
+    handoffs: Arc<crate::support::HandoffQueue>,
+    admin: Arc<crate::platform_admin::PlatformAdmin>,
+    traces: Arc<crate::trace::TraceStore>,
+) -> Router {
     router_with_state(ServerState {
         services,
-        handoffs: Arc::new(Mutex::new(Vec::new())),
+        handoffs,
         support,
         billing,
         merchant,
@@ -1871,7 +1878,7 @@ pub fn router_with_stores(
 ) -> Router {
     router_with_state(ServerState {
         services,
-        handoffs: Arc::new(Mutex::new(Vec::new())),
+        handoffs: Arc::new(crate::support::HandoffQueue::new()),
         support,
         billing,
         merchant: Arc::new(MerchantStore::demo()),

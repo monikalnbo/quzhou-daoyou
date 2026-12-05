@@ -422,7 +422,7 @@ jobs:
           cargo test -p sanguai-infrastructure --test api_contract --test support_billing \
             --test funnel_order --test funnel_metrics --test redact_counter \
             --test routes_contract --test port_config --test three_process_chain \
-            --test admin_api --test traces --test model_detail_stub \
+            --test db_restart --test admin_api --test traces --test model_detail_stub \
             --features http-server --no-run
 
       - name: "Integration tests on Linux (api_contract / support_billing / funnel / redact / routes / port / admin / traces)"
@@ -446,6 +446,26 @@ jobs:
           done
           if [ "$fail" -ne 0 ]; then exit 1; fi
           echo "==== Linux 集成测试全部通过 ===="
+
+      # 跨进程重启落库验收（v0.3.0 数据库落地）：真起 `sanguai-server --headless`，
+      # 写状态 → 杀进程 → 同一 `SANXIAOYAO_DATA_DIR` 换端口重启 → 读回状态。
+      # exe 用分发包里那份（dist-linux/server/，rpath 自带 .so，不需要 LD_LIBRARY_PATH）。
+      - name: "DB restart across real processes (db_restart)"
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          srv_bin="$PWD/dist-linux/server/sanguai-server"
+          if [ ! -x "$srv_bin" ]; then echo "找不到分发包里的 server：$srv_bin" >&2; exit 1; fi
+          export SANGUAI_CHAIN_SERVER_EXE="$srv_bin"
+          unset LD_LIBRARY_PATH || true
+          set +e
+          cargo test -p sanguai-infrastructure --test db_restart --features http-server -- --test-threads=1 --nocapture 2>&1 | tee /tmp/linux_db_restart.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "db_restart 失败（退出码 $code），原文见上" >&2; exit 1; fi
+          grep -Eq 'test result: ok\. 1 passed' /tmp/linux_db_restart.log
+          grep -q '跨进程重启验收通过' /tmp/linux_db_restart.log
+          echo "==== db_restart 通过：重启后 token / 会话 / 额度 / 工单全部读回 ===="
 
       # 只有打 tag 时才挂到 GitHub Release；资产名带版本号。
       # Windows 流水线也往同一个 release 挂它的 zip，两个 workflow 的 body 保持一致。

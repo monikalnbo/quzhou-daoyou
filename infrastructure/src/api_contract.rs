@@ -444,7 +444,11 @@ pub struct SupportLoginRequest {
     pub password: String,
 }
 
-/// 客服登录成功返回：不透明随机 token（存内存，进程重启即失效）。
+/// 客服登录成功返回：不透明随机 token。
+///
+/// v0.3.0 起服务端把签发记录落库（`svc_issued:<token>`），**进程重启后 token 仍然有效**
+/// （有效期 12 小时，登出即删）。
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SupportLoginResponse {
     pub token: String,

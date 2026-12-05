@@ -6,6 +6,10 @@
 >
 > 兼容原则：旧 `chatlog:<day>` 与 `count:*` **只读兼容、不删除、不改写历史**；
 > 迁移幂等，可重复执行；旧客户端请求零改动可用。
+>
+> v0.3.0 起 schema 升到 **3**：客服 / 计费 / 商家 / 转人工工单四块原先只在内存里的状态
+> 也落进**同一个 sled 库**（`data/sanguai_db`），键前缀 `svc_* / bill_* / mch_* / ho_*`。
+> 只新增键，不动任何旧键；库路径见 §5。
 
 ---
 
@@ -33,7 +37,7 @@
 
 | 树 | 键格式 | 值 | 说明 |
 | --- | --- | --- | --- |
-| `p2_meta` | `schema_version` | `u32`（JSON） | 迁移版本，当前 `2` |
+| `p2_meta` | `schema_version` | `u32`（JSON） | 迁移版本，当前 `3` |
 | `p2_meta` | `server_id` | `String`（JSON） | 本后台稳定 id（`srv-*`），自动发现用 |
 | `p2_meta` | `migrated_at_ms` | `i64`（JSON） | 最近迁移完成时刻 |
 | `p2_sessions` | `{started_at_ms:013}:{session_id}` | `ChatSession` JSON | 会话键空间；13 位零填充毫秒保证字节序 = 时间序 |
@@ -46,6 +50,23 @@
 | `p2_count` | `shopmonster:{shop_id}:{monster}:{day}` | `u64` | 店铺 × 小妖 |
 | `p2_count` | `device:{device_id}:{day}` | `u64` | 按设备（阶段 2 新增） |
 | `p2_count` | `session:{session_id}:{day}` | `u64` | 按会话（阶段 2 新增） |
+
+阶段 3（v0.3.0）新增：柜台状态，全部写在**默认树**（带前缀的平键，不开新命名树，
+这样旧版本的 sled 工具也能直接扫到）。键与值的唯一事实来源是
+`infrastructure/src/support.rs` 顶部的 `K_*` 常量。
+
+| 前缀 / 键 | 值 | 说明 |
+| --- | --- | --- |
+| `svc_acct:{username}` | `Account` JSON（`username / display_name / password_hash`） | 客服账号。库里一条都没有时，首次启动把内置演示账号写进去作基线 |
+| `svc_issued:{token}` | `(username, issued_ms)` JSON | 登录态。重启后原 token 仍有效（TTL 12h，过期即删） |
+| `svc_sess:{session_id}` | `SupportSession` JSON | 转人工会话：状态机、接单客服、排队时刻、回复列表 |
+| `svc_order` | `Vec<String>` JSON | 待接待排序（会话 id 插入顺序） |
+| `bill_plans` | `Vec<Plan>` JSON | 套餐表（空库时写入 free / pro 基线） |
+| `bill_state` | `(plan_id, {shop_key: used}, order_seq)` JSON | 当前套餐 + **按店**已用额度 + 订单序号 |
+| `bill_order:{order_id}` | `Order` JSON | 付费订单 |
+| `mch_monster:{shop_id}` | `String` JSON | 本店选中的小妖 |
+| `mch_session:{shop_id}` | `String` JSON | 本店当前转人工的会话键 |
+| `ho_tickets` | `Vec<HandoffTicket>` JSON | 转人工工单队列（上限 500 条，先进先出） |
 
 键编码函数（`data_keys.rs`，直接可复用）：
 
@@ -336,6 +357,9 @@ pub fn aggregate_records(records: &[ConsultationRecord], q: &AggregateQuery) -> 
   `aggregate_records`；离线实现直接 `aggregate_records(&[], q)`；
 - `today_logs` 等价于 `query({from_ms: 今天0点, to_ms: now, limit: 5000})` 后**反转为旧→新**
   （与阶段 1 的 `today_logs` 顺序一致）；
+- **写库时序（v0.3.0 起对客服 / 计费 / 商家 / 工单一律适用）**：改内存 → `db.insert` →
+  `db.flush()` → 才返回 HTTP 成功。因此「客户端拿到成功」= 数据已在盘上，
+  进程被强杀（`taskkill /F`）也不丢；停机钩子只是收尾，不是唯一保障。
 - `today_stats` / `today_shop_total` 优先读旧 `count:*`（阶段 1 口径），旧值为 0 时回退
   `p2_count` 镜像，保证「只写过新库」和「只写过旧库」两种库都不会凭空变 0。
 
@@ -361,7 +385,7 @@ pub fn aggregate_records(records: &[ConsultationRecord], q: &AggregateQuery) -> 
 ### 4.4 迁移元信息
 
 ```rust
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;  // 2 = 阶段 2 命名树；3 = 客服/计费/商家/工单状态落库
 
 pub struct SchemaInfo {
     pub version: u32,
@@ -499,21 +523,54 @@ impl SanGuaiServices {
 
 ## 5. 迁移步骤（幂等、自动执行）
 
-实现：`SledPlatformStore::open(db_path("sanguai_db"))` → `seed_if_empty()` → `migrate()`。
+### 5.1 库放在哪（v0.3.0 起固定为 `data/`）
+
+服务端所有库都在**同一个数据根目录**下，路径只在 `infrastructure/src/lib.rs::data_dir()`
+算一次：
+
+| 优先级 | 规则 |
+| --- | --- |
+| 1 | 环境变量 `SANXIAOYAO_DATA_DIR`（绝对路径优先；相对路径按当前工作目录解析） |
+| 2 | 未设置 → `<可执行文件所在目录>/data/`（不是系统临时目录，重启 / 换用户都不丢） |
+| 3 | 目录不存在自动创建；创建失败只记一条日志，真正的错误由 sled 打开时报出 |
+
+| 文件 | 内容 |
+| --- | --- |
+| `<数据根>/sanguai_db/db` | 平台业务 + 客服 + 计费 + 商家 + 工单（**一个 sled 库文件**，命名树与键前缀分区，见 §2） |
+| `<数据根>/sanguai_admin_db/db` | 后台配置（独立库，坏一个不影响另一个） |
+| `<数据根>/traces/` | 全链路追踪文件（后台没配目录时的默认落点） |
+
+> sled 同一路径**不能打开两次**（会锁失败）。所以 `server/src/main.rs` 只开一次
+> `sanguai_db`，把 `SledPlatformStore::db().clone()` 的句柄交给客服 / 计费 / 商家 / 工单四个
+> store（`open_db`），它们共用同一个库文件。
+
+手工确认当前库路径（服务运行时）：
+
+```bash
+curl -s -H "X-App-Token: sanguai-demo" http://127.0.0.1:8642/api/storage/info
+```
+
+### 5.2 自动迁移
+
+实现：`SledPlatformStore::open(data_path("sanguai_db"))` → `seed_if_empty()` → `migrate()`。
+`server/src/main.rs` 先开库（`open` 内含迁移），再把句柄分给四个 store（各自
+`open_db` 回灌），所以**启动顺序不怕乱**：任何 store 起来时库已经迁好。
 迁移失败不影响旧路径（`open()` 里 `let _ = store.migrate();`，错误不 panic），可通过
 `GET /api/storage/info` 或再次调用 `migrate()` 重试。
 
 `migrate()` 的步骤：
 
-1. 读 `p2_meta.schema_version`；`>= SCHEMA_VERSION(2)` → 直接返回
-   `MigrationReport{migrated:false, from_version:2, to_version:2}`（幂等空操作）。
+1. 读 `p2_meta.schema_version`；`>= SCHEMA_VERSION(3)` → 直接返回
+   `MigrationReport{migrated:false, from_version:3, to_version:3}`（幂等空操作）。
+   版本 2 的旧库会走到下面几步，执行完把版本写成 3；版本 3 的库第二次启动直接空操作
+   （`db_restart` 验收里第 2、3 次启动就是在验这个）。
 2. 扫默认树 `chatlog:` 前缀：逐天反序列化旧 `Vec<ConsultationRecord>`，为每条补
    `id`（原有 id 优先，否则 `legacy-{day}-{idx:04}`）、`at_ms`（`day + ts` 本地时区还原）、
    `day`、`channel`（缺省取 `context`）、`topic`（缺省现场分类），写入 `p2_logs`
    （键 `{at_ms:013}:{id}`）；同键已存在则跳过（重复执行不重复写）；同时把同日计数
    镜像累加进 `p2_count`。**旧 `count:*` 不读不写、不修改。**
 3. 遍历现有 `shops`，写入 `p2_shops`（`ShopIdentity`）。
-4. 生成/复用 `server_id`，写 `p2_meta.schema_version = 2`、`migrated_at_ms`，`db.flush()`。
+4. 生成/复用 `server_id`，写 `p2_meta.schema_version = 3`、`migrated_at_ms`，`db.flush()`。
 5. 返回 `MigrationReport`（`migrated:true`、`legacy_records`、`shop_identities`）。
 
 幂等与去重：
@@ -530,9 +587,30 @@ curl -s -H "X-App-Token: sanguai-demo" http://127.0.0.1:8642/api/storage/info
 
 ---
 
-## 6. 回滚步骤（可复制执行）
+## 6. 备份 / 恢复与回滚
 
-数据层回滚分三层，按需选择；**旧键从未被删改**，所以回到阶段 1 的代码可直接读旧数据。
+**备份只要拷一个目录**：`<数据根>/` 整个拷走即可（默认是 `<exe 目录>/data/`）。停服务后拷
+能保证 sled 文件一致；不停服务时 sled 也支持热拷，但恢复时必须以停服状态覆盖。
+
+```bash
+# 备份（服务可以继续跑；停服务后做更稳妥）
+DATA_ROOT=/opt/sanguai/data          # ← 换成你实际的数据根目录
+tar -czf "sanguai-data-$(date +%Y%m%d-%H%M%S).tgz" -C "$(dirname "$DATA_ROOT")" "$(basename "$DATA_ROOT")"
+
+# 恢复：先停服，把旧目录改名留档，再解包
+kill "$(cat /opt/sanguai/run/server.pid 2>/dev/null)" 2>/dev/null || true
+mv "$DATA_ROOT" "${DATA_ROOT}.bak.$(date +%Y%m%d-%H%M%S)"
+tar -xzf sanguai-data-20261205-120000.tgz -C "$(dirname "$DATA_ROOT")"
+/opt/sanguai/server/sanguai-server --headless &    # 用新的代码启动，迁移自动重跑
+```
+
+恢复后的首次启动如果代码版本更高，`migrate()` 会按 §5.2 从旧版本补迁；旧键只读不改，
+所以「用新库回退到旧程序」也能正常读（旧程序不认识的 `svc_* / bill_* / mch_* / ho_*`
+只是它不读的键）。
+
+> 阶段 2 时期的历史快照 `runtime/backup/sanguai_db_pre_phase2_20261202-212743.tgz` 仍在，
+> 但那是 `sanguai_db/` 直接在 exe 目录下的老布局；v0.3.0 之后新库在 `data/sanguai_db/`，
+> 把快照解到 `data/` 下即可（`tar -xzf ... -C <数据根>`）。
 
 ### 6.1 回滚代码（推荐，最彻底）
 
@@ -542,23 +620,24 @@ git switch main
 git branch -D phase2/db-layer        # 只在确认不需要该分支时执行
 ```
 
-### 6.2 回滚数据（恢复阶段 2 之前的整库快照）
+### 6.2 回滚数据（恢复整库快照）
 
 阶段 2 动手前已备份：`runtime/backup/sanguai_db_pre_phase2_20261202-212743.tgz`
 （内含 `sanguai_db/` 和 `run/sanguai_db/` 两份，均为阶段 1 原样，sha256 一致性已核对）。
-注意：后台的库是**可执行文件同目录**下的 `sanguai_db/`，即 `runtime/run/sanguai_db/`。
+老布局是库直接在 exe 同目录下（`runtime/run/sanguai_db/`）；v0.3.0 起改到
+`<数据根>/sanguai_db/`，所以下面用 `DATA_ROOT` 表示，别再把路径写死。
 sled 的 `db` 是**单个文件**（不是目录），命名树都在这个文件里，无法按树单独删文件。
 
 ```bash
-cd /root/.hermes-web-ui/.ekko/workspace/default/person-main-33fab48d-ec43-4520-b077-7b00c81e173d/runtime
+DATA_ROOT=/opt/sanguai/data          # ← 换成你实际的 exe 同目录下的 data/
 # 1) 停服务（pid 文件在 run/ 下；若进程不在，kill 报错可忽略）
-kill "$(cat run/server.pid 2>/dev/null)" 2>/dev/null || true
+kill "$(cat /opt/sanguai/run/server.pid 2>/dev/null)" 2>/dev/null || true
 # 2) 当前库整目录改名留档（不删除）
-mv run/sanguai_db "run/sanguai_db.phase2.$(date +%Y%m%d-%H%M%S)"
-# 3) 解回阶段 2 之前的快照（包内自带 run/sanguai_db/ 路径）
-tar -xzf backup/sanguai_db_pre_phase2_20261202-212743.tgz run/sanguai_db
-# 4) 重启（必须 cd 到可执行文件所在目录，库路径是 exe 相对路径）
-cd run && ./sanguai-server --headless &
+mv "$DATA_ROOT/sanguai_db" "$DATA_ROOT/sanguai_db.rollback.$(date +%Y%m%d-%H%M%S)"
+# 3) 解回阶段 2 之前的快照（包内路径是 run/sanguai_db/，解到数据根下）
+tar -xzf backup/sanguai_db_pre_phase2_20261202-212743.tgz -C "$DATA_ROOT"
+# 4) 重启（库路径默认 exe 同目录 data/，也可用 SANXIAOYAO_DATA_DIR 指过去）
+/opt/sanguai/server/sanguai-server --headless &
 ```
 
 ### 6.3 只清阶段 2 新数据（保留阶段 1 旧键）
@@ -570,14 +649,21 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 - 只让元信息门闩失效以重跑迁移：用仓库里的 sled 工具（或临时小程序）删掉
   `p2_meta.schema_version` 这一个键，再重启服务；`migrate()` 会因
   `log_key` 已存在而跳过重复记录，不会双计。
-- 想从零重来：停服务后把 `runtime/run/sanguai_db/` 整个改名留档，新建空目录启动；
+- 想从零重来：停服务后把 `$DATA_ROOT/sanguai_db/` 整个改名留档，新建空目录启动；
   旧 `chatlog:<day>` 也就没了（因为它和被清的库在同一个文件里），不属于"保留旧键"。
+
+### 6.4 只清 v0.3.0 新加的状态（客服登录态 / 额度 / 工单）
+
+不想动业务数据、只想把「客服登录态 / 已用额度 / 工单 / 本店小妖选择」归零：
+停服务后删这几个前缀的键即可（命名树是单文件，不能按目录删；用 sled 自带工具或
+临时小程序 `db.remove` 这几种前缀）。删完重启，`SupportStore::open_db` 会把演示账号
+与套餐表重新写成基线，`svc_issued:*` 没了就等于所有客服被登出。
 
 ## 7. 单元测试覆盖（`infrastructure/src/sled_store.rs` 的 `#[cfg(test)] mod tests`）
 
 | 测试 | 覆盖点 |
 | --- | --- |
-| `fresh_store_migrates_and_seeds_shops` | 首次打开自动迁移、种子店铺写入 `p2_shops`、`schema_version=2` |
+| `fresh_store_migrates_and_seeds_shops` | 首次打开自动迁移、种子店铺写入 `p2_shops`、`schema_version=3` |
 | `session_reuses_per_device_shop_day` | 同设备·店铺·天复用会话，`turn_count` 累加 |
 | `monster_switch_starts_new_session_same_monster_reuses` | 换小妖开新会话；同小妖同设备同店铺当天复用；不带小妖仍复用 |
 | `closed_session_starts_a_new_one` | 关闭后同设备新建会话；店铺小妖以店铺配置为准 |
@@ -595,6 +681,32 @@ sled 的命名树在磁盘上不是独立目录（`db` 是单个文件），**�
 ```bash
 ~/.cargo/bin/cargo test -p sanguai-infrastructure --lib -- --test-threads=1
 ```
+
+### 7.1 跨进程重启验收（`infrastructure/tests/db_restart.rs`）
+
+这是 v0.3.0「重启不丢」的**验收测试**，不是单测：测试进程本身不持有任何状态，
+只通过 HTTP 打真后台进程，所以「重启后还在」只可能来自磁盘。
+
+流程（同一个 `SANXIAOYAO_DATA_DIR`、三个不同端口）：
+
+1. 第 1 次启动 → 客服登录拿 token → 转人工 → 接单（`state=human`）→ 耗 1 次额度
+   → 建工单并接受（`status=accepted`）→ 停进程；
+2. 第 2 次启动（同一数据目录）→ 断言：原 token 仍能调 `/v1/support/mine`（登录态）、
+   会话仍是 `human` 且 `assigned_to=kefu`、不在待接待队列、`quota_used=1`、工单仍
+   `accepted`；
+3. 第 3 次启动 → 数据仍在（证明迁移幂等、第 2 次没重建库），打印
+   `跨进程重启验收通过` 供 CI 断言。
+
+运行方式（exe 用分发包里的真二进制，由环境变量指路）：
+
+```bash
+export SANGUAI_CHAIN_SERVER_EXE="$PWD/dist-linux/server/sanguai-server"
+cargo test -p sanguai-infrastructure --test db_restart --features http-server \
+  -- --test-threads=1 --nocapture
+```
+
+CI 里 Linux（`build-linux.yml`）和 Windows（`build-windows.yml`）各跑一遍；
+Windows 用 `taskkill /F` 强杀，顺便验证「不靠优雅停机也不丢」（每次写都已 flush）。
 
 ---
 
