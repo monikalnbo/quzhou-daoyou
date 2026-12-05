@@ -184,6 +184,12 @@ impl Kiosk {
                 .max(8.0);
         self.panel_rect = panel;
 
+        // 同 main.rs:927 的 `Frame::inner_margin(Margin::symmetric(SP3, PAD))`：
+        // 整块键盘排在内边距以内，不能铺满面板 —— 10 个键 + 9 个间距正好是一行
+        // 宽度，没有内边距时最后一列会被挤出面板右边缘（CI 实测 p 键右沿 1325 > 1280）。
+        let inset = egui::vec2(sanguai_ui::SP3, kiosk_input::PAD);
+        let content = egui::Rect::from_min_max(panel.min + inset, panel.max - inset);
+
         let mut cand_click = None;
         let mut pressed: Option<AskKey> = None;
         egui::CentralPanel::default()
@@ -191,7 +197,7 @@ impl Kiosk {
             .show(ctx, |ui| {
                 let mut ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(panel)
+                        .max_rect(content)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 let row_w = ui.available_width();
