@@ -313,9 +313,11 @@ jobs:
           Compress-Archive -Path dist-b/* -DestinationPath "SanXiaoYao-Windows-B-system-ime-${{ github.ref_name }}.zip"
           $z = Get-Item "SanXiaoYao-Windows-B-system-ime-${{ github.ref_name }}.zip"
           Write-Host "B zip = $($z.Length) B"
+          # 文件数下限：A 版包实测 102 个文件（其中 visitor 的 rime.dll + rime_probe.exe
+          # 是 B 版唯一该少的两样，即 B 应约 100 个）。v0.5.0 的残缺包只有 26 个。
           $n = (Get-ChildItem dist-b -Recurse -File).Count
-          Write-Host "B zip 条目数（dist-b 文件数）= $n"
-          if ($n -lt 100) { throw "B 版分发目录只有 $n 个文件，资源没带齐（A 版同标准约 100+）" }
+          Write-Host "B zip 文件数（dist-b）= $n"
+          if ($n -lt 95) { throw "B 版分发目录只有 $n 个文件，资源没带齐（完整包应约 100 个）" }
 
       - name: Publish B to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
