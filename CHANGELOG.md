@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.5.3（2026-12-06）
+
+修 v0.5.2 打 tag 时 **B 版 zip 没发出来**的问题（B 版本身运行没问题，是打包步骤红）：
+
+- `Package B zip` 步骤里控制层 exe 会先跑一次 `--selftest`，真起进程后在
+  `dist-b/control_layer/` 旁边写下 `sanguai_admin_db`；紧接着的
+  「zip 里混进了本地库」断言命中 → 打包失败 → B 版没有 Release 资产。
+  A 版有独立的 `Strip CI run state from dist` 步骤，B 版漏了。
+- 修法：打包前按 A 版同一套名字（`sanguai*_db`）清一遍，清不掉就红；
+  顺带把两版打包时的「解压后总字节数 / 文件数」写进日志，验收直接对数字。
+- 版本号 0.5.3 全量对齐（各 crate、`Cargo.lock`、`control_layer/main.py VERSION`、README）。
+
 ## v0.5.2（2026-12-06）
 
 修 v0.5.1 里 B 版**后台起不来**的回退，并把 A 版的自定义词库与许可补齐：

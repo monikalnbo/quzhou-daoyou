@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-visitor"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "三小妖上岗 — 游客端（导览上下文）：只和后台通信，离线自动回退本地知识库"
 
