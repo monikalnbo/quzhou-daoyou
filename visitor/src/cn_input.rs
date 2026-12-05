@@ -1,18 +1,23 @@
-//! 自绘中文输入（只给 Linux 用）的**纯逻辑**：拼音词库、候选匹配、按光标上屏。
+//! 自绘中文输入（**内置键盘路径**的拼音候选）的纯逻辑：词库、匹配、按光标上屏。
 //!
-//! 为什么单独一个模块：Linux 上 fcitx5 / ibus 接 egui/eframe 不可靠（要看桌面环境、
-//! 要 `WINIT_X11_SCALE_FACTOR` 之类的环境差异），景区公用机装不起这套依赖。
-//! 所以 Linux 版在界面里自写一个**简化拼音输入**：字母键打拼音 → 候选条给字/词 →
-//! 点一下（或 Tab / 回车 / 数字键）整词上屏。词库落成数据文件
-//! `visitor/data/pinyin_common.tsv`，由本模块 `include_str!` 进来，CI 能直接测。
+//! 输入法策略是「有系统输入法用系统，没有才用内置键盘」（判定在
+//! `sanguai_ui::input_mode`）。本模块只服务**内置键盘路径**：
 //!
-//! Windows 不走这里：中文交给系统输入法（微软拼音），egui-winit 会把
-//! `WindowEvent::Ime`（`Preedit` / `Commit`）转成 `egui::Event::Ime` 送进同一个
-//! `TextEdit`；`main.rs` 的 `update` 只读这串事件来判断「是否正在组字」
-//! （据此拦回车发送），真正的 preedit 渲染与 commit 插字由 egui 自己做。
+//! * 触发条件：启动时没探测到系统软键盘（或管理员把 `SANXIAOYAO_INPUT_MODE`
+//!   设成 `builtin`，或 Linux 这种不探测的平台）——见 `visitor/src/main.rs`
+//!   的 `resolve_input_decision`；
+//! * 能力边界：界面内自绘的**简化拼音**，字母键打拼音 → 候选条给字/词 →
+//!   点一下整词上屏。**不支持中文全拼输入**（没有声调、没有整句、词库只有
+//!   `visitor/data/pinyin_common.tsv` 里那 100 多条景区常用词）；
+//! * 词库由本模块 `include_str!` 编进二进制，CI 能直接测，不读外部文件。
+//!
+//! 系统路径下中文交给系统输入法（微软拼音）：egui-winit 把 `WindowEvent::Ime`
+//! （`Preedit` / `Commit`）转成 `egui::Event::Ime` 送进同一个 `TextEdit`；
+//! `main.rs` 的 `update` 只读这串事件来判断「是否正在组字」（据此拦回车发送），
+//! 真正的 preedit 渲染与 commit 插字由 egui 自己做。那条路**不用**本模块。
 //!
 //! 本模块只做「给定拼音串 → 候选列表」和「按光标位置插入 / 替换」，
-//! 不碰 egui，也不碰输入框的选区 / 剪贴板 —— 那些两个平台共用 `egui::TextEdit`。
+//! 不碰 egui，也不碰输入框的选区 / 剪贴板 —— 那些两条路共用 `egui::TextEdit`。
 
 use std::sync::OnceLock;
 
@@ -424,8 +429,9 @@ mod tests {
         assert_eq!(at, 1);
         assert_eq!(s, "门多少钱");
         let at = delete_before(&mut s, 99); // 超界按末尾算
-        assert_eq!(at, 2);
-        assert_eq!(s, "门多钱");
+        // 超界按末尾算：删掉最后一个「钱」→ 剩「门多少」，光标停在 3。
+        assert_eq!(at, 3);
+        assert_eq!(s, "门多少");
     }
 
     #[test]
@@ -435,13 +441,13 @@ mod tests {
         let n = replace_before(&mut s, 1, 0, "衢州", 120);
         assert_eq!(s, "去衢州玩");
         assert_eq!(n, 3);
-        // 退格：删光标前一个字。
+        // 退格：删光标前一个字。光标 3 在「州」之后，所以删的是「州」。
         let n = replace_before(&mut s, 3, 1, "", 120);
-        assert_eq!(s, "去州玩");
+        assert_eq!(s, "去衢玩");
         assert_eq!(n, 2);
         // 删到开头就停，不会 panic。
         let n = replace_before(&mut s, 0, 5, "", 120);
-        assert_eq!(s, "去州玩");
+        assert_eq!(s, "去衢玩");
         assert_eq!(n, 0);
         // 上屏一个词：删 2 个拼音字符，换 2 个汉字。
         let mut s = String::from("我yao");

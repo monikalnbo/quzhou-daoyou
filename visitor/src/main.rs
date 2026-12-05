@@ -37,6 +37,7 @@ use sanguai_infrastructure::telemetry::event::*;
 use sanguai_infrastructure::telemetry;
 use sanguai_infrastructure::{applog, load_seed, ConnConfig, LocalStore};
 use sanguai_ui as kit;
+use sanguai_ui::input_mode::{self as imode, InputMode, InputPath};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -310,6 +311,11 @@ struct VisitorApp {
     cn_phase: CnPhase,
     /// 这一帧的候选列表（Linux 中文模式，按光标前的拼音算，绘制时同步算好）。
     cn_candidates: Vec<&'static cn_input::Entry>,
+    /// 输入法策略结论：系统输入法（普通输入框 + 系统软键盘）还是内置自绘键盘。
+    /// 启动时由 `sanguai_ui::input_mode::decide` 算一次，探测失败/拉起失败会回落内置。
+    input_path: InputPath,
+    /// 系统软键盘程序路径（只有系统路径才有）。
+    osk_path: Option<PathBuf>,
     exit_tx: Sender<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     exit_rx: Receiver<Result<sanguai_infrastructure::exit_gate::ExitCheck, String>>,
     /// 上一次真正应用过的正文字号：滑条变化时才重排界面、落盘。
@@ -375,10 +381,32 @@ use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
 use sanguai_visitor::cn_input::{self, Phase as CnPhase};
 use sanguai_visitor::kiosk_input::{self, AskKey, Layer as AskLayer};
 
-/// 自绘中文输入（Linux 线）只在 Linux 上开：Windows 走系统输入法，
-/// 自己在键盘上加「中」只会和微软拼音抢键盘。
-fn cn_panel_enabled() -> bool {
-    cfg!(target_os = "linux")
+/// 启动时判断走哪条输入路：**有系统输入法用系统，没有才用内置键盘**。
+///
+/// 判定规则与全部兜底分支都在 `sanguai_ui::input_mode::decide`（纯逻辑、CI 单测），
+/// 这里只负责把真实环境喂进去：
+///
+/// * 平台：`imode::current_platform()`（编译期）；
+/// * 后台开关：环境变量 `SANXIAOYAO_INPUT_MODE`（`auto` 默认 / `system` / `builtin`），
+///   写错按 `auto` —— 管理员手滑也不会让游客打不了字；
+/// * 系统软键盘：Windows 上按**文件是否存在**探测
+///   `%SystemRoot%\System32\osk.exe` → `%CommonProgramFiles%\microsoft shared\ink\TabTip.exe`。
+///
+/// 探测失败（环境变量缺失 / IO 报错）一律按「没有」处理 → 内置键盘。
+/// 所以两条路里总有一条能用，不存在「两边都没有」的死角。
+fn resolve_input_decision() -> (InputMode, imode::Decision) {
+    let mode = InputMode::from_env();
+    let platform = imode::current_platform();
+    let probe = if platform == imode::Platform::Windows {
+        imode::probe_osk(
+            std::env::var_os("SystemRoot").as_deref(),
+            std::env::var_os("CommonProgramFiles").as_deref(),
+            |p| p.is_file(),
+        )
+    } else {
+        imode::Probe::Unsupported
+    };
+    (mode, imode::decide(platform, mode, &probe))
 }
 
 fn now_secs() -> f64 {
@@ -410,6 +438,21 @@ impl VisitorApp {
                 pf.volume,
                 pf.anim,
                 pf.guide_done
+            ),
+        );
+        // 输入法策略：启动算一次并落日志 —— 现场排障先看这一行。
+        let (input_mode, input_decision) = resolve_input_decision();
+        applog::info(
+            "输入法",
+            format!(
+                "策略={}；{}；软键盘={}",
+                input_mode.label(),
+                input_decision.describe(),
+                input_decision
+                    .osk
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "无".into())
             ),
         );
         let conn: ConnConfig = store.get("conn").unwrap_or_default();
@@ -550,6 +593,8 @@ impl VisitorApp {
             ask_te_id: None,
             cn_phase: CnPhase::En,
             cn_candidates: Vec::new(),
+            input_path: input_decision.path,
+            osk_path: input_decision.osk,
             exit_tx,
             exit_rx,
             last_font: pf.font_body,
@@ -806,7 +851,7 @@ impl VisitorApp {
         let target_h = kiosk_input::panel_height_with(screen_h, self.kbd_layer, extra);
         let mut pressed = None;
         // Linux 中文模式：先按光标前的拼音算好候选，候选条和点击都用这一份。
-        let cands = if self.cn_phase == CnPhase::Zh {
+        let cands = if self.builtin_input() && self.cn_phase == CnPhase::Zh {
             cn_input::lookup(&self.cn_typed(), cn_input::MAX_CANDIDATES)
         } else {
             Vec::new()
@@ -852,8 +897,11 @@ impl VisitorApp {
                 // 行高按当前屏幕能给的键盘高度算：矮屏（被 45% 上限压下来）时
                 // 字符行会矮一点，但「发送 / 收起」等功能键永远完整可点。
                 let key_h = kiosk_input::key_row_height_with(screen_h, layer, extra);
-                // Linux 中文：候选条放在字符键上面（键盘最上一行）。
-                if cn_panel_enabled() && self.cn_phase == CnPhase::Zh {
+                // 自绘键盘只在「内置路径」出现；系统路径下这个函数根本不会被调用，
+                // 这里的 `cn` 只是再一次按输入路判定（与 `builtin_input` 同一结论）。
+                let cn = self.builtin_input();
+                // 内置路径中文：候选条放在字符键上面（键盘最上一行）。
+                if cn && self.cn_phase == CnPhase::Zh {
                     if let Some(i) = self.draw_cn_candidates(ui, row_w) {
                         cand_click = Some(i);
                     }
@@ -898,10 +946,9 @@ impl VisitorApp {
                     ui.add_space(kiosk_input::GAP);
                 }
                 // ── 功能行：层切换 / 大写 / 空格 / 退格 / 清空 / 收起 / 发送 ──
-                // Linux 上再多一个「中/英」键，功能行切成 9 个键位。
+                // 内置路径再多一个「中/英」键，功能行切成 9 个键位。
                 let can_send = !self.thinking && !self.input_offline()
                     && !self.ask_text.trim().is_empty();
-                let cn = cn_panel_enabled();
                 let n_func = if cn { 9.0 } else { 8.0 };
                 let w = (row_w - kiosk_input::GAP * (n_func - 1.0)) / n_func;
                 ui.horizontal(|ui| {
@@ -981,11 +1028,50 @@ impl VisitorApp {
         if self.ime_composing {
             return true;
         }
-        if cn_panel_enabled() && self.cn_phase == CnPhase::Zh {
+        if self.builtin_input() && self.cn_phase == CnPhase::Zh {
             let typed = self.cn_typed();
             return typed.chars().any(|c| c.is_ascii_alphabetic()) && cn_input::first(&typed).is_some();
         }
         false
+    }
+
+    /// 自绘键盘 / 自绘拼音是否在这一轮生效（内置路径）。
+    ///
+    /// 系统路径下自绘键盘一律不画，「中/英」键也不出现 —— 中文交给系统输入法。
+    fn builtin_input(&self) -> bool {
+        self.input_path == InputPath::Builtin
+    }
+
+    /// 系统路径：点输入框时拉起系统软键盘（Windows：`osk.exe` 或触控键盘 `TabTip.exe`）。
+    ///
+    /// 拉起失败（程序不见了 / `CreateProcess` 报错）就**当场回落内置键盘** ——
+    /// 这是「判定失败兜底必须是内置键盘」的最后一道闸：哪怕启动时的探测错了，
+    /// 游客点输入框也一定能打字，不会出现「两边都没有」的死角。
+    fn ensure_system_keyboard(&mut self, ctx: &egui::Context) {
+        if self.input_path == InputPath::Builtin {
+            self.kbd_open = true;
+            return;
+        }
+        let Some(path) = self.osk_path.clone() else {
+            self.fallback_to_builtin("系统软键盘路径为空");
+            return;
+        };
+        match std::process::Command::new(&path).spawn() {
+            Ok(_) => {
+                applog::info("输入法", format!("已拉起系统软键盘：{}", path.display()));
+                // 拉起是别的进程，界面这边只需要把输入条抬上去。
+                ctx.request_repaint();
+            }
+            Err(e) => self.fallback_to_builtin(&format!("拉起 {} 失败：{e}", path.display())),
+        }
+    }
+
+    /// 系统路径不可用时切回内置键盘（同时把状态清干净，避免两路并存）。
+    fn fallback_to_builtin(&mut self, why: &str) {
+        applog::warn("输入法", format!("{why}；回落内置键盘"));
+        self.input_path = InputPath::Builtin;
+        self.osk_path = None;
+        self.kbd_open = true;
     }
 
     /// 把光标前的拼音换成候选词（Linux 自绘输入的上屏动作）。
@@ -1060,7 +1146,7 @@ impl VisitorApp {
 
     /// 键盘里除字符行以外的额外一行高度（候选条）。
     fn ask_extra_h(&self) -> f32 {
-        if cn_panel_enabled() && self.cn_phase == CnPhase::Zh {
+        if self.builtin_input() && self.cn_phase == CnPhase::Zh {
             kiosk_input::CAND_H
         } else {
             0.0
@@ -2035,7 +2121,14 @@ impl eframe::App for VisitorApp {
         );
         // 提问键盘滑出 / 收起：同样是逐帧插值，时长见 kiosk_input::ANIM_SECS。
         // 键盘面板高度 = 目标高度 × 进度，输入条自动往上让位（bottom 面板顺序决定的）。
-        let kbd_target = if self.kbd_open { 1.0 } else { 0.0 };
+        //
+        // 只有内置路径才展开自绘键盘；系统路径下 `kbd_open` 永远是假
+        // （`visible` 这一道闸保证两路不会同时出现）。
+        let kbd_target = if imode::builtin_keyboard_visible(self.input_path, self.kbd_open) {
+            1.0
+        } else {
+            0.0
+        };
         self.kbd_anim = ctx.animate_value_with_time(
             egui::Id::new("ask-kb-anim"),
             kbd_target,
@@ -2139,8 +2232,31 @@ impl eframe::App for VisitorApp {
         let mut action = None;
         let sess = self.cur_sess.clone();
         let target_h = kiosk_input::panel_height_with(screen.height(), self.kbd_layer, self.ask_extra_h());
-        let kbd_h = target_h * self.kbd_anim;
-        self.kbd_rect = if self.kbd_anim > 0.001 {
+        // 系统路径：自绘键盘一帧都不画（哪怕动画进度里还剩一点余量）。
+        // 这是「两路不能打架」的界面侧硬闸，策略侧同一判断在 `input_mode::builtin_keyboard_visible`。
+        let kbd_h = if self.input_path == InputPath::Builtin {
+            target_h * self.kbd_anim
+        } else {
+            0.0
+        };
+        // 系统路径：输入框有焦点时，在输入条下方留一块抬升区给系统软键盘
+        // （osk.exe / 触控键盘是另一个进程的窗口，我们读不到它的几何，
+        //  这块固定安全区保证输入条不被盖住；触控键盘停靠时系统还会再改我们的窗口尺寸）。
+        // 没有焦点（游客在看消息）就一点不占。
+        let te_focused = self
+            .ask_te_id
+            .map(|id| ctx.memory(|m| m.has_focus(id)))
+            .unwrap_or(false);
+        if self.input_path == InputPath::System {
+            let lift = imode::system_lift_h(screen.height(), te_focused);
+            if lift > 0.5 {
+                egui::TopBottomPanel::bottom("visitor-system-lift")
+                    .exact_height(lift)
+                    .frame(egui::Frame::none().fill(kit::C_BG))
+                    .show(ctx, |_ui| {});
+            }
+        }
+        self.kbd_rect = if kbd_h > 0.001 {
             Some(egui::Rect::from_min_max(
                 egui::pos2(screen.left(), screen.bottom() - target_h),
                 screen.max,
@@ -2210,15 +2326,15 @@ impl eframe::App for VisitorApp {
             )
             .show(ctx, |ui| {
                 kit::page_column(ui, |ui| {
-                    // ── 真正的文字输入框（本轮恢复）──────────────────────────
-                    // 上一版把输入整个换成了「点一句直接问」的按钮，这里改回可自由输入的
-                    // 文本框：点它 → 下面那块自绘键盘滑上来，它自己抬到键盘上方。
-                    //
-                    // 两个平台只差「字符从哪来」：Windows 由系统 IME 把 `ImeEvent::Commit`
-                    // 直接交给这个 `TextEdit`；Linux 由自绘键盘/候选条通过
-                    // [`Self::apply_ask_key`] / [`Self::commit_cn_candidate`] 改同一份
-                    // `ask_text`。插入点、退格、选区、清空、粘贴全部走 `TextEdit` 自己那套，
-                    // 所以我们只需要在两路写完之后**把光标写回 state**，两套实现不会打架。
+                    // ── 真正的文字输入框（两路共用同一个 `TextEdit`）──────────
+                    // 输入法策略：**有系统输入法用系统，没有才用内置键盘**。
+                    // * 系统路径（Windows 自动探测到 osk.exe / 触控键盘）：点框拉起系统
+                    //   软键盘，中文交给系统输入法（`ImeEvent::Commit` 直接进这个 `TextEdit`），
+                    //   自绘键盘一帧都不画，只给输入条留一块抬升区；
+                    // * 内置路径（没探测到 / Linux / 管理员强制）：点框滑出自绘键盘，
+                    //   由 [`Self::apply_ask_key`] / [`Self::commit_cn_candidate`] 改同一份
+                    //   `ask_text`；插入点、退格、选区、清空、粘贴仍走 `TextEdit` 自己那套，
+                    //   写完把光标写回 state，两套实现不会打架。
                     ui.horizontal(|ui| {
                         let send_w = 104.0;
                         let te_w = (ui.available_width() - send_w - kit::SP2).max(120.0);
@@ -2226,7 +2342,11 @@ impl eframe::App for VisitorApp {
                         // 把光标位置写回去（`store_ask_cursor`），否则下一帧光标会跳回末尾。
                         let out = egui::TextEdit::singleline(&mut self.ask_text)
                             .id_salt("visitor-ask-input")
-                            .hint_text("点这里打字问小妖")
+                            .hint_text(if self.builtin_input() {
+                                "点这里打字问小妖"
+                            } else {
+                                "点这里，用系统键盘打字问小妖"
+                            })
                             .font(egui::TextStyle::Body)
                             .margin(egui::vec2(kit::SP3, kit::SP2))
                             .char_limit(kiosk_input::MAX_ASK_LEN)
@@ -2241,12 +2361,21 @@ impl eframe::App for VisitorApp {
                             self.ask_cursor =
                                 r.primary.ccursor.index.min(self.ask_text.chars().count());
                         }
-                        // 点框（或键盘收起后 Tab 进来）就打开键盘；键盘开着且框是空的，
-                        // 再点一下收起 —— 微信式规则，判定函数在 kiosk_input 里单测过。
+                        // 点框 → 按当前输入路给出「键盘」：
+                        // * 系统路径：拉起系统软键盘（osk.exe / 触控键盘），自绘键盘不出现；
+                        //   拉不起来就当场回落内置键盘（保证一定能打字）。
+                        // * 内置路径：微信式规则 —— 点开；键盘开着且框是空的，再点一下收起
+                        //   （判定函数在 kiosk_input 里单测过）。
                         if resp.clicked() || resp.gained_focus() {
-                            let has_text = !self.ask_text.trim().is_empty();
-                            self.kbd_open =
-                                kiosk_input::input_click_toggles_open(self.kbd_open, has_text);
+                            if self.builtin_input() {
+                                let has_text = !self.ask_text.trim().is_empty();
+                                self.kbd_open = kiosk_input::input_click_toggles_open(
+                                    self.kbd_open,
+                                    has_text,
+                                );
+                            } else {
+                                self.ensure_system_keyboard(ctx);
+                            }
                         }
                         // 工作人员插了实体键盘：回车直接发送（和点「发送」同一路径）。
                         // 单行 TextEdit 收到回车会交出焦点，所以用 lost_focus + 同帧回车判定，

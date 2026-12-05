@@ -273,6 +273,46 @@ jobs:
           }
           Write-Host "系统输入法 preedit/commit 集成测试通过：$n 个"
 
+      # 输入法策略「有系统输入法用系统，没有才用内置键盘」：
+      # 判定表（平台 × 后台开关 × 探测结果）、每条兜底都落到内置键盘、
+      # 系统软键盘按文件存在与否探测（osk.exe 优先，其次触控键盘 TabTip.exe）、
+      # 系统路径的抬升高度、以及「两路不能同时可见」。纯逻辑在 ui/src/input_mode.rs。
+      - name: Unit tests (visitor input strategy: system IME vs built-in keyboard)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-ui --lib input_mode -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "输入法策略单测失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 10) { throw "输入法策略单测只跑了 $n 个，少于预期的 10 个" }
+          foreach ($need in @("env_switch_parses_aliases_and_rejects_garbage", "auto_on_windows_with_soft_keyboard_takes_system_path", "auto_on_windows_without_soft_keyboard_falls_back_to_builtin", "failed_probe_never_leaves_visitor_without_a_keyboard", "linux_always_uses_builtin_even_when_forced_to_system", "probe_prefers_osk_over_touch_keyboard", "builtin_keyboard_is_never_drawn_on_system_path")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "输入法策略单测通过：$n 个"
+
+      # 两条输入路的界面行为（真过 egui 布局）：系统路径只留抬升区、不画自绘键盘；
+      # 内置路径才是上滑键盘；拉起系统软键盘失败当场回落内置；两路同帧互斥。
+      - name: Integration test (visitor two-path input: system lift vs built-in keyboard)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --test two_path_input -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "两路输入集成测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 5) { throw "两路输入集成测试只跑了 $n 个，少于预期的 5 个" }
+          foreach ($need in @("system_path_reserves_lift_space_and_draws_no_keyboard", "builtin_path_slides_keyboard_up_and_lifts_compose", "failed_system_keyboard_launch_falls_back_to_builtin_keyboard", "two_paths_are_never_visible_at_the_same_time")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          Write-Host "两路输入集成测试通过：$n 个"
+
       - name: Integration test (ESC force-exit through egui input pipeline)
         timeout-minutes: 15
         shell: pwsh

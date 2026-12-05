@@ -9,6 +9,8 @@
 //! - 帧加载失败、静态立绘缺失都会降级为占位圆盘 + 名字首字，不 panic。
 
 pub mod frames;
+/// 游客端输入法策略（系统输入法优先，探测不到才内置键盘）。纯逻辑，CI 单测。
+pub mod input_mode;
 
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
