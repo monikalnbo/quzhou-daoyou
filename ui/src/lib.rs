@@ -1384,6 +1384,24 @@ pub fn chat_history(
     thinking: bool,
     reserve_bottom: f32,
 ) {
+    chat_history_sized(ui, id_salt, state, avatar, thinking, reserve_bottom, T_BODY, 24.0);
+}
+
+/// 同 [`chat_history`]，但正文按给定字号 / 行高渲染。
+///
+/// 游客端在 1600×1000 大屏上按「正文 18–20px」验收（评审第 9 项）：
+/// 调用方按屏幕宽度选字号，共享组件本身不写死读者场景。
+#[allow(clippy::too_many_arguments)]
+pub fn chat_history_sized(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    state: &ChatState,
+    avatar: Option<&TextureHandle>,
+    thinking: bool,
+    reserve_bottom: f32,
+    body: f32,
+    line_h: f32,
+) {
     egui::ScrollArea::vertical()
         .id_salt(format!("scroll-{id_salt}"))
         .stick_to_bottom(true)
@@ -1392,7 +1410,7 @@ pub fn chat_history(
             ui.set_width(ui.available_width());
             ui.add_space(SP1);
             for msg in &state.msgs {
-                msg_row(ui, avatar, msg);
+                msg_row_sized(ui, avatar, msg, body, line_h);
             }
             if thinking {
                 ui.horizontal(|ui| {
@@ -1458,6 +1476,17 @@ pub fn chat_compose(
 }
 
 pub fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMessage) {
+    msg_row_sized(ui, avatar, msg, T_BODY, 24.0);
+}
+
+/// 同 [`msg_row`]，正文与行高可指定（游客端大屏正文 18–20px，见评审第 9 项）。
+pub fn msg_row_sized(
+    ui: &mut egui::Ui,
+    avatar: Option<&TextureHandle>,
+    msg: &ChatMessage,
+    body: f32,
+    line_h: f32,
+) {
     // 气泡最多占阅读栏的 68%，长句自己折行；上下行距统一 SP3。
     let max_w = (ui.available_width() * 0.68).max(200.0);
     let bubble_shadow = egui::epaint::Shadow {
@@ -1501,9 +1530,9 @@ pub fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMess
                             ui.set_max_width(max_w);
                             ui.label(
                                 RichText::new(&msg.text)
-                                    .size(T_BODY)
+                                    .size(body)
                                     .color(C_INK)
-                                    .line_height(Some(24.0)),
+                                    .line_height(Some(line_h)),
                             );
                         });
                     if let Some(tag) = &msg.tag {
@@ -1529,9 +1558,9 @@ pub fn msg_row(ui: &mut egui::Ui, avatar: Option<&TextureHandle>, msg: &ChatMess
                         ui.set_max_width(max_w);
                         ui.label(
                             RichText::new(&msg.text)
-                                .size(T_BODY)
+                                .size(body)
                                 .color(Color32::WHITE)
-                                .line_height(Some(24.0)),
+                                .line_height(Some(line_h)),
                         );
                     });
             });
@@ -2025,26 +2054,77 @@ pub fn empty_state(
     _presence: Presence,
     _questions: &[String],
 ) -> Option<String> {
+    empty_state_scaled(ui, monster, 1.0)
+}
+
+/// 空态（可放大）：`k = 1.0` 为基准字号；游客端大屏按 1.15 倍排版
+/// （评审第 9 项：1600×1000 下正文 18–20px、内容区垂直居中偏上），
+/// 同时画「三小妖打卡路线」小图（评审第 15 项）。
+pub fn empty_state_scaled(ui: &mut egui::Ui, monster: &Monster, k: f32) -> Option<String> {
     // 首页只留三块：中间空态不放任何按钮/入口。
-    // 「选小妖 / 问一问」都在右下角设置抽屉里，这里只在没选中时给一句提示，
+    // 「选小妖 / 问一问」都在右下角设置抽屉里，这里只在空态给一句提示，
     // 不重复造入口。
-    let block_h = SP7 + H_CTRL * 2.0;
-    let top = ((ui.available_height() - block_h) * 0.42).max(SP5);
+    let block_h = (SP7 + H_CTRL * 2.0 + route_height(k)) * k;
+    let top = ((ui.available_height() - block_h) * 0.34).max(SP4);
     ui.add_space(top);
     ui.vertical_centered(|ui| {
         ui.label(
             RichText::new(format!("我是{}，{}的活儿归我。", monster.name, monster.role))
-                .size(T_BODY)
+                .size(T_BODY * k)
                 .color(C_INK),
         );
         ui.add_space(SP2);
         ui.label(
             RichText::new("想聊什么，点下面任意一句就行。")
-                .size(T_AUX)
+                .size(T_AUX * k)
                 .color(C_GREY),
         );
+        ui.add_space(SP5 * k);
+        route_map(ui, k);
     });
     None
+}
+
+fn route_height(k: f32) -> f32 {
+    // 圆点 14 + 街名标签 20 + 上下留白
+    (SP7 + 26.0) * k
+}
+
+/// 「三小妖打卡路线」：钟楼底街 → 县学街 → 蛟池塘街。
+///
+/// 纯界面示意，不引入地图与图片素材：一条细线串三个站点，
+/// 站点用黛青圆点、街名用三级小字，和正文不在一个视觉层级。
+fn route_map(ui: &mut egui::Ui, k: f32) {
+    let stops = ["钟楼底街", "县学街", "蛟池塘街"];
+    let w = (PAGE_MAX * 0.72)
+        .min(ui.available_width() - SP4 * 2.0)
+        .max(220.0);
+    let h = route_height(k) - SP2 * k;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    let pad = SP5 * k;
+    let line_y = rect.top() + 10.0 * k;
+    let left = rect.left() + pad;
+    let right = rect.right() - pad;
+    let painter = ui.painter();
+    // 主干线
+    painter.line_segment(
+        [egui::pos2(left, line_y), egui::pos2(right, line_y)],
+        egui::Stroke::new(1.5_f32, C_LINE),
+    );
+    for (i, name) in stops.iter().enumerate() {
+        let x = left + (right - left) * (i as f32 / (stops.len() - 1) as f32);
+        let c = egui::pos2(x, line_y);
+        painter.circle_filled(c, 6.0 * k, C_CARD);
+        painter.circle_stroke(c, 6.0 * k, egui::Stroke::new(1.5_f32, C_TEAL));
+        painter.circle_filled(c, 2.5 * k, C_GOLD);
+        let galley = painter.layout_no_wrap(
+            name.to_string(),
+            egui::FontId::new(T_AUX * k, egui::FontFamily::Proportional),
+            C_GREY,
+        );
+        let gx = (x - galley.size().x * 0.5).clamp(rect.left(), rect.right() - galley.size().x);
+        painter.galley(egui::pos2(gx, line_y + 10.0 * k), galley, C_GREY);
+    }
 }
 
 /// 历史列表里的一条（由调用方从业务数据投影出来，界面层不再回查业务）。
