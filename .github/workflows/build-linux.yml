@@ -6,4 +6,4 @@ jobs:
   skipped:
     runs-on: ubuntu-22.04
     steps:
-      - run: echo "probe branch: skipped"
+      - run: echo "probe branch skipped"

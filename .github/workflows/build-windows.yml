@@ -6,4 +6,4 @@ jobs:
   skipped:
     runs-on: windows-latest
     steps:
-      - run: echo "probe branch: skipped"
+      - run: echo "probe branch skipped"
