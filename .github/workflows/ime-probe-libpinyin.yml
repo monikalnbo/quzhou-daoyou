@@ -75,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           export LIBPINYIN_PREFIX="$PWD/build/install"
-          export LD_LIBRARY_PATH="$LIBPINYIN_PREFIX/lib:$LD_LIBRARY_PATH"
+          export LD_LIBRARY_PATH="$LIBPINYIN_PREFIX/lib:${LD_LIBRARY_PATH:-}"
           cargo build --release --manifest-path probe-b/step2/Cargo.toml -v
           echo "=== linked libs ==="
           ldd probe-b/step2/target/release/libpinyin-probe | grep -E "pinyin|glib|db" || true
@@ -85,6 +85,6 @@ jobs:
         run: |
           set -euo pipefail
           export LIBPINYIN_DATA="$PWD/build/install/lib/libpinyin/data"
-          export LD_LIBRARY_PATH="$PWD/build/install/lib:$LD_LIBRARY_PATH"
+          export LD_LIBRARY_PATH="$PWD/build/install/lib:${LD_LIBRARY_PATH:-}"
           probe-b/step2/target/release/libpinyin-probe | tee probe-out.txt
           echo "=== probe exit: $? ==="
