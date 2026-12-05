@@ -302,9 +302,11 @@ struct VisitorApp {
     /// 输入框的光标位置（字符下标）。键盘 / 候选按它插字，
     /// 每帧从 `TextEdit` 的 state 读出、写回，见 [`Self::apply_ask_key`]。
     ask_cursor: usize,
-    /// 系统中文输入法是否正在组字（由 winit 的 `Ime::Preedit` 带出来）：
+    /// 系统输入法的组字状态（纯状态机在 `sanguai_visitor::ime_guard`）：
     /// 组字中按回车不发送、不收起键盘，免得把半截拼音发出去。
-    ime_composing: bool,
+    ime_frame: ime_guard::ImeFrame,
+    /// 本帧是否禁止提交（出现过 IME 事件就禁止，含 commit 收尾的当帧）。
+    ime_block_submit: bool,
     /// 输入框的 egui id：键盘改完文本要把光标写回它的 state。
     ask_te_id: Option<egui::Id>,
     /// Linux 自绘拼音输入的中/英模式（Windows 恒为 En，中文交给系统输入法）。
@@ -380,6 +382,7 @@ use sanguai_visitor::idle::should_archive as context_should_archive;
 use sanguai_visitor::kiosk::{self, Gate, Key as VKey};
 use sanguai_visitor::cn_input::{self, Phase as CnPhase};
 use sanguai_visitor::kiosk_input::{self, AskKey, Layer as AskLayer};
+use sanguai_visitor::ime_guard;
 
 /// 启动时判断走哪条输入路：**有系统输入法用系统，没有才用内置键盘**。
 ///
@@ -589,7 +592,8 @@ impl VisitorApp {
             kbd_rect: None,
             ask_shift: false,
             ask_cursor: 0,
-            ime_composing: false,
+            ime_frame: ime_guard::ImeFrame::default(),
+            ime_block_submit: false,
             ask_te_id: None,
             cn_phase: CnPhase::En,
             cn_candidates: Vec::new(),
@@ -1020,12 +1024,12 @@ impl VisitorApp {
     /// 光标前是不是还挂着一小段没上屏的拼音。
     ///
     /// * Windows：系统输入法组字时 egui 会发 `ImeEvent::Preedit` / `Commit`，
-    ///   组字中给 [`Self::ime_composing`] 置真（在 `update` 里读 `ctx.input`）；
+    ///   状态机 `ime_guard` 在 `update` 里逐帧算出 [`Self::ime_frame`]；
     /// * Linux：自绘输入没有 preedit，判断按「光标前连着的字母串能在词库里查到候选」。
     ///
     /// 两种情况下回车/发送都不该把半截拼音当成问题发出去。
     fn ask_pending_pinyin(&self) -> bool {
-        if self.ime_composing {
+        if self.ime_block_submit {
             return true;
         }
         if self.builtin_input() && self.cn_phase == CnPhase::Zh {
@@ -2092,20 +2096,25 @@ impl eframe::App for VisitorApp {
         // 组字中回车必须交给输入法上屏，不能当「发送」（见下面的发送判定）。
         // 注意：这些事件只用于「能不能发」这一个开关，真正的 preedit 渲染与
         // commit 插字由 egui 自己的 `TextEdit` 处理（见 tests/ime_input.rs）。
-        let ime_state = ctx.input(|i| {
-            let mut composing = self.ime_composing;
-            for ev in &i.events {
-                if let egui::Event::Ime(ime) = ev {
-                    match ime {
-                        egui::ImeEvent::Enabled => composing = true,
-                        egui::ImeEvent::Preedit(t) => composing = !t.is_empty(),
-                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => composing = false,
-                    }
-                }
-            }
-            composing
+        // 状态机是纯函数（`sanguai_visitor::ime_guard`），CI 单测覆盖。
+        let ime_frame = ctx.input(|i| {
+            sanguai_visitor::ime_guard::step(
+                self.ime_frame,
+                i.events.iter().filter_map(|ev| match ev {
+                    egui::Event::Ime(ime) => Some(match ime {
+                        egui::ImeEvent::Enabled => ime_guard::ImeSignal::Enabled,
+                        egui::ImeEvent::Preedit(t) => ime_guard::ImeSignal::Preedit(!t.is_empty()),
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                            ime_guard::ImeSignal::Finish
+                        }
+                    }),
+                    _ => None,
+                }),
+            )
         });
-        self.ime_composing = ime_state;
+        self.ime_frame = ime_frame;
+        // 本帧出现过 IME 事件就不许提交（上面的 Enter 判定会在本帧之前读到它）。
+        self.ime_block_submit = ime_frame.blocks_submit();
         self.run_demo(ctx);
         if self.thinking {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -2384,7 +2393,8 @@ impl eframe::App for VisitorApp {
                         // 单行 TextEdit 收到回车会交出焦点，所以用 lost_focus + 同帧回车判定，
                         // 与 egui 官方文档推荐的写法一致。
                         // IME 正在组字时回车是「上屏」，不是「发送」：半截拼音不许发出去。
-                        if !self.ime_composing
+                        // `ime_block_submit` 在 commit 的当帧也为真，等下一帧再放行。
+                        if !self.ime_block_submit
                             && resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         {
@@ -2401,7 +2411,7 @@ impl eframe::App for VisitorApp {
                         // Key 事件，`lost_focus` 会为真 —— 这时键盘上按过回车
                         // （`key_pressed`，不是 `key_released`）就绝不能发。
                         // 为了兼顾「用鼠标点了发送键」这种不影响焦点的路径，这里不分
-                        // 平台统一按 `ime_composing` + 光标拼音判断，见 `ask_pending_pinyin`。
+                        // 平台统一按 `ime_block_submit` + 光标拼音判断，见 `ask_pending_pinyin`。
                         let send_live = can_ask
                             && !self.ask_text.trim().is_empty()
                             && !self.ask_pending_pinyin();

@@ -17,7 +17,10 @@
 - **拉起失败兜底**：运行时 `ensure_system_keyboard` 拉起失败当场切回内置键盘并展开，
   不会卡在「两边都没有、打不了字」
 - 两路互斥：`builtin_keyboard_visible` 硬闸保证系统路永不出自绘键盘，同一帧两层不同时占位
-- 修复 v0.4.0 两条 `cn_input` 单测的错误断言（`delete_before`/`replace_before` 超界与光标语义）
+- 输入闸门抽成纯状态机 `visitor/src/ime_guard.rs`：组字中回车/点发送一律拦下，
+  commit 当帧也不放行，下一帧无 IME 事件才恢复（`ime_input.rs` 的 UI 测试同用这一套）
+- 修复 v0.4.0 两条 `cn_input` 单测的错误断言（`delete_before`/`replace_before` 超界与光标语义），
+  并按 egui 0.29 实际行为修正 `ime_input.rs` 两处期望（裸 commit 不插字、commit 后退格删刚上屏字）
 - 退出管理员密码门不变（仍用自绘密码键盘，不依赖系统输入法）
 - 如实说明：内置键盘不做中文全拼合成，只有 ~100 条景区常用词简化拼音候选；
   Windows 中文依赖管理员系统预置输入法

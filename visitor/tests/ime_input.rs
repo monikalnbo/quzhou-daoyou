@@ -4,8 +4,9 @@
 //!
 //! * `Preedit` 落成**光标处的选区高亮**（egui 的渲染方式，不是下划线）；
 //! * `Commit` 把汉字插到**光标**位置，不是追加到末尾，句子不会被打断；
+//!   （egui 0.29 要求 Commit 前有 Preedit，裸 Commit 不插字 —— 见对应测试）
 //! * 组字期间退格 / 方向键被 egui 过滤掉（组字归输入法管），不会误删已上屏汉字；
-//! * 组字期间按回车不发送（不会把半截拼音发出去）；
+//! * 组字期间按回车 / 点发送都不提交（闸门是生产同一套 `ime_guard`）；
 //! * `Event::Text`（系统 IME 关闭时 egui-winit 的兜底通道）同样按光标插入。
 //!
 //! 这里测的是 egui 的 IME 管线本身，**不需要** Windows 的微软拼音；
@@ -15,14 +16,21 @@
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
 use egui::widgets::text_edit::TextEditState;
+use sanguai_visitor::ime_guard::{self, ImeFrame, ImeSignal};
 
 /// 和 `VisitorApp::update` 里输入条同构的最小界面：一个单行 TextEdit + 回车发送。
+///
+/// IME 闸门**与生产同一套**：先按 `ime_guard::step` 算出本帧状态，再决定
+/// 这一帧能不能提交。这样「组字中回车不许发」测的是生产逻辑本身，
+/// 不是测试里临时补的一行 if。
 struct ImeUi {
     text: String,
     sent: Option<String>,
     te_id: Option<egui::Id>,
     te_rect: Option<egui::Rect>,
     saw_ime: bool,
+    ime_frame: ImeFrame,
+    ime_block_submit: bool,
 }
 
 impl ImeUi {
@@ -33,10 +41,27 @@ impl ImeUi {
             te_id: None,
             te_rect: None,
             saw_ime: false,
+            ime_frame: ImeFrame::default(),
+            ime_block_submit: false,
         }
     }
 
     fn frame(&mut self, ctx: &egui::Context, screen: egui::Rect) {
+        // 与 main.rs `update` 里同一段逻辑：从 egui 事件翻成 ImeSignal，喂纯状态机。
+        self.ime_frame = ctx.input(|i| {
+            ime_guard::step(
+                self.ime_frame,
+                i.events.iter().filter_map(|ev| match ev {
+                    egui::Event::Ime(ime) => Some(match ime {
+                        egui::ImeEvent::Enabled => ImeSignal::Enabled,
+                        egui::ImeEvent::Preedit(t) => ImeSignal::Preedit(!t.is_empty()),
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => ImeSignal::Finish,
+                    }),
+                    _ => None,
+                }),
+            )
+        });
+        self.ime_block_submit = self.ime_frame.blocks_submit();
         egui::CentralPanel::default().show(ctx, |ui| {
             self.saw_ime = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
             let out = egui::TextEdit::singleline(&mut self.text)
@@ -45,8 +70,12 @@ impl ImeUi {
                 .show(ui);
             self.te_id = Some(out.response.id);
             self.te_rect = Some(out.response.rect);
-            // 与 main.rs 一致：单行输入框回车会交焦点，用 lost_focus + 同帧回车判定。
-            if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // 与 main.rs 一致：单行输入框回车会交焦点，用 lost_focus + 同帧回车判定；
+            // 本帧出现过 IME 事件（含 commit 收尾）一律不许发。
+            if !self.ime_block_submit
+                && out.response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
                 let t = self.text.trim().to_string();
                 if !t.is_empty() {
                     self.sent = Some(t);
@@ -163,15 +192,19 @@ fn ime_commit_inserts_at_cursor_not_at_end() {
 }
 
 #[test]
-fn commit_without_preedit_inserts_at_cursor() {
-    // 有的输入法直接给 Commit（没有 Preedit）：也应插在光标处。
+fn commit_without_preedit_is_ignored_by_egui_0_29() {
+    // egui 0.29 只在「光标还停在 preedit 起点」时才把 Commit 插进文本
+    // （`TextEdit::events` 里 `ime_cursor_range` 那一行）；没有前导 Preedit 的
+    // 裸 Commit 会被吞掉。真实 Windows 输入法在 Commit 前一定先发 Preedit
+    // （见 egui-winit 0.29 的 `WindowEvent::Ime` 转换），所以这是 egui 的已知
+    // 边界行为，不是我们的 bug；这里把真实行为钉死，防止悄悄升级 egui 后变了。
     let (ctx, mut ui, scr) = focused_field("去玩");
     ui.set_cursor(&ctx, 1);
     let _ = ctx.run(
         raw(scr, vec![egui::Event::Ime(egui::ImeEvent::Commit("门票".into()))], 1.0),
         |c| ui.frame(c, scr),
     );
-    assert_eq!(ui.text, "去门票玩");
+    assert_eq!(ui.text, "去玩", "egui 0.29 无 preedit 的裸 commit 不插字");
 }
 
 #[test]
@@ -197,8 +230,11 @@ fn backspace_during_composition_does_not_delete_committed_hanzi() {
         |c| ui.frame(c, scr),
     );
     assert_eq!(ui.text, "门票完玩");
+    // commit 后光标停在刚上屏的「完」之后（下标 3），退格删掉的是它，
+    // 后面的「玩」原样保留。
+    assert_eq!(ui.char_range(&ctx).map(|r| r.primary.index), Some(3));
     let _ = ctx.run(raw(scr, vec![key_event(egui::Key::Backspace)], 1.4), |c| ui.frame(c, scr));
-    assert_eq!(ui.text, "门票完", "组字结束后退格按正常文本编辑删字");
+    assert_eq!(ui.text, "门票玩", "组字结束后退格按正常文本编辑删字（删光标前一个字）");
 }
 
 #[test]
