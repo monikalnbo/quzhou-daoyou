@@ -173,7 +173,7 @@ impl Kiosk {
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
-                let ui = ui.new_child(
+                let mut ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(panel)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
