@@ -608,8 +608,17 @@ jobs:
 
             ## 下载哪个
 
-            - **Windows**：下 `SanXiaoYao-Windows-${{ github.ref_name }}.zip`，解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
-            - **Linux**：下 `SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz`：
+            Windows 有两个版本，按现场条件二选一：
+
+            | 版本 | 文件名 | 打中文的条件 | 体积 |
+            |------|--------|--------------|------|
+            | **A 版 · 内嵌输入法** | `SanXiaoYao-Windows-A-embedded-ime-${{ github.ref_name }}.zip` | 主机**什么都不用装**，自带 librime 引擎 + 65,125 条词库 | 比 B 大约 5 MB |
+            | **B 版 · 仅系统输入法** | `SanXiaoYao-Windows-B-system-ime-${{ github.ref_name }}.zip` | 主机必须**先装好中文输入法**（微软拼音即可）；没有就打不出中文 | 比 A 小约 5 MB |
+
+            （Release 资产名用英文是为了下载稳定；Actions 里的 artifact 名仍带中文，两者同一个包。）
+
+            - **Windows**：解压后进 `visitor/`、`merchant/`、`support/` 任选一端双击 exe 运行（exe 和 dll 必须留在同一个文件夹）。只要后台就运行 `server/` 里的 exe。
+            - **Linux**：下 `SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz`（只有 A 版，内嵌输入法）：
               ```bash
               tar -xzf SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz
               cd SanXiaoYao-Linux
