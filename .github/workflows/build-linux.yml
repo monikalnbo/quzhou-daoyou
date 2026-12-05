@@ -114,6 +114,18 @@ jobs:
           control_layer/dist/sanguai-control --selftest
           echo "==== 控制层单文件程序自检通过 ===="
 
+      # 回归：打包版配置曾经写进 /tmp/_MEI*，进程一退配置和 token 就没了。
+      # 这里用**真的 PyInstaller 单文件程序**做一次 kill/重启往返。
+      # 逻辑放在 scripts/linux-package/control_roundtrip.py，避免 YAML 里嵌多行 Python。
+      - name: Control layer config survives restart (packaged binary)
+        run: |
+          set -euo pipefail
+          python3 scripts/linux-package/control_roundtrip.py --bin control_layer/dist/sanguai-control
+          if compgen -G "/tmp/_MEI*/config.json" >/dev/null; then
+            echo "配置仍写进了 /tmp/_MEI*" >&2; exit 1
+          fi
+          echo "==== 控制层配置重启往返通过（配置在二进制同目录、0600、token 不变）===="
+
       # 打包形态：SanXiaoYao-Linux/ 一个目录 → SanXiaoYao-Linux.tar.gz
       # 里面三端可执行文件 + 各自 .so、控制层单文件、start.sh、README.txt。
       - name: Package SanXiaoYao-Linux.tar.gz
