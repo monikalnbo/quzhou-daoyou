@@ -168,14 +168,18 @@ fn main() {
     let set = unsafe { pinyin_set_options(context, options) };
     println!("pinyin_set_options: {set}");
 
-    // 词级 → 短句 → 长句，逐步加长；带空格和不带空格各测。
+    // 词级 → 短句 → 长句，逐步加长。
+    // 注意：libpinyin 的全拼解析器不接受空格分隔，空格处就停止解析
+    // （step2-d 实测 "ni hao" 只解析出 2，"qing wen ..." 只解析出 4）。
+    // 正确输入是连写拼音，或用单引号 ' 当分隔符。
     let cases: &[&str] = &[
-        "quzhou",                                // 词级：衢州
-        "ni hao",                                // 词级：你好
-        "wo xiang qu quzhou",                    // 短句：我想去衢州
-        "jintian tianqi zhende henhao",          // 句子：今天天气真的很好
-        "women mingtian qu jianglangshan wan ba", // 长句：我们明天去江郎山玩吧
-        "qing wen jianglangshan menpiao duoshao qian", // 更长：请问江郎山门票多少钱
+        "quzhou",                                       // 词级：衢州
+        "nihao",                                        // 词级：你好
+        "woxiangququzhou",                              // 短句：我想去衢州
+        "jintiantianqizhendehenhao",                    // 句子：今天天气真的很好
+        "womenmingtianqujianglangshanwanba",            // 长句：我们明天去江郎山玩吧
+        "qingwenjianglangshanmenpiaoduoshaoqian",       // 更长：请问江郎山门票多少钱
+        "qing'wen'jianglangshan'menpiao'duoshao'qian",  // 同上，单引号分隔对照
     ];
 
     let mut results = Vec::new();
