@@ -370,23 +370,23 @@ jobs:
           if ($ctrlReadme) { Copy-Item $ctrlReadme.FullName "dist-b/control_layer/README.md" }
           & "dist-b/control_layer/sanguai-control.exe" --selftest
           if ($LASTEXITCODE -ne 0) { throw "包内控制层自检失败" }
-          # 自检会真起控制层，在 exe 旁边落下一份数据库目录；以前没清，
-          # v0.5.2 tag 打包时就撞上「zip 里混进了本地库」而失败。
-          # 控制层用独立的配置目录，运行 residue 只会落在它自己的落盘位置
-          # （cwd 或 exe 同目录），两处都清。
-          $ctrlDirs = @("dist-b/control_layer")
-          foreach ($root in @((Get-Location).Path, (Resolve-Path "dist-b/control_layer").Path)) {
-            Get-ChildItem $root -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue |
-              ForEach-Object { $ctrlDirs += $_.FullName }
-          }
-          foreach ($p in $ctrlDirs) {
-            Get-ChildItem $p -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+          # 前面几条运行步骤都会留下数据库 / 日志：控制层 --selftest 会落库，
+          # 运行闸门真起 dist-b/server/sanguai-server.exe（数据目录默认在 exe 旁的
+          # data/ 下），于是 dist-b/server/data/sanguai_admin_db 就出现了。
+          # v0.5.2 tag 打包正因为没清这些而红（zip 里混进了本地库）。
+          # 这里在打包前把整个 dist-b 递归扫一遍，清不掉就红。
+          $junk = @()
+          $junk += Get-ChildItem dist-b -Recurse -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue
+          $junk += Get-ChildItem dist-b -Recurse -Directory -Filter "logs" -ErrorAction SilentlyContinue
+          $junk += Get-ChildItem dist-b -Recurse -File -Filter "*.log" -ErrorAction SilentlyContinue
+          foreach ($p in $junk) {
+            Write-Host "打包前清运行残留：$($p.FullName)"
+            Remove-Item $p.FullName -Recurse -Force
           }
           $leftover = @()
-          foreach ($p in $ctrlDirs) {
-            $leftover += Get-ChildItem $p -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue
-          }
-          if ($leftover.Count -gt 0) { throw "控制层自检残留清不掉：$($leftover.FullName -join ', ')" }
+          $leftover += Get-ChildItem dist-b -Recurse -Directory -Filter "sanguai*_db" -ErrorAction SilentlyContinue
+          $leftover += Get-ChildItem dist-b -Recurse -Directory -Filter "logs" -ErrorAction SilentlyContinue
+          if ($leftover.Count -gt 0) { throw "运行残留清不掉：$($leftover.FullName -join ', ')" }
 
           # 清单在控制层之前生成，这里补一行，避免清单与实际包内容不一致。
           $ctrlLen = (Get-Item "dist-b/control_layer/sanguai-control.exe").Length
