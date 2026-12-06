@@ -176,7 +176,7 @@ while [ "$i" -le "$#" ]; do
     --data-dir=*)   DATA_ARG="${arg#*=}" ;;
     --version|--prefix|--bin-dir|--tmp-dir|--work-dir|--data-dir)
       i=$((i + 1))
-      [ "$i" -le "$#" ] || die "$arg 后面要跟一个值，例如 $arg v0.5.12。" "看 --help 的用法。" 64
+      [ "$i" -le "$#" ] || die "$arg 后面要跟一个值，例如 $arg v0.5.13。" "看 --help 的用法。" 64
       case "$arg" in
         --version)  VERSION_ARG="${!i}" ;;
         --prefix)   PREFIX_ARG="${!i}" ;;
@@ -785,8 +785,12 @@ SH
     fi
   fi
   if [ "$fetched" -eq 1 ]; then
-    printf '#!/usr/bin/env bash\nexec bash %q --check\n' "$PREFIX/install.sh" > "$tmpbin/sanguai-check"
-    printf '#!/usr/bin/env bash\nexec bash %q --uninstall "$@"\n' "$PREFIX/install.sh" > "$tmpbin/sanguai-uninstall"
+    # 启动器把安装路径原样传过去：启动器自身不读 .install-state，
+    # 靠 install.sh 里按记录找回路径也行，但显式传参最稳（例如 root 装、普通用户跑）。
+    printf '#!/usr/bin/env bash\nexec bash %q --check --prefix %q --bin-dir %q --data-dir %q\n' \
+      "$PREFIX/install.sh" "$PREFIX" "$BIN_DIR" "$DATA_ROOT" > "$tmpbin/sanguai-check"
+    printf '#!/usr/bin/env bash\nexec bash %q --uninstall --prefix %q --bin-dir %q --data-dir %q "$@"\n' \
+      "$PREFIX/install.sh" "$PREFIX" "$BIN_DIR" "$DATA_ROOT" > "$tmpbin/sanguai-uninstall"
     as_root install -m 0755 "$tmpbin/sanguai-check" "$BIN_DIR/sanguai-check" 2>/dev/null || true
     as_root install -m 0755 "$tmpbin/sanguai-uninstall" "$BIN_DIR/sanguai-uninstall" 2>/dev/null || true
   else

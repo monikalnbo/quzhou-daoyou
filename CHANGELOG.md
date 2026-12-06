@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.5.13（2026-12-06）
+
+继续修 `install.sh` 自检 / 卸载在**自定义路径**下失灵（v0.5.12 只兜住了标准目录）：
+
+- 根因：`--prefix $HOME/opt` 这类任意路径不在 v0.5.12 的查找清单里
+  （清单只有 `~/.sanxiaoyao`、`/opt/sanxiaoyao`、XDG share、`/var/lib/sanxiaoyao`），
+  而 `sanguai-check` / `sanguai-uninstall` 启动器调用脚本时不带路径，
+  于是照样去找 `/opt/sanxiaoyao`，CI 上 `install-script` 因此仍红。
+- 修法：生成两个启动器时把安装时的 `--prefix` / `--bin-dir` / `--data-dir`
+  直接写进命令，启动器不再靠猜路径；`.install-state` 兜底逻辑保留。
+- 程序代码未改，只有脚本和版本号。
+
 ## v0.5.12（2026-12-06）
 
 修 `install.sh` 一个真 bug（只在**非默认路径**安装时才暴露，CI 上抓到的）：

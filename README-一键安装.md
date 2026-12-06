@@ -61,7 +61,7 @@ sudo sanguai-uninstall --purge
 正式版 Release 都带预编译包，**机器慢或磁盘小就想快，加 `--prebuilt`**。想指定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/monikalnbo/quzhou-daoyou/main/install.sh | bash -s -- --version v0.5.12
+curl -fsSL https://raw.githubusercontent.com/monikalnbo/quzhou-daoyou/main/install.sh | bash -s -- --version v0.5.13
 ```
 
 > 如果指定版本没有预编译包，脚本会自动退回源码编译，并在屏幕上告诉你。
@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/monikalnbo/quzhou-daoyou/main/insta
 [√] github.com 可访问
 
 == 第 3 步：下载官方预编译包（不装 Rust、不编译） ==   ← --prebuilt 才有
-  安装包：SanXiaoYao-Linux-v0.5.12.tar.gz（版本 v0.5.12）
+  安装包：SanXiaoYao-Linux-v0.5.13.tar.gz（版本 v0.5.13）
   [√] SHA-256 校验通过（与 Release 记录一致）
   [√] 解压完成
 
