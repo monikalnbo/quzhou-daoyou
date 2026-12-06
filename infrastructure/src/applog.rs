@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 
 /// 单个日志文件的体积上限（5MB），超过就换新文件。
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -659,14 +659,6 @@ pub fn mask(secret: &str) -> String {
     let head: String = secret.chars().take(2).collect();
     let tail: String = secret.chars().skip(n - 2).collect();
     format!("{head}******{tail}")
-}
-
-/// 解析启动时间（给需要按时间命名的地方用，目前仅测试用）。
-#[allow(dead_code)]
-pub fn launched_at() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

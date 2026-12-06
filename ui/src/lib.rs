@@ -1813,46 +1813,6 @@ pub fn chat_panel(
     chat_compose(ui, state, chips_qa, show_tools, false, None)
 }
 
-/// 推荐 chips + 快捷 chips 两行。
-#[allow(dead_code)]
-fn chip_rows(
-    ui: &mut egui::Ui,
-    state: &ChatState,
-    chips_qa: &[QaEntry],
-    show_tools: bool,
-    action: &mut Option<ChatAction>,
-) {
-    if !state.suggestions.is_empty() {
-        let suggestions = state.suggestions.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("试试问：").size(FS_SUB).color(C_GREY));
-            for q in &suggestions {
-                if chip(ui, q) {
-                    *action = Some(ChatAction::Send(q.clone()));
-                }
-            }
-        });
-        ui.add_space(SP2);
-    }
-
-    ui.horizontal_wrapped(|ui| {
-        for qa in chips_qa.iter().take(6) {
-            if chip(ui, &qa.q) {
-                *action = Some(ChatAction::Send(qa.q.clone()));
-            }
-        }
-        if show_tools {
-            if ghost_button(ui, "讲个故事").clicked() {
-                *action = Some(ChatAction::Story);
-            }
-            if ghost_button(ui, "三小妖打卡线").clicked() {
-                *action = Some(ChatAction::Route);
-            }
-        }
-    });
-    ui.add_space(SP2);
-}
-
 /// 输入行：回车或点「发送」提交，输入为空不提交。
 ///
 /// 输入框吃掉「一行剩下的全部宽度」，发送按钮固定 `H_CTRL` 高靠右；

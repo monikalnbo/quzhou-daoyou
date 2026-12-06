@@ -1327,20 +1327,6 @@ async fn quota_consume(State(st): State<ServerState>, Query(q): Query<QuotaQuery
     }
 }
 
-/// 游客端错误文案：只回一句人话。
-///
-/// 外壳仍是 `{code,message,data,request_id}`（由 envelope 统一包），但游客界面
-/// 不该出现 `code=40201`、堆栈、内部诊断信息，所以这里不给 message 拼接码值。
-#[allow(dead_code)]
-fn visitor_err(e: ApiError) -> Response {
-    let msg = if e.code == crate::api_contract::code::QUOTA_EXHAUSTED {
-        "今天的免费次数用完了，明天再来吧".to_string()
-    } else {
-        "刚刚没连上小妖，稍后再试".to_string()
-    };
-    (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), msg).into_response()
-}
-
 async fn create_order(
     State(st): State<ServerState>,
     Json(req): Json<CreateOrderRequest>,

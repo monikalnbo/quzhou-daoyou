@@ -359,9 +359,6 @@ struct VisitorApp {
     // ── 本轮新增：文件配置 / 键盘 / 离线 / 首次引导 ─────────────────────────
     /// 设置项（小妖 / 音量 / 动画 / 字号 / 是否已完成首次引导），落本地配置文件。
     prefs: Prefs,
-    /// 配置文件真实路径（启动时打日志，验收时直接看这一行）。
-    #[allow(dead_code)]
-    prefs_path: PathBuf,
     /// 首次打开（没有配置、也没有历史）→ 先选一只小妖，只出现一次。
     guide_open: bool,
     /// 后台探活：独立的快速 ping（1.5s 连接超时），结果走 channel 回主线程。
@@ -638,7 +635,6 @@ impl VisitorApp {
             last_volume: pf.volume,
             last_telemetry: pf.telemetry_enabled,
             prefs: pf,
-            prefs_path: pf_path,
             guide_open: first_run,
             online: false,
             ping_tx,

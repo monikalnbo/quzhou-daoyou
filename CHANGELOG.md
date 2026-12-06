@@ -1,5 +1,21 @@
 # 更新日志
 
+## v0.5.10（2026-12-06）
+
+把 v0.5.9 留下的 4 处 `#[allow(dead_code)]` 真正删掉（不是再压一条 allow）：
+
+- `infrastructure` `visitor_err`：礼貌文案已由 `chat()` 里的 402 分支直接返回，
+  这个函数没人调；接到 `quota_consume` 上会让管理端错误文案变游客话、丢掉精确 message，故删除。
+- `infrastructure` `launched_at`：注释写「仅测试用」，但单测里没有一处调用；连同
+  因此没用的 `Duration` / `UNIX_EPOCH` import 一起去掉。
+- `ui` `chip_rows`：仓库里零调用，聊天区走 `chat_compose` 自带 chips、游客端另有
+  `quick` 胶囊行；删除后 `ghost_button` 仍有 15 处调用。
+- `visitor` `prefs_path` 字段：只赋值从未读取（启动日志用局部变量 `pf_path`），删字段。
+
+改后 `#[allow(dead_code)]` 从 15 处降到 11 处，剩下的全部是 C-ABI 布局所需、
+Rime 占位类型或已登记「待接线」的。编译验证见对应 run（`<RUN_IDS>`）。
+
+
 ## v0.5.9（2026-12-06）
 
 把编译日志里的 warning 清到 0（一处代码行为都没改，只删死代码、补 cfg、修构建配置）：
