@@ -27,9 +27,20 @@ cd "$REPO_ROOT"
 
 VERSION="${SANGUAI_VERSION:-}"
 if [ -z "$VERSION" ]; then
-  VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+  # 注意：仓库根的 Cargo.toml 是纯虚拟 workspace（没有 [package]/version 行），
+  # 以前这里 grep 根清单会退出 1，套在 $( ) 里被 set -e 直接掐死、整步静默失败。
+  # 所以按「真实 crate 清单」取，取不到也给出声。
+  for manifest in domain/Cargo.toml application/Cargo.toml server/Cargo.toml; do
+    [ -f "$manifest" ] || continue
+    VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest" | head -n1)"
+    [ -n "$VERSION" ] && break
+  done
 fi
-[ -n "$VERSION" ] || { echo "读不出版本号：请在仓库根目录运行，或设 SANGUAI_VERSION" >&2; exit 1; }
+[ -n "$VERSION" ] || {
+  echo "读不出版本号：可在仓库根目录运行，或设 SANGUAI_VERSION=x.y.z" >&2
+  exit 1
+}
+printf '版本：%s\n' "$VERSION"
 ARCH="amd64"
 OUT_DIR="${1:-dist-deb}"
 STAGE="$OUT_DIR/stage"
