@@ -36,7 +36,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.15"
+VERSION = "0.5.16"
 DEFAULT_PORT = 8650
 DEFAULT_RUST = "http://127.0.0.1:8642"
 DEFAULT_APP_TOKEN = "sanguai-demo"
@@ -633,9 +633,24 @@ def selftest():
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as r:
-            body = json.loads(r.read().decode("utf-8"))
-        assert r.status == 200, r.status
+        # Windows 上刚起线程时偶发 connect/read 超时（tag v0.5.15 的 CI 就栽在这里）。
+        # 自检是「确认这个进程起得来」，不是测网络，所以给端口最多 10 秒就绪时间，
+        # 每次单发 5 秒超时、失败重试，避免把 runner 抖动当成代码缺陷。
+        last = None
+        for attempt in range(10):
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/healthz", timeout=5
+                ) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                status = r.status
+                break
+            except (TimeoutError, urllib.error.URLError, ConnectionError) as e:  # noqa: BLE001
+                last = e
+                time.sleep(0.5 + 0.5 * attempt)
+        else:
+            raise AssertionError(f"healthz 10 次重试仍失败：{last}")
+        assert status == 200, status
         assert body["status"] == "ok", body
         assert body["rust_reachable"] is False, body
         # 非法配置：必须 400 且生效值不变

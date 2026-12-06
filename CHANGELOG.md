@@ -1,5 +1,19 @@
 # 更新日志
 
+## v0.5.16（2026-12-06）
+
+修 tag `v0.5.15` 的 GitHub Actions「Build Windows（A 版）」失败：
+
+- **控制层自检在 Windows runner 上偶发超时**：`control_layer/main.py` 的
+  `selftest()` 起线程后立刻用 `urllib.request.urlopen(..., timeout=3)` 打
+  `/healthz`，在 GitHub 的 Windows runner 上偶发 `TimeoutError: timed out`
+  （同一份代码在 main 推送和 Linux 上一直通过）。自检目的是确认进程能起来，
+  不是测网络。修法：给端口最多 10 次重试、单次 5 秒、指数退避，超时/连接拒绝
+  都重试，仍失败才报错。
+- **连带失败**：控制层 artifact 是 A 版 zip 的依赖，它失败导致打包步骤
+  `no artifact matches`。自检稳定后该链路恢复。
+- 程序代码未改，只有自检逻辑、版本号与文档。
+
 ## v0.5.15（2026-12-06）
 
 修 `install.sh` 在**真实干净 Debian 12 机器**（真 SSH、真 apt、真 cargo 编译）上跑出来的 2 个问题：
