@@ -500,10 +500,28 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/domain_answer_policy.log
           for c in unrelated_questions_never_answer_from_kb real_questions_hit_with_confidence \
             raising_threshold_turns_hits_into_misses answer_text_comes_only_from_the_top_hit \
+            short_words_hit_but_vague_short_words_do_not \
             old_ai_settings_without_threshold_gets_default; do
             grep -q "$c" /tmp/domain_answer_policy.log || { echo "领域层用例没出现在输出里：$c" >&2; exit 1; }
           done
           echo "==== 领域层问答策略单测通过 ===="
+
+      # v0.5.9 短词匹配回归：拿**线上真知识库**（assets/kb.json）跑三类用例——
+      # 短词（门票/厕所在哪/停车）要命中、完整问句照常命中、无关问题必须仍兜底。
+      - name: "Integration test (real KB short words)"
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-infrastructure --test kb_short_words -- --test-threads=1 --nocapture 2>&1 | tee /tmp/kb_short_words.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "短词匹配回归失败（退出码 $code），原文见上" >&2; exit 1; fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/kb_short_words.log
+          grep -q '短词「门票」' /tmp/kb_short_words.log
+          grep -q '短词「厕所在哪」' /tmp/kb_short_words.log
+          grep -q '短词「停车」' /tmp/kb_short_words.log
+          grep -q '无关问题「你们店几点关门」→ 未命中' /tmp/kb_short_words.log
 
       - name: "Unit tests (fault segments / classify_fault)"
         timeout-minutes: 25

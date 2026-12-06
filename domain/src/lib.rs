@@ -335,18 +335,43 @@ impl AnswerPolicy {
 pub struct MatchingService;
 
 impl MatchingService {
+/// 短词问法的固定分：34，能过默认阈值 30，但比「关键词整词命中」的 40 低一档
+/// ——短词信息量少，长词命中永远排在它前面。
+pub const SHORT_WORD_SCORE: i64 = 34;
+
+/// 算作「短词问法」的最大字数（2–4 字）。
+const SHORT_QUERY_MAX_LEN: usize = 4;
+
+/// 2–4 字但**没有实义**的问法片段：命中关键词也不给分，否则「什么」「几点」
+/// 这类词会命中所有含它的关键词，等于把阈值放水。
+const SHORT_QUERY_STOP: [&str; 20] = [
+"什么", "怎么", "哪里", "哪家", "多少", "几点", "可以", "有没", "没有", "在哪",
+"是谁", "一个", "这个", "那个", "怎么走", "多少钱", "好不好", "有没有", "为什么", "怎么样",
+];
+
+/// 输入是不是一个真正有信息量的短词（2–4 字、且不在虚词表里）。
+fn is_short_query(input: &str) -> bool {
+let n = input.chars().count();
+(2..=SHORT_QUERY_MAX_LEN).contains(&n) && !SHORT_QUERY_STOP.contains(&input)
+}
+
 /// 一条知识对一句提问的匹配分，**归一化到 0–100**。
 ///
 /// 打分规则（可解释、可调试）：
 /// * 命中关键词（必须是输入里连续出现的整词）：按「命中最长的那个词」给分，
 ///   字数为 L 时得 `40 + 8*(L-2)`，即 2 字 40、3 字 48、5 字 64、9 字及以上
 ///   封顶 100——「江郎山门票」这类长词一出现就是强命中；
-/// * 没命中关键词时，才看标准问法与输入的二字片段重合：**至少 3 段、且重合
+/// * 短词问法：输入本身是 **2–4 字、且不是虚词**（「什么」「怎么」「几点」……
+///   不算），而它正好是某条知识关键词的一部分时，给 `SHORT_WORD_SCORE`（34 分，
+///   略高于默认阈值 30）。这是为了让「门票」「停车」「厕所在哪」这类**短词**能
+///   命中对应条目——只认「是关键词的一部分」，不认「关键词是输入的一部分」，
+///   因此「你们店几点关门」不会因为含「几点」就命中「几点能入住」；
+/// * 以上都不中，才看标准问法与输入的二字片段重合：**至少 3 段、且重合
 ///   长度占标准问法 20% 以上**才给分，最高 35 分（比默认阈值 30 略高），
 ///   短词 / 通用问法片段（「什么」「怎么」「哪家」……）一律不算。
 ///
 /// 这样无关问题（「你们店几点关门」「今天天气怎么样」）拿不到分，
-/// 而「胡柚怎么保存」「江郎山多少钱」这类真问题能稳稳过阈值。
+/// 而「胡柚怎么保存」「江郎山多少钱」「门票」「停车」这类真问题能过阈值。
 pub fn score(entry: &QaEntry, input: &str) -> i64 {
 let input = input.trim();
 if input.is_empty() {
@@ -364,7 +389,11 @@ if best_kw_len > 0 {
 // 2 字 40 / 3 字 48 / 5 字 64 …… 9 字及以上 100。
 return (40 + 8 * (best_kw_len as i64 - 2)).clamp(40, 100);
 }
-// 2) 弱信号：标准问法的二字片段重叠。必须先过「至少 3 段」的硬门槛，
+// 2) 短词问法：2–4 字的实词，是某条关键词的一部分就算命中（34 分）。
+if is_short_query(&input) && entry.k.iter().any(|kw| kw.contains(&input)) {
+return SHORT_WORD_SCORE;
+}
+// 3) 弱信号：标准问法的二字片段重叠。必须先过「至少 3 段」的硬门槛，
 //    再按占比给分，避免两三个泛用片段就凑成一条「命中」。
 const GENERIC: [&str; 14] = [
 "有什", "什么", "怎么", "哪里", "哪家", "多少", "好玩", "玩的", "可以", "有没",
@@ -554,7 +583,13 @@ mod answer_policy_tests {
     #[test]
     fn unrelated_questions_never_answer_from_kb() {
         let entries = kb();
-        for q in ["你们店几点关门", "今天天气怎么样", "停车方便吗", "有热水吗"] {
+        for q in [
+            "你们店几点关门",
+            "今天天气怎么样",
+            "有热水吗",
+            "帮我订一张去北京的机票",
+            "我手机没电了",
+        ] {
             let got = QuestionAnsweringService::answer_local(
                 &entries,
                 "dujiao",
@@ -593,6 +628,32 @@ mod answer_policy_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn short_words_hit_but_vague_short_words_do_not() {
+        let entries = kb();
+        let answers = |q: &str| {
+            matches!(
+                QuestionAnsweringService::answer_local(
+                    &entries,
+                    "dujiao",
+                    q,
+                    0,
+                    DEFAULT_CONFIDENCE_THRESHOLD
+                ),
+                LocalAnswer::Answered { .. }
+            )
+        };
+        // 短词是关键词的一部分（「门票」⊂「江郎山门票」「免门票」）→ 命中。
+        assert!(answers("门票"), "短词「门票」应命中门票相关条目");
+        // 本来就是整词关键词 → 仍然稳稳命中（优先级比短词规则高）。
+        assert!(answers("免费"), "关键词整词「免费」应命中");
+        // 2–4 字但没有实义的虚词 → 不算短词命中，落到其它规则也不该答。
+        assert!(!answers("多少钱"), "虚词「多少钱」不该靠短词规则命中");
+        assert!(!answers("什么"), "虚词「什么」不该命中");
+        // 5 个字以上、又只是含了关键词的一部分 → 不走短词规则。
+        assert!(!answers("门票多少钱呢"), "超过 4 字的不算短词问法");
     }
 
     #[test]
