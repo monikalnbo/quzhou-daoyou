@@ -627,13 +627,111 @@ jobs:
           grep -q '跨进程重启验收通过' /tmp/linux_db_restart.log
           echo "==== db_restart 通过：重启后 token / 会话 / 额度 / 工单全部读回 ===="
 
+      # ---- v0.5.9 第 1 项：用户自己的一键装环境 + 本地编译脚本 ----
+      # 在**干净 runner**（没有第三方缓存，系统依赖先撤掉）上真跑一遍
+      # packaging/linux/install-build.sh，再用它摆出的目录做 start.sh --check。
+      # 这一步是「.sh 能补环境、能在本机编译」的唯一证据，不读代码推断。
+      - name: "Item1-A: install-build.sh on clean runner（先 --check，再真装依赖/装 Rust/本地编译）"
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          sudo apt-get remove -y --purge \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libssl-dev librime-dev librime1 patchelf >/dev/null 2>&1 || true
+          echo "==== 撤依赖后 cargo 还在吗（只为看「干净」到什么程度）===="
+          command -v cargo || echo "没有 cargo（符合预期：脚本自己装）"
+          chmod +x packaging/linux/install-build.sh
+          echo "==== 1) --check（只体检，全缺）===="
+          ./packaging/linux/install-build.sh --check | tee /tmp/ib-check.log
+          grep -q '没装' /tmp/ib-check.log
+          echo "==== 2) 真跑：装系统依赖 → rustup → 本地 release 编译 → 摆目录 ===="
+          # OUT_ROOT 挪出仓库，免得和 Actions 的 target/ 缓存互相干扰；
+          # CARGO_TARGET_DIR 也独立，证明脚本能从头编（不吃缓存）。
+          export OUT_ROOT="$RUNNER_TEMP/ib-out"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ib-target"
+          env -u LD_LIBRARY_PATH ./packaging/linux/install-build.sh 2>&1 | tee /tmp/ib-run.log
+          echo "==== 3) 脚本自己摆的目录做 start.sh --check ===="
+          env -u LD_LIBRARY_PATH "$OUT_ROOT/SanXiaoYao-Linux/start.sh" --check | tee /tmp/ib-pkgcheck.log
+          grep -q 'PKG-CHECK OK' /tmp/ib-pkgcheck.log
+          echo "==== 4) 关键行摘出来给报告用 ===="
+          grep -E '系统：|Rust 已就绪|Rust 装好|Finished|cargo build|编译（workspace|共享库都找得到|这些系统包对应|rime_probe 全部通过|完成。产物在' /tmp/ib-run.log | tail -30
+
+      # ---- v0.5.9 第 1 项：完整 .deb（App/控制层/desktop/文档，Depends 由 ldd 反查） ----
+      - name: "Item1-B: build .deb + dpkg install / four --check / healthz / uninstall"
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          # 打 tag 时版本号以 tag 为准（v0.5.9 → 0.5.9），普通推送用 Cargo.toml。
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            export SANGUAI_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          bash packaging/linux/build-deb.sh dist-deb 2>&1 | tee /tmp/build-deb.log
+          deb="$(ls dist-deb/sanguai_*_amd64.deb)"
+          echo "==== 包信息 ===="
+          dpkg-deb --info "$deb"
+          echo "==== 目录清单（前 60 行）===="
+          dpkg-deb --contents "$deb" | sed -n '1,60p'
+          echo "==== 安装 ===="
+          sudo dpkg -i "$deb" 2>&1 | tee /tmp/dpkg-i.log
+          echo "==== apt-get install -f：不该再装任何东西 ===="
+          sudo apt-get install -f -y | tee /tmp/apt-f.log
+          if grep -Eq '^(The following NEW packages will be installed|将会安装下列额外的软件包)' /tmp/apt-f.log; then
+            echo "[X] apt-get install -f 还想再装东西：Depends 没写全" >&2; exit 1
+          fi
+          echo "==== dpkg -L / dpkg -s ===="
+          dpkg -L sanguai | tee /tmp/dpkg-L.log
+          for f in usr/bin/sanguai-visitor usr/bin/sanguai-merchant usr/bin/sanguai-support \
+                   usr/bin/sanguai usr/bin/sanguai-check usr/share/applications/sanguai-visitor.desktop \
+                   usr/share/doc/sanguai/LICENSE; do
+            grep -q "/$f$" /tmp/dpkg-L.log || { echo "[X] 包里没有 $f" >&2; exit 1; }
+          done
+          dpkg -s sanguai | tee /tmp/dpkg-s.log
+          grep -q '^Version: ' /tmp/dpkg-s.log
+          grep -q '^Depends: ' /tmp/dpkg-s.log
+          echo "==== 四个界面端在无显示环境下能加载并执行到 main ===="
+          for b in sanguai-visitor sanguai-merchant sanguai-support; do
+            set +e
+            env -u DISPLAY -u WAYLAND_DISPLAY -u LD_LIBRARY_PATH timeout 30 "/usr/lib/sanguai/${b#sanguai-}/${b}" >/tmp/end.out 2>&1
+            rc=$?
+            set -e
+            echo "---- $b 退出码 $rc ----"; sed -n '1,5p' /tmp/end.out
+            [ "$rc" -ne 127 ] || { echo "[X] $b 起不来（缺库 / 找不到文件）" >&2; exit 1; }
+            if grep -q 'not found' /tmp/end.out; then echo "[X] $b 缺共享库" >&2; exit 1; fi
+          done
+          echo "==== sanguai-check：ldd / 控制层 / 真后台 /healthz ===="
+          env -u LD_LIBRARY_PATH sanguai-check 2>&1 | tee /tmp/sanguai-check.log
+          grep -q 'PCK-CHECK OK' /tmp/sanguai-check.log
+          echo "==== 卸载：程序删掉，配置保留 ===="
+          mkdir -p "$HOME/.config/sanxiaoyao"
+          echo '{"keep":"me"}' > "$HOME/.config/sanxiaoyao/visitor.json"
+          sudo dpkg -r sanguai | tee /tmp/dpkg-r.log
+          dpkg -s sanguai >/dev/null 2>&1 && { echo "[X] 卸载后 dpkg -s 仍报已安装" >&2; exit 1; } || true
+          [ -d /usr/lib/sanguai ] && { echo "[X] 卸载后 /usr/lib/sanguai 还在" >&2; exit 1; } || true
+          [ -f "$HOME/.config/sanxiaoyao/visitor.json" ] || { echo "[X] 卸载把用户配置删了" >&2; exit 1; }
+          grep -q keep "$HOME/.config/sanxiaoyao/visitor.json"
+          echo "[√] 卸载干净，用户配置保留"
+          echo "==== GLIBC 闸门：deb 解出的全部 ELF ≤ 2.35 ===="
+          work="$(mktemp -d)"; dpkg-deb -x "$deb" "$work"
+          bash scripts/linux-package/check-glibc.sh 2.35 "$work"
+
+      - name: Upload .deb artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanguai-deb
+          path: dist-deb/sanguai_*_amd64.deb
+          if-no-files-found: warn
+
       # 只有打 tag 时才挂到 GitHub Release；资产名带版本号。
       # Windows 流水线也往同一个 release 挂它的 zip，两个 workflow 的 body 保持一致。
       - name: Publish GitHub Release (Linux asset)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz
+          files: |
+            SanXiaoYao-Linux-${{ github.ref_name }}.tar.gz
+            dist-deb/sanguai_*_amd64.deb
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           name: 三小妖上岗 ${{ github.ref_name }}
           body: |
