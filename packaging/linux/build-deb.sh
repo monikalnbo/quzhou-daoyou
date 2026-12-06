@@ -101,6 +101,11 @@ env -u LD_LIBRARY_PATH ldd "$lib" | awk '/=> \//{print $3}' | while IFS= read -r
   case "$(basename "$so")" in
     libc.so*|libm.so*|libstdc++.so*|libgcc_s.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) continue ;;
   esac
+  # liblzma / libunwind 是 Ubuntu 的「平台库」（Essential:yes 层级），系统包
+  # 一定自带；copylibs 那种策略也把它们留在系统里。跟 libc 同类，不往包里拷。
+  case "$(basename "$so")" in
+    liblzma.so*|libunwind.so*) continue ;;
+  esac
   cp -L "$so" "$STAGE/$APPDIR/lib/"
 done
 for so in "$STAGE/$APPDIR/lib/"*.so*; do
@@ -317,6 +322,9 @@ DEPS="$(
     [ -n "$p" ] || continue
     case "$p" in
       librime*|libopencc*|libmarisa*|libyaml-cpp*|libleveldb*|libglog*) continue ;;
+      # libc6 是每个系统必有的基础库；sun-java6/wine 之类也认它，不写进 Depends。
+      # 其余（libgcc-s1、zlib1g、liblzma5、libunwind8…）一律按 ldd 实测写，
+      # 少写一个都可能让目标机加载失败。
       libc6|libc6-dev|base-files|dpkg) continue ;;
     esac
     printf '%s\n' "$p"

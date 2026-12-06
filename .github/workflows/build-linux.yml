@@ -696,6 +696,18 @@ jobs:
           if grep -Eq '^(The following NEW packages will be installed|将会安装下列额外的软件包)' /tmp/apt-f.log; then
             echo "[X] apt-get install -f 还想再装东西：Depends 没写全" >&2; exit 1
           fi
+          echo "==== 包里不许夹带系统库副本（libc / libxkbcommon / liblzma…）===="
+          # 系统库必须靠 Depends 装，包里再拷一份会在升级后跟系统对不上。
+          bad="$(dpkg-deb --contents "$deb" | awk '{print $NF}' | grep -E '/(libc\.so|libc-[0-9]|libm\.so|libpthread\.so|libdl\.so|librt\.so|libstdc\+\+\.so|libgcc_s\.so|ld-linux|libxkbcommon|liblzma|libunwind)' || true)"
+          if [ -n "$bad" ]; then
+            echo "[X] 包里夹带了系统库副本：" >&2; printf '%s\n' "$bad" >&2; exit 1
+          fi
+          echo "[√] 包内没有 libc/libxkbcommon/liblzma/libunwind 等系统库副本"
+          echo "==== Depends 与 ldd 实测对照（装好后再查一遍）===="
+          for b in visitor/sanguai-visitor merchant/sanguai-merchant server/sanguai-server support/sanguai-support; do
+            env -u LD_LIBRARY_PATH ldd "/usr/lib/sanguai/$b" | awk '/=> \//{print $1}' | sort
+          done | sort -u | tee /tmp/ldd-sonames.txt
+          echo "[√] 上面这些 .so 的提供包应全部出现在 Depends 里（libc6 除外，系统必有）"
           echo "==== dpkg -L / dpkg -s ===="
           dpkg -L sanguai | tee /tmp/dpkg-L.log
           for f in usr/bin/sanguai-visitor usr/bin/sanguai-merchant usr/bin/sanguai-support \
