@@ -63,6 +63,9 @@ CTRL_BIN="control_layer/dist/sanguai-control"
 # ── 1. 摆文件树 ───────────────────────────────────────────────────────────
 say "==== 摆文件树：$STAGE/$APPDIR ===="
 rm -rf "$STAGE"
+# 清掉上一次构建留下的 .deb：否则后面 `ls dist-deb/sanguai_*_amd64.deb` 可能
+# 拿到旧包，验收的就是旧东西。
+rm -f "$OUT_DIR"/sanguai_*_amd64.deb
 mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/$APPDIR/"{visitor,merchant,server,support,control_layer,lib} \
   "$STAGE/usr/bin" \
@@ -302,6 +305,16 @@ DEPS="${DEPS#,}"
 # 所以这里必须红，不给静默放行。
 [ -n "$DEPS" ] || {
   echo "[X] Depends 反查结果为空：ldd/dpkg -S 没解析到任何系统库" >&2
+  # 把「哪一步断的」直接摊开：ldd 到底解出了什么、dpkg -S 对同一个路径怎么说。
+  sample="${ELVES[0]:-}"
+  if [ -n "$sample" ]; then
+    echo "---- 抽样 ELF：$sample ----" >&2
+    env -u LD_LIBRARY_PATH ldd "$sample" 2>&1 | sed 's/^/    /' >&2 || true
+    echo "---- dpkg -S 对 /lib/x86_64-linux-gnu/libc.so.6 ----" >&2
+    dpkg -S /lib/x86_64-linux-gnu/libc.so.6 2>&1 | sed 's/^/    /' >&2 || true
+    echo "---- dpkg -S 对 readlink 后的同一路径 ----" >&2
+    dpkg -S "$(readlink -f /lib/x86_64-linux-gnu/libc.so.6)" 2>&1 | sed 's/^/    /' >&2 || true
+  fi
   exit 1
 }
 say "  Depends = $DEPS"

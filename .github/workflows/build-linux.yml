@@ -668,11 +668,21 @@ jobs:
           fi
           bash packaging/linux/build-deb.sh dist-deb 2>&1 | tee /tmp/build-deb.log
           deb="$(ls dist-deb/sanguai_*_amd64.deb)"
+          # 包里 Depends 必须是真清单：空 Depends 的包能装上但缺库，等于没验。
+          dpkg-deb --field "$deb" Depends | tee /tmp/deb-depends.txt
+          [ -s /tmp/deb-depends.txt ] || { echo "[X] 包的 Depends 为空" >&2; exit 1; }
           echo "==== 包信息 ===="
           dpkg-deb --info "$deb"
           echo "==== 目录清单（前 60 行）===="
           dpkg-deb --contents "$deb" | sed -n '1,60p'
           echo "==== 安装 ===="
+          # 把构建机的 dev 包先撤掉，模拟用户机器：安装后的 .so 解析只能靠
+          # Depends 拉进来的运行期包，而不是 CI 自己装的那堆 -dev。
+          sudo apt-get remove -y --purge \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libssl-dev librime-dev patchelf >/dev/null 2>&1 || true
+          sudo apt-get update -qq >/dev/null 2>&1 || true
           sudo dpkg -i "$deb" 2>&1 | tee /tmp/dpkg-i.log
           echo "==== apt-get install -f：不该再装任何东西 ===="
           sudo apt-get install -f -y | tee /tmp/apt-f.log
