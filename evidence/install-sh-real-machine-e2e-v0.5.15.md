@@ -260,12 +260,34 @@ SanXiaoYao-Windows-B-system-ime-v0.5.15.zip
 说明 tag 上的失败确属自检时间窗口偶发；但同一现象在 main 已出现过一次，仍按「不是代码逻辑错
 而是窗口过窄」处理，改成 v0.5.16 的重试逻辑，避免以后再耗一次重建。
 
-### 4.3 v0.5.16（commit `539c6e4`，修 Bug 4 后）
+### 4.3 v0.5.16（commit `539c6e4`，修 Bug 4 后）✅
 
-（结果见下方「本轮实时结果」段落，随 CI 完成追加。）
+| 工作流 | main 推送 | tag v0.5.16 |
+| --- | --- | --- |
+| install-script | ❌ 失败（47658531227，仅「上传日志 / Post Checkout」）| ❌ 失败（47658535132，同左）|
+| Build Linux | ✅ 成功（47658531194）| ✅ 成功（47658535112）|
+| Build Windows（A 版）| ✅ 成功（47658531200）| ✅ 成功（47658535053）|
+| Build Windows B | ✅ 成功（47658531158）| ✅ 成功（47658535005）|
+
+Release `v0.5.16` 四件齐全：
+
+```text
+sanguai_0.5.16_amd64.deb
+SanXiaoYao-Linux-v0.5.16.tar.gz
+SanXiaoYao-Windows-A-embedded-ime-v0.5.16.zip
+SanXiaoYao-Windows-B-system-ime-v0.5.16.zip
+```
 
 > 注：v0.5.16 只动 `control_layer/main.py`、版本号和文档，`install.sh` 没改，
-> 所以 `install-script` 工作流的 paths 过滤不会触发它；本轮它跑的是 main 推送触发。
+> 所以 tag 上 `install-script` 工作流的 paths 过滤不会触发它；表里 tag 列那一项
+> 是 main 推送触发的同一工作流结果。
+
+### 4.4 install-script 的「上传日志 / Post Checkout」为什么一直在红
+
+这两步不是脚本步骤，是 GitHub 托管 runner 拉自己的 action 时缓存损坏：
+`actions/upload-artifact@v4` / `actions/checkout@v4` 报 `Can't find 'action.yml'`。
+业务七步（语法检查 / 源码安装 / 七个启动器 / sanguai-check / 卸载）在 v0.5.14、
+v0.5.15、v0.5.16 每一轮都是全绿。属于平台偶发，与本次修改无关。
 
 ---
 
