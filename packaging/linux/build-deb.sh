@@ -194,12 +194,19 @@ set -u
 PREFIX=/usr/lib/sanguai
 PORT="${SANGUAI_PORT:-8642}"
 CONTROL_PORT="${SANGUAI_CONTROL_PORT:-8650}"
+# /usr/lib/sanguai 是 root 只读装的，sled 库不能往那儿写：默认落到用户数据目录。
+if [ -z "${SANXIAOYAO_DATA_DIR:-}" ]; then
+  SANXIAOYAO_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sanguai"
+  export SANXIAOYAO_DATA_DIR
+fi
+mkdir -p "$SANXIAOYAO_DATA_DIR" 2>/dev/null || true
+CTRL_CFG="$SANXIAOYAO_DATA_DIR/control-layer-config.json"
 "$PREFIX/server/sanguai-server" --headless &
 srv=$!
 if [ -x "$PREFIX/control_layer/sanguai-control" ]; then
-  "$PREFIX/control_layer/sanguai-control" --config "$PREFIX/control_layer/config.json" &
+  "$PREFIX/control_layer/sanguai-control" --config "$CTRL_CFG" &
 else
-  python3 "$PREFIX/control_layer/main.py" --config "$PREFIX/control_layer/config.json" &
+  python3 "$PREFIX/control_layer/main.py" --config "$CTRL_CFG" &
 fi
 ctl=$!
 trap 'kill "$srv" "$ctl" 2>/dev/null; wait "$srv" "$ctl" 2>/dev/null' INT TERM EXIT
@@ -228,7 +235,11 @@ elif command -v python3 >/dev/null 2>&1; then
 fi
 port="${SANGUAI_CHECK_PORT:-$((20000 + $$ % 20000))}"
 tmp="$(mktemp -d)"
+# 数据目录必须显式指到临时目录：后台默认把 sled 库落在「可执行文件同目录/data」，
+# 而安装后那是 /usr/lib/sanguai/server（root 只读），普通用户跑自检会因打不开库
+# 直接 panic 退出——load 得到、/healthz 却起不来（run 47612098256 就是这么红的）。
 ( cd "$PREFIX/server" && SANGUAI_HEADLESS=1 SANGUAI_PORT="$port" \
+  SANXIAOYAO_DATA_DIR="$tmp/data" \
   SANXIAOYAO_CONFIG_DIR="$tmp/config" SANXIAOYAO_EVENT_DIR="$tmp/events" \
   SANXIAOYAO_RECEIVED_EVENT_DIR="$tmp/received" exec "$PREFIX/server/sanguai-server" --headless ) >"$tmp/srv.out" 2>&1 &
 pid=$!

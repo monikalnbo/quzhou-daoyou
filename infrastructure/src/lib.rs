@@ -78,6 +78,62 @@ pub fn db_path(dir_name: &str) -> PathBuf {
     PathBuf::from(dir_name)
 }
 
+/// 用户级可写目录（**客户端**本地库的兜底落点）。
+///
+/// 游客端/商家端/客服端默认把 sled 库放在 `<exe 目录>/<名字>`，系统包安装后
+/// 那是 `/usr/lib/sanguai/*`（root 只读），普通用户一启动就 panic
+/// 「本地数据库打开失败」（run 47612098256 的客人/商家/客服三行就是这个）。
+/// 这里按平台给一个用户级目录，写不进 exe 目录时才用它。
+pub fn user_db_dir() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| Path::new(&h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
+    };
+    match base {
+        Some(b) if !b.as_os_str().is_empty() => b.join("SanXiaoYao"),
+        // 环境变量缺失时退回系统临时目录：宁可换位置也不能 panic
+        _ => std::env::temp_dir().join("SanXiaoYao"),
+    }
+}
+
+/// 目录能不能真的写：建目录 + 写一个探针文件（和 applog::writable 同一判定思路）。
+fn dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-probe");
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// 客户端本地库的最终路径：exe 同目录可写就用它（绿色版习惯不变），
+/// 不可写（系统包安装到 /usr/lib 下）才回退到 [`user_db_dir`]。
+pub fn client_db_path(dir_name: &str) -> PathBuf {
+    let beside_exe = db_path(dir_name);
+    if dir_writable(beside_exe.parent().unwrap_or_else(|| std::path::Path::new("."))) {
+        return beside_exe;
+    }
+    let fallback = user_db_dir().join(dir_name);
+    crate::applog::warn(
+        "启动",
+        format!(
+            "{} 写不进去（多半是系统包安装目录），本地库改放 {}",
+            beside_exe.display(),
+            fallback.display()
+        ),
+    );
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
 /// 服务端数据目录的环境变量（绝对路径优先；相对路径按当前工作目录解析）。
 pub const DATA_DIR_ENV: &str = "SANXIAOYAO_DATA_DIR";
 
@@ -126,7 +182,7 @@ pub struct LocalStore {
 impl LocalStore {
     pub fn open(dir_name: &str) -> Self {
         Self {
-            db: sled::open(db_path(dir_name)).expect("本地数据库打开失败"),
+            db: sled::open(client_db_path(dir_name)).expect("本地数据库打开失败"),
         }
     }
 

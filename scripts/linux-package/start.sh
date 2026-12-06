@@ -18,8 +18,28 @@ SANGUAI_PORT="${SANGUAI_PORT:-8642}"
 CONTROL_PORT="${SANGUAI_CONTROL_PORT:-8650}"
 CTRL_BIN="$HERE/control_layer/sanguai-control"
 CTRL_PY="$HERE/control_layer/main.py"
-# 控制层配置固定落在包内，重启后配置与 token 都还在。
-CTRL_CONFIG="$HERE/control_layer/config.json"
+# 运行数据目录：后台默认把 sled 库落在「可执行文件同目录/data」，而系统包安装后
+# /usr/lib/sanguai 是 root 只读，普通用户一跑就 panic「本地数据库打开失败」。
+# 规则：显式给了 SANXIAOYAO_DATA_DIR 就照用；包目录本身可写（绿色版解压）就用
+# 包内 data/；只读（系统包）才落到 $XDG_DATA_HOME/sanguai 或 ~/.local/share/sanguai。
+if [ -z "${SANXIAOYAO_DATA_DIR:-}" ]; then
+  if [ -w "$HERE" ]; then
+    SANXIAOYAO_DATA_DIR="$HERE/data"
+  else
+    SANXIAOYAO_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sanguai"
+  fi
+  export SANXIAOYAO_DATA_DIR
+fi
+mkdir -p "$SANXIAOYAO_DATA_DIR" 2>/dev/null || true
+# 控制层配置：优先包内 config.json（绿色版重解压也留得住）；包目录只读时退到
+# 上面那个可写数据目录，避免写着写着权限报错。
+if [ -f "$HERE/control_layer/config.json" ]; then
+  CTRL_CONFIG="$HERE/control_layer/config.json"
+elif [ -w "$HERE/control_layer" ]; then
+  CTRL_CONFIG="$HERE/control_layer/config.json"
+else
+  CTRL_CONFIG="$SANXIAOYAO_DATA_DIR/control_layer-config.json"
+fi
 export SANGUAI_PORT
 
 say() { printf '%s\n' "$*"; }
@@ -109,6 +129,8 @@ do_check() {
   (
     export SANGUAI_HEADLESS=1
     export SANGUAI_PORT="$port"
+    # 自检一律用临时目录，不污染包目录，也不受包目录是否可写影响。
+    export SANXIAOYAO_DATA_DIR="$tmp/data"
     export SANXIAOYAO_CONFIG_DIR="$tmp/config"
     export SANXIAOYAO_RECEIVED_EVENT_DIR="$tmp/received"
     export SANXIAOYAO_EVENT_DIR="$tmp/events"

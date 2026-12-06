@@ -284,8 +284,9 @@ jobs:
           env -u LD_LIBRARY_PATH ./start.sh --check
           echo "==== 包解压后可运行：通过 ===="
 
-      # 搬运二进制会不会被改坏：解压后每个可执行文件都单独起一次（界面端在无显示
-      # 环境下会自己打印缺 DISPLAY 后退出，这里只要能加载并执行到 main 就算过）。
+      # 搬运二进制会不会被改坏：解压后每个可执行文件都单独起一次。
+      # 注意：这台 CI 机器没有 X/Wayland，窗口**渲染不了**，三端只可能加载到 main
+      # 后报缺显示退出——这不算过，但必须确认它不是 panic 出来的。
       - name: Self-test each binary from unpacked package
         run: |
           set -euo pipefail
@@ -294,7 +295,8 @@ jobs:
           cd "$work/SanXiaoYao-Linux"
           for b in visitor/sanguai-visitor merchant/sanguai-merchant support/sanguai-support; do
             set +e
-            out="$(env -u LD_LIBRARY_PATH timeout 20 "./$b" </dev/null 2>&1)"
+            out="$(env -u DISPLAY -u WAYLAND_DISPLAY -u LD_LIBRARY_PATH SANXIAOYAO_NO_DIALOG=1 \
+                   timeout 20 "./$b" </dev/null 2>&1)"
             code=$?
             set -e
             echo "---- $b 退出码 $code ----"
@@ -303,11 +305,16 @@ jobs:
               echo "$b 起不来：缺共享库" >&2
               exit 1
             fi
+            if grep -q '程序遇到问题，已经停止' <<<"$out"; then
+              echo "[X] $b 加载后 panic 了（原文见上），不是「无显示环境正常退出」" >&2
+              exit 1
+            fi
+            echo "（本机无 X/Wayland：渲染不了窗口，$b 未做真实界面验证，只验证了能加载到 main）"
             if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
               echo "注意：$b 没有在 20 秒内退出（无显示环境下本该快速报错退出），但共享库是齐的"
             fi
           done
-          echo "==== 三端可执行文件都能加载启动（共享库齐全）===="
+          echo "==== 三端可执行文件都能加载启动（共享库齐全，无 panic）===="
 
       # 包里的中文引擎自证：用包里 visitor/lib/ 那份 librime，全新目录部署，
       # 打拼音出候选并上屏。跑的不是构建缓存，而是用户拿到的同一个包。
@@ -699,15 +706,20 @@ jobs:
           dpkg -s sanguai | tee /tmp/dpkg-s.log
           grep -q '^Version: ' /tmp/dpkg-s.log
           grep -q '^Depends: ' /tmp/dpkg-s.log
-          echo "==== 四个界面端在无显示环境下能加载并执行到 main ===="
+          echo "==== 四个界面端在无显示环境下能加载并执行到 main（渲染不了窗口，别当界面验过）===="
           for b in sanguai-visitor sanguai-merchant sanguai-support; do
             set +e
-            env -u DISPLAY -u WAYLAND_DISPLAY -u LD_LIBRARY_PATH timeout 30 "/usr/lib/sanguai/${b#sanguai-}/${b}" >/tmp/end.out 2>&1
+            env -u DISPLAY -u WAYLAND_DISPLAY -u LD_LIBRARY_PATH SANXIAOYAO_NO_DIALOG=1 \
+              timeout 30 "/usr/lib/sanguai/${b#sanguai-}/${b}" >/tmp/end.out 2>&1
             rc=$?
             set -e
             echo "---- $b 退出码 $rc ----"; sed -n '1,5p' /tmp/end.out
             [ "$rc" -ne 127 ] || { echo "[X] $b 起不来（缺库 / 找不到文件）" >&2; exit 1; }
             if grep -q 'not found' /tmp/end.out; then echo "[X] $b 缺共享库" >&2; exit 1; fi
+            if grep -q '程序遇到问题，已经停止' /tmp/end.out; then
+              echo "[X] $b 加载后 panic 了（原文见上）——安装目录不可写之类的真问题" >&2; exit 1
+            fi
+            echo "（本机无 X/Wayland：渲染不了窗口，$b 未做真实界面验证）"
           done
           echo "==== sanguai-check：ldd / 控制层 / 真后台 /healthz ===="
           env -u LD_LIBRARY_PATH sanguai-check 2>&1 | tee /tmp/sanguai-check.log
