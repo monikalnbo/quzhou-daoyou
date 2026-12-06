@@ -734,6 +734,10 @@ impl Telemetry {
     /// 一次唤醒把队列里**能发的都发掉**：若只发一条，上报线程 30s 才醒来一次，
     /// 断网恢复后积压的几百条要等几个小时才能追平。失败或坏行会中断本轮，
     /// 剩下的留在队列里等下一拍（失败的那条退回队尾，不丢）。
+    ///
+    /// 生产路径走带硬上限的 [`Self::flush_traces_bounded`]；这个无上限版本
+    /// 只给单测用（断言「发失败就留队」），别在运行时直接调。
+    #[cfg(test)]
     fn flush_traces(&self, cfg: &UploadConfig, retries: bool) {
         loop {
             if !self.flush_one_trace(cfg, retries) {

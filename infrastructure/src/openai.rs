@@ -134,10 +134,6 @@ impl AdminRoutingGateway {
         }
     }
 
-    fn call_source(&self, src: &ModelSource, system: &str, user: &str) -> Result<String, String> {
-        self.call_source_detailed(src, system, user).0.map_err(|e| e.0)
-    }
-
     /// 一次模型调用 + 详细采集（HTTP 状态 / usage / reasoning / 耗时）。
     ///
     /// 返回 `(结果, 采集数据)`。`Reasoning` 只在接口真的返回了字段时才填，

@@ -148,15 +148,6 @@ fn post_support(addr: &str, path: &str, token: &str, body: serde_json::Value) ->
     )
 }
 
-fn get_support(addr: &str, path: &str, token: &str) -> (u16, serde_json::Value) {
-    do_read(
-        ureq::get(&format!("http://{addr}{path}"))
-            .set("X-App-Token", DEFAULT_TOKEN)
-            .set("X-Support-Token", token)
-            .call(),
-    )
-}
-
 /// 读服务端本机埋点落盘（`telemetry` sink 的 `events-*.jsonl`，可能是多个分卷 /
 /// 多天的文件），返回与 [`read_received`] 同形状的列表。
 fn read_local_events(dir: &std::path::Path) -> Vec<(String, i64, String, serde_json::Value)> {

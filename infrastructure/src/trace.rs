@@ -712,13 +712,6 @@ impl LineSpan {
     }
 }
 
-/// 在一段字节里按 `\n` 切出全部行（行不含 `\n`）。
-fn split_lines(buf: &[u8]) -> Vec<&[u8]> {
-    buf.split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .collect()
-}
-
 /// 从文件里按索引取行：从 `span` 位置读 `len` 字节。
 fn read_span(path: &Path, span: LineSpan) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(path).ok()?;
