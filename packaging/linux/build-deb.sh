@@ -96,6 +96,10 @@ done
 # dlopen 搜索用调用方 RUNPATH：游客端与 rime_probe 都补 $ORIGIN/lib。
 patchelf --add-rpath '$ORIGIN/lib' "$STAGE/$APPDIR/visitor/sanguai-visitor"
 patchelf --add-rpath '$ORIGIN/lib' "$STAGE/$APPDIR/visitor/rime_probe"
+# 程序自己的查找顺序里还有「exe 同目录的 lib/」这一档（visitor/src/rime/dylib.rs），
+# tar 包里 librime 就摆在 visitor/lib/，deb 里它挪到了上一级的 $APPDIR/lib。
+# 加一个 dpkg 管的符号链接，让这一档照旧命中，不用依赖 RUNPATH 兜底。
+ln -snf ../lib "$STAGE/$APPDIR/visitor/lib"
 
 # 控制层
 if [ -f "$CTRL_BIN" ]; then
