@@ -29,11 +29,15 @@ pub const SCHEMA_ID: &str = "pinyin_simp";
 
 /// 键码（librime 用 X11 keysym 值）。
 pub mod keysym {
+    #[cfg_attr(not(test), allow(dead_code))] // 仅单测使用：核对键码与 X11 keysym 一致
     pub const BACK_SPACE: i32 = 0xff08;
+    #[cfg_attr(not(test), allow(dead_code))] // 同上
     pub const RETURN: i32 = 0xff0d;
+    #[cfg_attr(not(test), allow(dead_code))] // 同上
     pub const ESCAPE: i32 = 0xff1b;
     pub const PAGE_UP: i32 = 0xff55;
     pub const PAGE_DOWN: i32 = 0xff56;
+    #[cfg_attr(not(test), allow(dead_code))] // 同上
     pub const SPACE: i32 = 0x20;
 }
 

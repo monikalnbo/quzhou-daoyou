@@ -42,6 +42,7 @@ pub fn ensure_shared_data(user_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// 内嵌文件清单（单测 / 日志用）。
+#[cfg(test)]
 pub fn embedded_names() -> BTreeMap<&'static str, usize> {
     EMBEDDED_RIME_FILES
         .iter()

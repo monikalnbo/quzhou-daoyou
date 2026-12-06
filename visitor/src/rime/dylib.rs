@@ -14,7 +14,10 @@
 //!
 //! 加载失败（没装、位数不对、依赖缺失）一律 `None`，调用方落到自带拼音词库。
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_void};
+
+#[cfg(unix)]
+use std::ffi::{c_int, CString};
 use std::path::{Path, PathBuf};
 
 use super::ffi::RimeApi;
@@ -26,8 +29,6 @@ use super::ffi::RimeApi;
 /// 让进程退出时崩在 atexit 里。这个库跟着进程活到结束最省事。
 pub struct RimeLib {
     api: *const RimeApi,
-    /// 实际加载的库路径（`None` 表示走的是系统默认搜索路径）。
-    pub path: Option<PathBuf>,
 }
 
 // SAFETY: `RimeApi` 表在 `initialize` 之前指向静态数据；librime 自己内部有锁，
@@ -56,8 +57,9 @@ impl RimeLib {
         for c in candidates {
             match load_one(c.as_deref()) {
                 Ok(api) => {
-                    let lib = RimeLib { api, path: c };
-                    return (Some(lib), tried);
+                    // `c` 只是「试到哪一个候选成功了」，失败原因列表里已有
+                    // 未命中的路径，成功路径不必再存一份。
+                    return (Some(RimeLib { api }), tried);
                 }
                 Err(e) => tried.push(e),
             }
@@ -65,7 +67,7 @@ impl RimeLib {
         for name in LIB_NAMES {
             match load_one_name(name) {
                 Ok(api) => {
-                    return (Some(RimeLib { api, path: None }), tried);
+                    return (Some(RimeLib { api }), tried);
                 }
                 Err(e) => tried.push(e),
             }
@@ -265,6 +267,7 @@ fn load_one_name(_n: &str) -> Result<*const RimeApi, String> {
 }
 
 /// 纯路径逻辑，单测用：给定 exe 目录，返回所有候选路径（不含系统搜索）。
+#[cfg_attr(not(test), allow(dead_code))] // 仅单测使用：核对候选顺序
 pub fn candidate_paths(exe_dir: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for name in LIB_NAMES {

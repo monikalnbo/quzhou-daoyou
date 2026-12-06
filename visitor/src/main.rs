@@ -837,6 +837,9 @@ impl VisitorApp {
         );
     }
 
+    // 待接线：GUI 上目前没有「清空」入口（archive_context 走空档归档），
+    // 这两个方法保留了埋点语义，等界面加按钮后接上；先别当死代码删。
+    #[allow(dead_code)]
     fn clear_current(&mut self) {
         let sess = self.cur_sess.clone();
         let monster = self.cur.clone();
@@ -855,6 +858,7 @@ impl VisitorApp {
         self.thinking = false;
     }
 
+    #[allow(dead_code)]
     fn clear_all(&mut self) {
         let sess = self.cur_sess.clone();
         self.track_session_end("user_clear", &sess);

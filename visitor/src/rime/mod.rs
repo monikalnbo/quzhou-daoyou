@@ -69,6 +69,9 @@ mod none {
     }
 
     /// B 版没有引擎文件可加载，这个类型只为了不引用 `dylib` 模块。
+    /// 只有 `rime_probe` 这种 `--no-default-features` 下的二进制会用到它，
+    /// 普通 B 版可执行文件不构造，因此精确收口而不是删掉。
+    #[allow(dead_code)]
     pub struct RimeEngine;
 
     /// 与 A 版保持同一常量，避免引用方分叉。
