@@ -59,7 +59,14 @@ pub const PAD: f32 = 8.0;
 pub const PAD_X: f32 = 12.0;
 
 /// 字符行被压到极限时也不低于这个高度，再矮就不让压面板了。
-pub const MIN_ROW_H: f32 = 8.0;
+///
+/// 取 egui **实际能排出来的最小键高**：按键是 `Button`，高度 = 一行字（主题
+/// `T_BODY` 15.5 的行高约 22 px）+ 上下 `button_padding` 各 8 px ≈ 38 px。
+/// 早先写 8 只是「理论上能压」，但 `min_size` 只是下限——真排的时候键还是
+/// 38 px 高，面板按 8 算就会矮 20–30 px，最底的功能行又被裁（run 47607280188
+/// 在 720×600 + 候选条上实测：公式 270，egui 实际要 290）。所以下界必须等于
+/// 真能排出来的高度，压缩的余地只存在于 38–52 之间。
+pub const MIN_ROW_H: f32 = 38.0;
 
 /// 面板最多占屏幕高度的比例：小窗口 / 非全屏时键盘也不会把消息区吃光。
 pub const MAX_SCREEN_RATIO: f32 = 0.45;
@@ -504,10 +511,10 @@ mod tests {
                         "{w}x{h} {layer:?} extra={extra}：面板 {panel} 比屏幕还高"
                     );
                     // 每一行字符键都要按 ROW_H 满高 —— 这两块屏够高，不许靠缩小糊过去。
-                    assert_eq!(
-                        key_row_height_with(h, layer, extra),
-                        ROW_H,
-                        "{w}x{h} {layer:?} extra={extra}：这块屏不该压缩行高"
+                    let krow = key_row_height_with(h, layer, extra);
+                    assert!(
+                        krow >= ROW_H - 0.01,
+                        "{w}x{h} {layer:?} extra={extra}：这块屏不该压缩行高（实得 {krow}）"
                     );
                 }
             }
