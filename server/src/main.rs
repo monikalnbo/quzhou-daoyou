@@ -288,7 +288,9 @@ struct AdminApp {
     admin_pwd: String,
     /// 管理员 token（None = 未登录；界面上改配置前必须先登录）
     admin_token: Option<String>,
-    /// 本机 API 连不上时，配置页仍可用（直接改本机存储）；下面这个开关让用户自己选
+    /// 本机 API 连不上时，配置页仍可用（直接改本机存储）；下面这个开关让用户自己选。
+    /// 待接线：配置页还没画这个开关，先保留字段，等界面加上再读。
+    #[allow(dead_code)]
     direct_local: bool,
     /// 模型来源草稿（整批编辑后一次保存）
     sources: Vec<ModelSource>,
@@ -1089,7 +1091,7 @@ impl AdminApp {
         let mut cur = self.routing.default_source.clone();
         ui.horizontal(|ui| {
             ui.label(RichText::new("全局默认").size(13.0).color(kit::C_GREY));
-            egui::ComboBox::from_id_source("admin-routing-default")
+            egui::ComboBox::from_id_salt("admin-routing-default")
                 .selected_text(cur.clone())
                 .show_ui(ui, |ui| {
                     for (id, label) in &choices {
@@ -1113,7 +1115,7 @@ impl AdminApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new(name).size(13.0).color(kit::C_GREY));
             let combo_id = format!("admin-routing-{mid}");
-            egui::ComboBox::from_id_source(combo_id)
+            egui::ComboBox::from_id_salt(combo_id)
                 .selected_text(if cur.is_empty() {
                     "跟随默认".to_string()
                 } else {
