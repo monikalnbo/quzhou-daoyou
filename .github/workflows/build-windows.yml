@@ -47,6 +47,20 @@ jobs:
           if (-not (Test-Path control_layer/dist/sanguai-control.exe)) { throw "没生成 exe" }
           Get-Item control_layer/dist/sanguai-control.exe | Format-List Name,Length
 
+      # PyInstaller 把告警写进 txt 而不打进日志。这里原样打印出来，
+      # 让「控制层有没有告警」在 CI 日志里可见，而不是随 runner 销毁。
+      - name: Show PyInstaller warnings
+        shell: pwsh
+        run: |
+          $p = "control_layer/build/sanguai-control/warn-sanguai-control.txt"
+          if (Test-Path $p) {
+            Write-Host "==== PyInstaller 告警清单（$p）===="
+            Get-Content $p
+            Write-Host "==== 告警清单结束 ===="
+          } else {
+            Write-Host "==== PyInstaller 未生成告警文件（$p）===="
+          }
+
       - name: Selftest (packaged exe)
         shell: pwsh
         run: |

@@ -199,6 +199,20 @@ jobs:
           control_layer/dist/sanguai-control --selftest
           echo "==== 控制层单文件程序自检通过 ===="
 
+      # PyInstaller 把告警写进 txt 而不打进日志。这里原样打印出来，
+      # 让「控制层有没有告警」在 CI 日志里可见，而不是随 runner 销毁。
+      - name: Show PyInstaller warnings
+        run: |
+          set -euo pipefail
+          p=control_layer/build/sanguai-control/warn-sanguai-control.txt
+          if [ -f "$p" ]; then
+            echo "==== PyInstaller 告警清单（$p）===="
+            cat "$p"
+            echo "==== 告警清单结束 ===="
+          else
+            echo "==== PyInstaller 未生成告警文件（$p）===="
+          fi
+
       # 回归：打包版配置曾经写进 /tmp/_MEI*，进程一退配置和 token 就没了。
       # 这里用**真的 PyInstaller 单文件程序**做一次 kill/重启往返。
       # 逻辑放在 scripts/linux-package/control_roundtrip.py，避免 YAML 里嵌多行 Python。
