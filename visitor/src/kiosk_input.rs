@@ -387,7 +387,7 @@ mod tests {
         apply(&mut input, AskKey::Char(','), &mut shift);
         assert_eq!(input, "helloA1,");
 
-        let mut chars = collect(Layer::Alpha);
+        let chars = collect(Layer::Alpha);
         for c in 'a'..='z' {
             assert!(chars.contains(&c), "字母层缺 {c}");
         }
