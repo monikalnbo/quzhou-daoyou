@@ -1,5 +1,22 @@
 # 更新日志
 
+## v0.5.15（2026-12-06）
+
+修 `install.sh` 在**真实干净 Debian 12 机器**（真 SSH、真 apt、真 cargo 编译）上跑出来的 2 个问题：
+
+- **步骤编号与屏幕顺序不一致**：源码安装时屏幕先打 `== 第 4 步：浅克隆源码 ==`
+  再打 `== 第 3 步：安装 Rust ==`。根因是 `main_install` 先调 `clone_source` 后调
+  `ensure_rust`。修法：先 `ensure_rust` 再 `clone_source`，第 3/4/5 步与屏幕一致。
+- **rustup 的 stdout 冒充脚本输出，且可能把下载失败当成安装成功**：
+  `curl … | sh` 执行时会把十几行 `cargo:rerun-if-env-changed=…` / `CFLAGS… = None`
+  直接打到屏幕上，像脚本编译出错；同时管道退出码取的是 `sh`，`curl` 下载失败会被忽略。
+  修法：先 `curl -fsSL … -o` 独立下载校验，再 `sh` 执行，安装过程输出收进
+  `$WORK_DIR/rustup.log`，屏幕上只留结论；失败时打印日志最后 20 行。
+- **编译输出刷屏**：cargo 的完整输出改为写入 `$WORK_DIR/build.log`，屏幕保留
+  `Compiling …` 进度和最终结论，并在成功时提示完整日志位置（`PIPESTATUS[0]`
+  保证 cargo 退出码不被 `tee` 吞掉）。
+- 程序代码未改，只有脚本、版本号与文档。
+
 ## v0.5.14（2026-12-06）
 
 修 `install.sh` 在受限 root / 容器环境里实测暴露的 4 个问题（预编译路径）：

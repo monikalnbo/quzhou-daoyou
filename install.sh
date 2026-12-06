@@ -511,16 +511,33 @@ ensure_rust() {
   say "  Rust 装到：$CARGO_HOME（约 1~2 分钟）"
   mkdir -p "$CARGO_HOME" "$RUSTUP_HOME" 2>/dev/null || true
 
-  local n=1
+  # 真机实测：sh.rustup.rs 的执行过程会往 stdout 打十几行
+  # `cargo:rerun-if-env-changed=...` / `CFLAGS... = None`，乍看像本脚本编译出问题。
+  # 更糟的是 `curl | sh` 的退出码取的是 sh，curl 下载失败会被当成安装成功。
+  # 改成先独立下载校验，再执行，且把安装过程输出收进日志，屏幕上只留结论。
+  local n=1 rc=0
+  wrkdir "$WORK_DIR"
+  local rlog="$WORK_DIR/rustup.log"
   while [ "$n" -le 3 ]; do
-    if curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path; then
-      break
+    if curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$WORK_DIR/rustup-init.sh"; then
+      if sh "$WORK_DIR/rustup-init.sh" -y --profile minimal --default-toolchain stable --no-modify-path >"$rlog" 2>&1; then
+        rc=0
+        break
+      fi
+      rc=$?
+      say "  rustup 安装失败（rc=$rc），日志：$rlog"
+    else
+      rc=$?
+      say "  下载 rustup 安装脚本失败（rc=$rc）。"
     fi
     warn "rustup 安装第 $n 次失败，2 秒后重试……"
     sleep 2
     n=$((n + 1))
   done
+  if [ "$rc" -ne 0 ]; then
+    say "  rustup 日志最后 20 行："
+    tail -20 "$rlog" 2>/dev/null | sed 's/^/    /'
+  fi
   export PATH="$CARGO_HOME/bin:$PATH"
   command -v cargo >/dev/null 2>&1 || die "rustup 跑完仍找不到 cargo（PATH=$PATH）。" \
 "1) 检查网络：curl -I https://sh.rustup.rs；
@@ -576,8 +593,13 @@ build_from_source() {
   say "  另开一个终端 top / df -h 可看进度。"
 
   local rc=0
-  ( cd "$src" && CARGO_TARGET_DIR="$target" cargo build --release --workspace )
-  rc=$?
+  local log="$WORK_DIR/build.log"
+  wrkdir "$WORK_DIR"
+  ( cd "$src" && CARGO_TARGET_DIR="$target" cargo build --release --workspace ) \
+    2>&1 | tee "$log"
+  rc=${PIPESTATUS[0]}
+  # 成功时只留一行结论和警告数，完整输出回看日志即可（build.rs 的检查日志在真机上会刷几十行）。
+  say "  完整编译日志：$log"
   if [ "$rc" -eq 0 ]; then ok "编译成功"; return 0; fi
 
   if [ "$rc" -eq 124 ]; then
@@ -1254,8 +1276,9 @@ main_install() {
 
   if [ "$USE_PREBUILT" -eq 0 ]; then
     ensure_git
-    clone_source "$RESOLVED_REF"
+    # 第 3 步 Rust 在前、第 4 步克隆在后，和屏幕上的步骤编号一致。
     ensure_rust
+    clone_source "$RESOLVED_REF"
     build_from_source
     stage_source_package
     INSTALL_SOURCE="source"

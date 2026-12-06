@@ -1,6 +1,6 @@
 [package]
 name = "sanguai-infrastructure"
-version = "0.5.14"
+version = "0.5.15"
 edition = "2021"
 description = "三小妖上岗 — 基础设施层：sled 仓储 / OpenAI 网关 / HTTP 客户端与服务端传输"
 
