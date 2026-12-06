@@ -545,8 +545,16 @@ mod tests {
             (4000.0, Layer::Alpha),
         ] {
             let h = panel_height(kh, layer);
+            let cap = (kh * MAX_SCREEN_RATIO).max(MIN_PANEL_H);
+            // v0.5.9：矮屏上「放得下功能行」优先于 45% 上限，所以上界是
+            // max(比例上限, 按 MIN_ROW_H 排出来的最小可容纳高度)。
+            let fit = min_panel_to_fit(layer, 0.0);
             assert!(h >= MIN_PANEL_H, "屏幕 {kh} 上键盘太矮：{h}");
-            assert!(h <= (kh * MAX_SCREEN_RATIO).max(MIN_PANEL_H) + 0.01, "屏幕 {kh} 上键盘太高：{h}");
+            assert!(
+                h <= cap.max(fit) + 0.01,
+                "屏幕 {kh} 上键盘太高：{h}（上限 {}）",
+                cap.max(fit)
+            );
             assert!(h > 0.0);
         }
         // 常用词层比字母层矮：层切换后输入框跟着落下来一点。

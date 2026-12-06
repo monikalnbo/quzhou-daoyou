@@ -306,7 +306,7 @@ fn tiny_window_still_keeps_the_function_row_clickable() {
                 fit.panel.bottom()
             );
             assert!(fit.panel.bottom() <= 600.0 + 0.5, "键盘面板超出屏幕");
-            // 字符行被压了，但不能压到 8px 以下。
+            // 字符行被压了，但不能压到 MIN_ROW_H（egui 真能排出的最小键高 38）以下。
             assert!(
                 kiosk_input::key_row_height_with(600.0, layer, extra) >= kiosk_input::MIN_ROW_H,
                 "720x600 {layer:?} extra={extra}：字符行被压没了"
