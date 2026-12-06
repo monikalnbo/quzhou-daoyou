@@ -228,8 +228,18 @@ fn blank_tap_collapses_but_tapping_compose_does_not() {
 
 #[test]
 fn lift_stays_non_overlapping_in_fullscreen_and_windowed_sizes() {
-    // 全屏 1920×1080 / 非全屏 1024×640 / 很矮的 800×480，三种屏幕、三层键盘。
-    for (w, h) in [(1920.0, 1080.0), (1024.0, 640.0), (800.0, 480.0)] {
+    // 全屏 1920×1080 / 非全屏 1024×640 / 很矮的 800×480 / 产品最小窗口 720×600。
+    //
+    // 这两条底线在**所有**尺寸上都必须成立：输入条整条排在键盘顶之上、消息区
+    // 至少留得下几条。但 v0.5.9 把面板下界从 160 抬到了「字符行按 38 px 排时
+    // 的最小高度」（≈290）——矮屏上宁可多占一点也要保证功能行不被裁，所以
+    // 800×480 上「消息区 ≥ 120」这个额外的舒适度要求会让位，只校验底线。
+    for (w, h) in [
+        (1920.0, 1080.0),
+        (1024.0, 640.0),
+        (800.0, 480.0),
+        (720.0, 600.0),
+    ] {
         for layer in [Layer::Alpha, Layer::Symbol, Layer::Word] {
             let ph = kiosk_input::panel_height(h, layer);
             assert!(ph > 0.0);
@@ -239,9 +249,20 @@ fn lift_stays_non_overlapping_in_fullscreen_and_windowed_sizes() {
                 compose_bottom > 56.0 + 40.0,
                 "{w}×{h} {layer:?}：键盘之上放不下输入条（剩余 {compose_bottom}）"
             );
-            // 消息区高度 = 键盘顶 - 输入条高 - 顶栏，至少还能看到几条消息。
+            // 消息区高度 = 键盘顶 - 输入条高 - 顶栏。
             let message_area = compose_bottom - 56.0 - 76.0;
-            assert!(message_area > 120.0, "{w}×{h} {layer:?}：消息区只剩 {message_area}");
+            assert!(
+                message_area > 0.0,
+                "{w}×{h} {layer:?}：消息区被键盘挤没了（{message_area}）"
+            );
+            // 正常高度（1080/640/600）上额外要求还能看到几条消息；480 这种
+            // 已经低于产品最小窗口 720×600 的尺寸只保底线。
+            if h >= 600.0 {
+                assert!(
+                    message_area > 120.0,
+                    "{w}×{h} {layer:?}：消息区只剩 {message_area}"
+                );
+            }
         }
     }
     // 层切换后高度变化：常用词层比字母层矮（输入框会跟着落一点）。
