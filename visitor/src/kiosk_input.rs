@@ -514,12 +514,14 @@ mod tests {
         }
     }
 
-    /// 窄屏（720 宽，10 键一行）每个键都不能低于 24 px 可点宽度。
+    /// 窄屏（720 宽，10 键一行）每个键都不能低于 24 px 可点宽度；
+    /// 真到极窄（avail=200，公式算出 17.3 px）时按下限 24 px 排，不继续缩。
     #[test]
     fn narrow_screen_keys_keep_clickable_width() {
         let avail = 720.0 - PAD_X * 2.0;
         let w = key_width(avail, 10);
-        assert_eq!(w, 24.0, "720 宽 10 键应按下限 24 px 排");
+        assert!(w >= 24.0, "720 宽 10 键不低于 24 px，实得 {w}");
+        assert_eq!(key_width(200.0, 10), 24.0, "极窄 10 键应按下限 24 px 排");
         // 正常宽屏按公式均分：10 键 + 9 个 H_GAP 正好铺满。
         let w1600 = key_width(1600.0 - PAD_X * 2.0, 10);
         let used = w1600 * 10.0 + H_GAP * 9.0;

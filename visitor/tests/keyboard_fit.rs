@@ -373,4 +373,3 @@ fn function_row_stays_visible_while_the_keyboard_slides_up() {
         println!("{l}");
     }
 }
-}
