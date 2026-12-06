@@ -54,6 +54,7 @@ REPO_SLUG="monikalnbo/quzhou-daoyou"
 REPO_URL="https://github.com/${REPO_SLUG}.git"
 RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}"
 API_BASE="https://api.github.com/repos/${REPO_SLUG}"
+DL_BASE="https://github.com/${REPO_SLUG}/releases/download"
 PROG_NAME="三小妖上岗"
 
 # 编译期 + 运行期系统依赖（与 packaging/linux/install-build.sh 同源，逐条写原因）。
@@ -75,7 +76,11 @@ BUILD_PKGS=(
   libgl1-mesa-dev      # OpenGL
   libssl-dev           # 网络栈 SSL 头
   librime-dev          # 游客端内嵌中文引擎：头文件
-  librime1             # 游客端内嵌中文引擎：运行期 librime.so.1
+  # 游客端内嵌中文引擎运行期 librime.so.1。包名随发行版变：
+  # Ubuntu 22.04/Debian 12 是 librime1，Ubuntu 24.04+ 改名 librime1t64。
+  # "a|b" = 等价包组，missing_pkgs 按本发行版实际提供的那个判断。
+  'librime1|librime1t64'
+  libxkbcommon-x11-0   # 键盘布局运行库（X11 输入；缺它会 panic：xkbcommon-x11 起不来）
   patchelf             # 改写随包 .so 的 RUNPATH
   python3              # 控制层（纯标准库）+ 自检探活
   curl                 # 下载 / 探活
@@ -176,7 +181,7 @@ while [ "$i" -le "$#" ]; do
     --data-dir=*)   DATA_ARG="${arg#*=}" ;;
     --version|--prefix|--bin-dir|--tmp-dir|--work-dir|--data-dir)
       i=$((i + 1))
-      [ "$i" -le "$#" ] || die "$arg 后面要跟一个值，例如 $arg v0.5.13。" "看 --help 的用法。" 64
+      [ "$i" -le "$#" ] || die "$arg 后面要跟一个值，例如 $arg v0.5.14。" "看 --help 的用法。" 64
       case "$arg" in
         --version)  VERSION_ARG="${!i}" ;;
         --prefix)   PREFIX_ARG="${!i}" ;;
@@ -248,10 +253,37 @@ check_system() {
   command -v python3 >/dev/null 2>&1 && ok "python3 已存在" || warn "python3 未安装（依赖安装会补上）"
 }
 
+# 包是否「装了」：dpkg 已安装状态。
+pkg_installed() { dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | grep -q 'i[i]'; }
+
+# 包是否「这个发行版提供」：已安装或 apt 仓库里能查到。
+# 用来处理改名包（Ubuntu 24.04 的 librime1t64）和缺包误报：
+# 不能只 dpkg -s 硬编码包名，否则 24.04 永远报缺 librime1（其实系统里是 librime1t64）。
+pkg_available() {
+  pkg_installed "$1" && return 0
+  apt-cache show "$1" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# 等价包组：本发行版提供的那个才要；都不提供时退回第一项让 apt 报真错误。
+# 输出：要装/要查的包名之一。
+resolve_pkg() {
+  local name
+  for name in "$@"; do pkg_available "$name" && { printf '%s\n' "$name"; return 0; }; done
+  printf '%s\n' "$1"
+}
+
 missing_pkgs() {
-  local pkg
+  local pkg real group
   for pkg in "${BUILD_PKGS[@]}"; do
-    dpkg -s "$pkg" >/dev/null 2>&1 || printf '%s\n' "$pkg"
+    # 等价包组写成 "a|b"（# 后面是注释，数组里已去掉）。
+    case "$pkg" in
+      *'|'*) group="${pkg//|/ }" ;;
+      *)     group="$pkg" ;;
+    esac
+    # shellcheck disable=SC2086
+    real="$(resolve_pkg $group)"
+    pkg_installed "$real" || printf '%s\n' "$real"
   done
 }
 
@@ -324,45 +356,130 @@ except Exception:
     print("")' "$2" 2>/dev/null
 }
 
-release_asset() {
-  # 从 release JSON 找安装包，输出：name<TAB>url<TAB>sha256
-  # 优先 SanXiaoYao-Linux-*.tar.gz，其次 SanXiaoYao-Linux-*.zip，再次 *-stage.zip。
-  printf '%s' "$1" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-assets=d.get("assets") or []
-def pick(pred):
-    for a in assets:
-        n=str(a.get("name","")); u=str(a.get("browser_download_url",""))
-        if pred(n) and u:
-            return n,u,str(a.get("digest") or "")
-    return None
-cands=[lambda n: n.startswith("SanXiaoYao-Linux") and n.endswith(".tar.gz"),
-       lambda n: n.startswith("SanXiaoYao-Linux") and n.endswith(".zip"),
-       lambda n: n.endswith("-stage.zip")]
-for c in cands:
-    r=pick(c)
-    if r:
-        print("\t".join(r)); break' 2>/dev/null
+# 版本判定唯一真相源：预发布后缀识别 + 语义化版本数值比较。
+# 约定：正式版标签形如 vX.Y.Z（允许补丁段缺失）或用元数据（v0.5.14+build）；
+# 带 rc/alpha/beta/pre/dev/SNAPSHOT 后缀、或 `X.Y.Z-任意字` 的一律算预发布，
+# 只有明确标 latest_release=1 才当正式版（GitHub 的 /releases/latest 口径）。
+# 版本号逐段按数字比（0.10.0 > 0.9.0，不是字符串序）。
+SEMVER_PY='
+import re, sys
+RC = re.compile(r"(?:^|[.~_+-])(rc|alpha|beta|pre|dev|snapshot)(?=[.~_+-]?[0-9]|$)", re.I)
+VER = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?$")
+def norm(t):
+    t = (t or "").strip()
+    if not t or "-" in t: return None
+    core = t.split("+", 1)[0]
+    m = VER.match(core)
+    if not m: return None
+    g = [int(x) if x else 0 for x in m.groups()]
+    while len(g) > 3 and g[-1] == 0: g.pop()
+    return tuple(g)
+def verdict(line):
+    # 输入：<tag>\t<latest_release 标记 0/1>；输出：stable / prerelease / invalid
+    parts = line.rstrip("\n").split("\t")
+    tag = parts[0]; latest = len(parts) > 1 and parts[1].strip() == "1"
+    if not tag or "-" in tag or RC.search(tag.split("+", 1)[0]):
+        return "prerelease"
+    return "stable" if (latest or norm(tag)) else "invalid"
+mode = sys.argv[1]
+if mode == "classify":
+    for line in sys.stdin: print(verdict(line))
+elif mode == "sortkey":
+    for line in sys.stdin:
+        parts = line.rstrip("\n").split("\t")
+        k = norm(parts[0])
+        if k is None: continue
+        # 每段高位补零再拼成同宽度字符串，保证 0.10.0 > 0.9.0 且排序稳定。
+        print(".".join("%06d" % x for x in k) + "\t" + parts[0])
+'
+
+# 从“标签<tab>标记”清单里挑出最新的正式版标签。
+# 标准输入：每行 <tag> 或 <tag><TAB>latest_release(0/1)
+# 标准输出：挑中的最新正式版标签；没有则无输出、返回 1。
+select_latest_tag() {
+  local tmp
+  tmp="$(mktemp 2>/dev/null)" || return 1
+  # 先规范化输入（去 refs/tags/、补 v、去首尾空白），再判定与排序。
+  while IFS= read -r line; do
+    local t="${line%%$'\t'*}" f=""
+    case "$line" in *$'\t'*) f="${line#*$'\t'}" ;; esac
+    t="$(normalize_tag "$t")"
+    if [ -n "$f" ]; then printf '%s\t%s\n' "$t" "$f"; else printf '%s\n' "$t"; fi
+  done > "$tmp"
+  local ok_tags
+  ok_tags="$(python3 -c "$SEMVER_PY" classify < "$tmp" | paste -d'\t' "$tmp" - \
+    | awk -F'\t' '$NF=="stable"{print $1}')"
+  rm -f "$tmp" 2>/dev/null || true
+  [ -n "$ok_tags" ] || return 1
+  printf '%s\n' "$ok_tags" \
+    | python3 -c "$SEMVER_PY" sortkey 2>/dev/null \
+    | sort -V | tail -n1 | cut -f2-
 }
 
-latest_release_json() {
-  curl -fsSL --max-time 20 -H 'Accept: application/vnd.github+json' \
-    "$API_BASE/releases/latest" 2>/dev/null
+# API 请求统一入口：配了 token 就带上，匿名配额 60 次/小时，带 token 5000 次/小时。
+# 公开仓库用只读 token 即可；没有 token 也照常工作（失败走 git 标签兜底）。
+api_get() {
+  local tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}" url="$1" tmo="${2:-20}"
+  if [ -n "$tok" ]; then
+    curl -fsSL --max-time "$tmo" -H 'Accept: application/vnd.github+json' \
+      -H "Authorization: Bearer $tok" "$url" 2>/dev/null
+  else
+    curl -fsSL --max-time "$tmo" -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null
+  fi
 }
+
+latest_release_json() { api_get "$API_BASE/releases/latest" 20; }
+
+# 标签规范化：接受 0.5.14 / V0.5.14 / refs/tags/... / v0.5.14 等写法。
+# 纯版本号补 v 前缀；分支名（如 main）原样返回，交给源码路径使用。
+normalize_tag() {
+  local t="$1"
+  t="${t#refs/tags/}"
+  t="$(printf '%s' "$t" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  case "$t" in
+    V[0-9]*) printf 'v%s\n' "${t#V}" ;;
+    v*) printf '%s\n' "$t" ;;
+    [0-9]*) printf 'v%s\n' "$t" ;;
+    *) printf '%s\n' "$t" ;;
+  esac
+}
+
+# 给显式 --version 补全版本号：GitHub Release 的标签一律带 v。
+explicit_tag() { normalize_tag "$VERSION_ARG"; }
 
 resolve_version() {
-  if [ -n "$VERSION_ARG" ]; then printf '%s\n' "$VERSION_ARG"; return 0; fi
+  # 显式指定：原样使用（不查 API，见 download_prebuilt）。
+  if [ -n "$VERSION_ARG" ]; then explicit_tag; return 0; fi
+
+  # 正式版发现：API 优先（能拿到 latest 标记），失败再退 git 标签。
   local json tag
   json="$(latest_release_json)"
-  if [ -n "$json" ]; then tag="$(json_get "$json" tag_name)"; fi
-  if [ -n "${tag:-}" ]; then printf '%s\n' "$tag"; return 0; fi
-  warn "Release API 查不到最新版，改从 git 标签挑。" >&2
-  tag="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$REPO_URL" 2>/dev/null \
-    | sed 's#.*refs/tags/##' | grep -E '^v[0-9]' | grep -v -- '-rc' | sort -V | tail -n1)"
-  [ -n "$tag" ] || return 1
+  if [ -n "$json" ]; then
+    tag="$(json_get "$json" tag_name)"
+    # /releases/latest 只会返回正式版，但仍过一遍预发布判定防平台数据异常。
+    if [ -n "${tag:-}" ]; then
+      if printf '%s\t1\n' "$tag" | python3 -c "$SEMVER_PY" classify 2>/dev/null \
+          | grep -qx stable; then
+        printf '%s\n' "$tag"; return 0
+      fi
+      warn "Release API 返回的 ${tag} 是预发布/非正式版号，改从 git 标签挑。" >&2
+    fi
+  else
+    warn "Release API 限流或不可用（GitHub 匿名请求每小时 60 次，多人共用出口很快用完）。" >&2
+  fi
+
+  warn "改从 git 标签挑最新正式版（自动排除 rc/alpha/beta 等预发布）。" >&2
+  local tags
+  tags="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$REPO_URL" 2>/dev/null \
+    | sed 's#.*refs/tags/##')"
+  if [ -z "$tags" ]; then
+    warn "git 标签也拉不到（网络或仓库问题）。" >&2
+    return 1
+  fi
+  tag="$(printf '%s\n' "$tags" | select_latest_tag)" || {
+    warn "git 标签里没有任何正式版（只有预发布或格式不认识）。" >&2
+    return 1
+  }
   printf '%s\n' "$tag"
 }
 
@@ -520,10 +637,12 @@ stage_source_package() {
   # 中文引擎：librime.so.1 + 依赖闭包放 visitor/lib，patchelf 成 $ORIGIN。
   local librime
   librime="$(ldconfig -p 2>/dev/null | awk '$1=="librime.so.1"{print $NF; exit}')"
-  [ -n "$librime" ] || librime="$(dpkg -L librime1 2>/dev/null | awk '/\/librime\.so\.1$/{print; exit}')"
+  local rime_pkg
+  rime_pkg="$(resolve_pkg librime1 librime1t64)"
+  [ -n "$librime" ] || librime="$(dpkg -L "$rime_pkg" 2>/dev/null | awk '/\/librime\.so\.1$/{print; exit}')"
   if [ -z "$librime" ] || [ ! -f "$librime" ]; then
-    die "找不到 librime.so.1（librime1 没装？）。" \
-"补装：sudo apt-get install -y librime1 patchelf，然后重跑（编译结果还在，只会重摆目录）。"
+    die "找不到 librime.so.1（${rime_pkg} 没装？）。" \
+"补装：sudo apt-get install -y ${rime_pkg} patchelf，然后重跑（编译结果还在，只会重摆目录）。"
   fi
   mkdir -p "$pkg/visitor/lib"
   cp -L "$librime" "$pkg/visitor/lib/librime.so.1"
@@ -578,42 +697,64 @@ stage_source_package() {
 }
 
 # ---------- 预编译方式 -------------------------------------------------------
+# 预编译包候选：命名由 .github/workflows/build-linux.yml 固定。
+# 下载地址是可以直接拼出来的（releases/download/<tag>/<asset>），不需要 API。
+prebuilt_candidates() {
+  printf '%s\n' \
+    "SanXiaoYao-Linux-$1.tar.gz" \
+    "SanXiaoYao-Linux-$1.tgz"
+}
+
+prebuilt_url() { printf '%s/%s/%s\n' "$DL_BASE" "$1" "$2"; }
+
+# 资产是否存在：GitHub 对已发布资产 302 到 S3，HEAD 比 GET 便宜。
+asset_exists() {
+  local code
+  code="$(curl -fsS -I -L -o /dev/null -w '%{http_code}' --max-time 20 "$1" 2>/dev/null)" || return 1
+  case "$code" in 200|206|302|303|307|308) return 0 ;; *) return 1 ;; esac
+}
+
+# 可选：拿 Release 里的 SHA-256。只有 API 正常时才有；失败不影响安装（显式版本
+# 模式本来就不依赖 API）。空输出 = 没有记录。
+release_digest_for() {
+  api_get "$API_BASE/releases/tags/$1" 8 \
+    | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+for a in d.get("assets") or []:
+    if a.get("name")==sys.argv[1]:
+        print(a.get("digest") or ""); break' "$2" 2>/dev/null
+}
+
 download_prebuilt() {
   step "第 3 步：下载官方预编译包（不装 Rust、不编译）"
-  local json tag
-  if [ -n "$VERSION_ARG" ]; then
-    json="$(curl -fsSL --max-time 20 -H 'Accept: application/vnd.github+json' \
-      "$API_BASE/releases/tags/$VERSION_ARG" 2>/dev/null)"
-    tag="$VERSION_ARG"
-  else
-    json="$(latest_release_json)"
-    tag="$(json_get "${json:-}" tag_name)"
-  fi
-  if [ -z "${json:-}" ]; then
-    die "查不到版本 ${VERSION_ARG:-最新版} 的 Release。" \
-"1) 可能 API 限流，等几分钟重跑；先 curl -I https://api.github.com；
-2) 发布页核对版本：https://github.com/$REPO_SLUG/releases；
-3) 指定存在的版本 --version vX.Y.Z，或改用源码方式（默认）。"
-  fi
+  local tag="${1:-${RESOLVED_REF:-}}"
+  [ -n "$tag" ] || die "内部错误：预编译模式没拿到版本号。" "带 --version vX.Y.Z 重跑。"
 
-  local asset name url digest
-  asset="$(release_asset "$json")"
-  if [ -z "$asset" ]; then
+  # 找包：直接按固定命名拼 URL，HEAD 探测。显式 --version 不查 API，
+  # 避免 GitHub 匿名 API 限流（每小时 60 次，共用出口很快就 403）。
+  local name url cand found=0
+  while IFS= read -r cand; do
+    url="$(prebuilt_url "$tag" "$cand")"
+    if asset_exists "$url"; then name="$cand"; found=1; break; fi
+  done < <(prebuilt_candidates "$tag")
+
+  if [ "$found" -eq 0 ]; then
     if [ "$EXPLICIT_PREBUILT" -eq 1 ]; then
-      die "版本 ${tag} 的 Release 里没有预编译安装包。" \
-"1) 用最新版（去掉 --version 重跑）；
-2) 或改用源码编译：去掉 --prebuilt；
-3) 发布页确认构建是否完成：https://github.com/$REPO_SLUG/releases/tag/${tag}"
+      die "版本 ${tag} 的 Release 里没有官方 Linux 预编译包（试过：$(prebuilt_candidates "$tag" | paste -sd' / ' -)）。" \
+"1) 发布页确认这个版本有没有 Linux 包：https://github.com/$REPO_SLUG/releases/tag/${tag}
+2) 换最新版：去掉 --version 重跑；
+3) 或改用源码编译：去掉 --prebuilt。"
     fi
-    warn "该版本没有预编译包，自动改为源码编译。"
+    warn "版本 ${tag} 没有预编译包，自动改为源码编译。"
     USE_PREBUILT=0
     return 1
   fi
-
-  name="$(printf '%s' "$asset" | cut -f1)"
-  url="$(printf '%s' "$asset" | cut -f2)"
-  digest="$(printf '%s' "$asset" | cut -f3)"
   say "  安装包：$name（版本 $tag）"
+  say "  下载地址：$url"
+
+  local digest=""
+  digest="$(release_digest_for "$tag" "$name")" || true
 
   local tmp tmp_root="${TMP_ARG:-${TMPDIR:-/tmp}}"
   # --tmp-dir 指向的新目录可能还不存在，先建父目录再 mktemp。
@@ -639,11 +780,12 @@ download_prebuilt() {
     die "下载失败（curl 退出码 $rc）。" \
 "1) 网络：curl -I https://github.com；代理/镜像见前文；
 2) 空间：df -h 确认临时目录 ≥400MB；
-3) 也可浏览器手动下载：https://github.com/$REPO_SLUG/releases/latest
+3) 也可浏览器手动下载：https://github.com/$REPO_SLUG/releases
 4) 下载后重跑（脚本会自动重下）。"
   fi
   say "  下载完成：$(du -h "$tmp/$name" | awk '{print $1}')"
 
+  local sha_ok=0
   if [ -n "$digest" ]; then
     local want got
     want="${digest#sha256:}"
@@ -654,27 +796,67 @@ download_prebuilt() {
 2) 换网络再试；
 3) 校验不过不要强行安装，安全第一。"
     fi
+    sha_ok=1
     ok "SHA-256 校验通过（与 Release 记录一致）"
   else
-    warn "该 Release 没记录 SHA-256（老版本），跳过校验。"
+    warn "没查到该 Release 的 SHA-256（API 限流或该版本未记录），跳过校验。"
   fi
 
   say "  解压中……"
   local unpack="$tmp/unpack"
   mkdir -p "$unpack"
+  local log="$tmp/extract.err" unrc=0
   case "$name" in
     *.tar.gz|*.tgz)
-      tar -xzf "$tmp/$name" -C "$unpack" || die "解压失败。" \
-"1) 文件可能损坏，删掉重下；2) df -h 看空间；3) 手动 tar -tzf 检查包。" ;;
+      # --no-same-owner：容器 / 受限 root 里没有 CAP_CHOWN 时，tar 默认要把
+      # 文件属主改成打包时的 uid（例如 1001），于是报
+      #   tar: Cannot change ownership to uid 1001, gid 1001: Operation not permitted
+      # 这不是包坏了，也不需要保留属主；跳过 chown 就能正常解压。
+      tar --no-same-owner -xzf "$tmp/$name" -C "$unpack" 2>"$log" || unrc=$?
+      ;;
     *.zip)
-      python3 - "$tmp/$name" "$unpack" <<'PY' || die "解压失败。" \
-"1) 文件可能损坏，删掉重下；2) 空间不足 df -h；3) 手动 unzip 看报错。"
+      python3 - "$tmp/$name" "$unpack" 2>"$log" <<'PY' || unrc=$?
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z: z.extractall(sys.argv[2])
 PY
       ;;
     *) die "不认识的安装包格式：$name" "改为源码方式（去掉 --prebuilt）。" ;;
   esac
+
+  if [ "$unrc" -ne 0 ]; then
+    say ""
+    say "  解压工具的原始报错（原样保留）："
+    if [ -s "$log" ]; then sed 's/^/    /' "$log"; else say "    （解压工具没有输出，退出码 $unrc）"; fi
+    say ""
+    if grep -qiE 'ownership|not permitted|chown|Operation not permitted' "$log" 2>/dev/null; then
+      die "解压时改文件属主失败（tar 退出码 $unrc），不是安装包损坏。" \
+"原因：当前环境不允许 chown（容器/受限 root 常见）。包本身是好的，重跑即可：
+  1) 直接重跑同一条命令（本版本已自动加 tar --no-same-owner）；
+  2) 仍不行就手动解压：tar --no-same-owner -xzf \"$tmp/$name\" -C 目标目录；
+  3) 注意：脚本退出会把这处临时目录清掉，需要的话先 cp \"$tmp/$name\" 出来。${sha_ok:+（提示：SHA-256 已校验通过）}"
+    elif grep -qiE 'no space|Cannot write|write error|disk full|ENOSPC' "$log" 2>/dev/null; then
+      die "解压写盘失败（tar 退出码 $unrc）：磁盘空间不足或目录不可写。" \
+"1) df -h 看空间（解压至少还要 700MB）；
+2) 用 --tmp-dir 换到大盘目录后重跑；
+3) 检查目标目录权限。"
+    elif grep -qiE 'unexpected EOF|truncated|gzip: .*invalid|not in gzip format|Damaged' "$log" 2>/dev/null; then
+      if [ "$sha_ok" -eq 1 ]; then
+        die "解压失败（tar 退出码 $unrc），但 SHA-256 已校验通过——不是下载损坏。" \
+"1) 换一个支持该压缩格式的解压工具后手动解压；
+2) 把上面的原始报错发出来排查；
+3) 也可改用源码方式（去掉 --prebuilt）。"
+      else
+        die "解压失败（tar 退出码 $unrc，像是包不完整/损坏）。" \
+"1) 删掉临时目录重跑（脚本会重下并校验 SHA-256）；
+2) 换网络再试；
+3) 手动检查包：tar -tzf <安装包> | head"
+      fi
+    else
+      die "解压失败（tar 退出码 $unrc，原因见上面的原始报错）。" \
+"1) 按上面的原始报错对症处理（常见：空间不足、权限、压缩格式不支持）；
+2) 也可改用源码方式（去掉 --prebuilt）。"
+    fi
+  fi
 
   STAGED_PKG="$unpack/SanXiaoYao-Linux"
   if [ ! -d "$STAGED_PKG" ]; then
@@ -842,17 +1024,35 @@ selftest_pkg() {
   # 追加一项：中文引擎探针（start.sh --check 不含）。有 rime_probe 才跑。
   if [ -x "$pkg/visitor/rime_probe" ]; then
     step "附加：中文引擎探针（包内 librime）"
-    local probe_work probe_rc=0
+    local probe_work logdir out err probe_rc=0
     probe_work="$(mktemp -d 2>/dev/null)"
+    logdir="$(mktemp -d 2>/dev/null)"
+    out="$logdir/probe.out"
+    err="$logdir/probe.err"
+    # 不接管道：管道会让 $? 变成 sed 的退出码，探针真失败了也看不出来。
     ( cd "$pkg/visitor" && env -u SANXIAOYAO_RIME_LIB -u LD_LIBRARY_PATH ./rime_probe "$probe_work" ) \
-      2>&1 | sed 's/^/    /' || probe_rc=$?
+      >"$out" 2>"$err" || probe_rc=$?
+    if [ -s "$out" ]; then sed 's/^/    /' "$out"; fi
     rm -rf "$probe_work" 2>/dev/null || true
     if [ "$probe_rc" -eq 0 ]; then
+      # 探针 stderr 里会有 librime 自己的试加载日志（例如先试系统 rime 失败、
+      # 再回落到包内 librime.so.1）。退出码 0 说明最终用的是包内引擎，
+      # 这些日志只是过程记录，不能当错误吓用户。
+      if [ -s "$err" ]; then
+        say "    ${C_YEL}[i]${C_END} 以下为探针内部日志（可忽略：已回落到包内 librime，不影响结果）"
+        sed 's/^/      /' "$err"
+      fi
       ok "中文引擎探针通过（词库 + librime 都从包内加载）"
     else
       say "  ${C_RED}[X]${C_END} 中文引擎探针失败（退出码 $probe_rc）"
+      if [ -s "$err" ]; then
+        say "    探针 stderr（原样保留）："
+        sed 's/^/      /' "$err"
+      fi
+      say "  怎么办：先跑 sanguai-check 看四项结论；仍不行把上面输出发出来。"
       rc=1
     fi
+    rm -rf "$logdir" 2>/dev/null || true
   else
     warn "包里没有 rime_probe，跳过中文引擎探针。"
   fi
@@ -1021,9 +1221,11 @@ main_install() {
   net_probe
 
   RESOLVED_REF="$(resolve_version)" || die "取不到版本号（Release API 和 git 标签都失败）。" \
-"1) 指定版本：... | bash -s -- --version vX.Y.Z
-2) 网络恢复后重跑；
-3) 发布页核对：https://github.com/$REPO_SLUG/releases"
+"1) 直接指定版本（不需要 API）：... | bash -s -- --version vX.Y.Z
+2) 配 GitHub Token 提高 API 配额（每分钟 60 次 → 5000 次/小时）：
+     export GITHUB_TOKEN=ghp_xxxxxxxx（或 GH_TOKEN，只读公开仓库的 fine-grained token 即可）
+3) 网络恢复后重跑；
+4) 发布页核对：https://github.com/$REPO_SLUG/releases"
 
   step "准备安装 ${PROG_NAME} ${RESOLVED_REF}"
   say "  版本：    $RESOLVED_REF"
@@ -1043,7 +1245,7 @@ main_install() {
   STAGED_PKG=""
   PKG_TMP_DIR=""
   if [ "$USE_PREBUILT" -eq 1 ]; then
-    if download_prebuilt; then
+    if download_prebuilt "$RESOLVED_REF"; then
       INSTALL_SOURCE="prebuilt"
     else
       INSTALL_SOURCE="source"
