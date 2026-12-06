@@ -8,13 +8,16 @@
 # （CI 报过 libstd-*.so: cannot open shared object file）。
 
 # ── Windows（MSVC）──
-# MSVC 的 link.exe 不认 GNU 的 `-Wl,` 写法，套用下面 unix 那段会刷出
+# rustflags 是**整组替换**：`[target.cfg(windows)]` 里只要不写 unix 那条
+# `link-args=-Wl,-rpath,...`，MSVC 的 link.exe 就不会再刷
 #   LINK : warning LNK4044: unrecognized option '/Wl,-rpath,$ORIGIN'; ignored
-# （run 47613974245 A 版 94 条、47613974197 B 版 22 条）。Windows 上依赖 dll
-# 本来就靠「exe 同目录」的加载器搜索顺序，不需要也不想塞 rpath；这里显式
-# 把 rustflags 置空（而不是让它继承 unix 的），链接告警就是从根上消失。
+# （run 47613974245 A 版 94 条、47613974197 B 版 22 条）。
+# 但 `prefer-dynamic` 必须保留：A/B 两版分发包都按「exe + 同目录 dll + std-*.dll」
+# 分发，workflow 里还硬校验每个 exe 的导入表点名了哪份 std-<hash>.dll
+# （build-windows.yml:149-160、build-windows-b.yml:181-184）。去掉它 exe 会改成
+# 静态链接，那几条断言直接红。
 [target.'cfg(windows)']
-rustflags = []
+rustflags = ["-C", "prefer-dynamic"]
 
 [target.'cfg(unix)']
 rustflags = [
