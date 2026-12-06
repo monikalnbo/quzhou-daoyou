@@ -9,10 +9,11 @@
 //! `C:\Program Files\…` 或只读 U 盘，那儿写不进去，librime 部署会失败。
 //! 用户数据目录（`%APPDATA%\SanXiaoYao\rime-user`）一定可写。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// build.rs 生成：`(文件名, 字节内容)` 数组。
+// build.rs 生成：`(文件名, 字节内容)` 数组。
+// 用普通注释而不是 `///`：`include!` 展开出来的不是文档项，rustc 会报
+// `unused doc comment`（run 47615797102 的 visitor/src/rime/data.rs:15）。
 include!(concat!(env!("OUT_DIR"), "/rime_embedded.rs"));
 
 /// 把内嵌数据落到 `user_dir/shared/`，返回共享数据目录。
@@ -43,7 +44,7 @@ pub fn ensure_shared_data(user_dir: &Path) -> Result<PathBuf, String> {
 
 /// 内嵌文件清单（单测 / 日志用）。
 #[cfg(test)]
-pub fn embedded_names() -> BTreeMap<&'static str, usize> {
+pub fn embedded_names() -> std::collections::BTreeMap<&'static str, usize> {
     EMBEDDED_RIME_FILES
         .iter()
         .map(|(n, b)| (*n, b.len()))

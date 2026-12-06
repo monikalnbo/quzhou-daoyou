@@ -33,7 +33,7 @@ pub mod keysym {
     pub const BACK_SPACE: i32 = 0xff08;
     #[cfg_attr(not(test), allow(dead_code))] // 同上
     pub const RETURN: i32 = 0xff0d;
-    #[cfg_attr(not(test), allow(dead_code))] // 同上
+    #[cfg_attr(not(test), allow(dead_code))] // 仅单测使用：核对键码与 X11 keysym 一致
     pub const ESCAPE: i32 = 0xff1b;
     pub const PAGE_UP: i32 = 0xff55;
     pub const PAGE_DOWN: i32 = 0xff56;
@@ -340,6 +340,7 @@ mod tests {
         assert_eq!(keysym::SPACE, 0x20);
         assert_eq!(keysym::RETURN, 0xff0d);
         assert_eq!(keysym::BACK_SPACE, 0xff08);
+        assert_eq!(keysym::ESCAPE, 0xff1b);
     }
 
     #[test]
