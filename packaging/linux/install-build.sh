@@ -90,7 +90,10 @@ runtime_pkgs_for() {
       [ -f "$elf" ] || continue
       ldd "$elf" 2>/dev/null | awk '/=> \//{print $3}' | while IFS= read -r so; do
         [ -f "$so" ] || continue
-        dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}'
+        # dpkg -S 查不到时退出码是 1；套在 `$( ... | awk )` 里没人接，
+        # 配上 `set -e`/`pipefail` 会让整个脚本在「没有对应系统包」时静默退出
+        # （run 47607975177 的 Item1-A 就是编译完整好之后卡在这里）。补 || true。
+        dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' || true
       done
     done
   } | sed 's/,.*//' | sort -u

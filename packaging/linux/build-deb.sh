@@ -258,7 +258,9 @@ mapfile -t ELVES < <(find "$STAGE/$APPDIR" -type f -perm -u+x | sort)
 ALL_PKGS="$(
   for elf in "${ELVES[@]}"; do
     ldd "$elf" 2>/dev/null | awk '/=> \//{print $3}' | while IFS= read -r so; do
-      dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}'
+      # 同 install-build.sh：dpkg -S 查不到会返回 1，`set -e -o pipefail` 下会把
+      # 整个「反查 Depends」的子 shell 提前打断，必须吞掉这个退出码。
+      dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' || true
     done
   done
 )" || true
