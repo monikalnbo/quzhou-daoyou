@@ -268,6 +268,18 @@ mk_desktop sanguai          "三小妖上岗 · 后台"   "起 Rust 后台与控
 
 # ── 2. Depends：对装进去的每个 ELF 跑 ldd，反查 Debian 包名 ──────────────
 say "==== 由 ldd + dpkg -S 反查 Depends ===="
+# dpkg -S 要用**ldd 报出来的原路径**去查：老 Ubuntu 的 dpkg 数据库里记的是
+# /lib/... ，新系统记的是 /usr/lib/...，先 readlink -f 再查会在老系统上一路查空
+# （run 47611547361 的 Item1-B 就是这么全空的）。原路径查不到才退回 readlink。
+pkg_of() {
+  local so="$1" owner
+  owner="$(dpkg -S "$so" 2>/dev/null | awk -F: '{print $1}' | head -n1)"
+  if [ -z "$owner" ]; then
+    owner="$(dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' | head -n1)"
+  fi
+  [ -n "$owner" ] && printf '%s\n' "$owner"
+  return 0
+}
 mapfile -t ELVES < <(find "$STAGE/$APPDIR" -type f -perm -u+x | sort)
 say "  待查 ELF：${#ELVES[@]} 个"
 ALL_PKGS="$(
@@ -281,7 +293,7 @@ ALL_PKGS="$(
     for so in "${libs[@]}"; do
       # 同 install-build.sh：dpkg -S 查不到会返回 1，`set -e -o pipefail` 下会把
       # 整个「反查 Depends」的子 shell 提前打断，必须吞掉这个退出码。
-      dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' || true
+      pkg_of "$so" || true
     done
   done
 )" || true

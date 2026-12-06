@@ -79,6 +79,19 @@ BUILD_PKGS=(
   curl                   # 装 rustup / 自检探活
 )
 
+pkg_of() {
+  # ldd 报的路径 → Debian 包名。必须先用**原路径**查：老 Ubuntu 的 dpkg 数据库
+  # 记的是 /lib/... ，新系统记 /usr/lib/...；先 readlink -f 再查会在老系统上
+  # 一路查空（run 47611547361 的 deb 反查就是这么全空的）。查不到才退回。
+  local so="$1" owner
+  owner="$(dpkg -S "$so" 2>/dev/null | awk -F: '{print $1}' | head -n1)"
+  if [ -z "$owner" ]; then
+    owner="$(dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' | head -n1)"
+  fi
+  [ -n "$owner" ] && printf '%s\n' "$owner"
+  return 0
+}
+
 runtime_pkgs_for() {
   # 输入若干 ELF；对每个跑 ldd，取 `=> /路径` 的解析结果，再用 dpkg -S 反查包名。
   # 输出：去重排序后的 Debian 包名，一行一个。
@@ -88,12 +101,12 @@ runtime_pkgs_for() {
   {
     for elf in "$@"; do
       [ -f "$elf" ] || continue
-      ldd "$elf" 2>/dev/null | awk '/=> \//{print $3}' | while IFS= read -r so; do
+      # dpkg -S 查不到时退出码是 1；配上 set -e/pipefail 会静默退出
+      # （run 47607975177 的 Item1-A 就是编译完整好之后卡在这里）。在 pkg_of 里吞掉。
+      mapfile -t libs < <(ldd "$elf" 2>/dev/null | awk '/=> \//{print $3}')
+      for so in "${libs[@]}"; do
         [ -f "$so" ] || continue
-        # dpkg -S 查不到时退出码是 1；套在 `$( ... | awk )` 里没人接，
-        # 配上 `set -e`/`pipefail` 会让整个脚本在「没有对应系统包」时静默退出
-        # （run 47607975177 的 Item1-A 就是编译完整好之后卡在这里）。补 || true。
-        dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' || true
+        pkg_of "$so" || true
       done
     done
   } | sed 's/,.*//' | sort -u
