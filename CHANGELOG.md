@@ -1,5 +1,23 @@
 # 更新日志
 
+## v0.5.11（2026-12-06）
+
+新增 Linux 一键安装脚本 `install.sh`（同时负责安装 / 自检 / 卸载），程序代码与
+v0.5.10 完全一致，只加脚本、文档和版本号：
+
+- `curl -fsSL .../main/install.sh | bash` 一条命令装完：自动识别 Ubuntu 22.04+ / Debian 12+、
+  装系统依赖，默认在**用户本机**拉源码 + `cargo build --release`；
+  `--prebuilt` 改为下载官方预编译包（校验 SHA-256，不装 Rust、不编译）。
+- 安装后生成七条启动器：`sanguai` / `sanguai-server` / `sanguai-visitor` /
+  `sanguai-merchant` / `sanguai-support` / `sanguai-check` / `sanguai-uninstall`，
+  装完自动跑发布包标准 `start.sh --check`（含真起后台探活 `/healthz` 与中文引擎探针）。
+- 卸载 `--uninstall` 删程序与启动器、默认保留聊天数据；`--purge` 才连数据一起删；
+  安装记录写在 `PREFIX/.install-state`，卸载可靠、路径有安全校验。
+- 普通用户无 sudo 时可 `--prefix ~/.sanxiaoyao --bin-dir ~/.local/bin` 装到家目录。
+- 新增小白向说明 `README-一键安装.md`（每步做什么、成功长什么样、失败怎么办），
+  README 的 Linux 部署教程补了「一键安装（推荐）」一节。
+
+
 ## v0.5.10（2026-12-06）
 
 把 v0.5.9 留下的 4 处 `#[allow(dead_code)]` 真正删掉（不是再压一条 allow）：

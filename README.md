@@ -287,6 +287,38 @@ GitHub Actions 在 windows-latest 上整 workspace 构建，把产物按端拆�
 
 **白板 Linux 能不能用：能。** 后台和控制层不依赖任何预装软件（不用装 Python、不用装运行时），解压就能跑；只有三个界面端需要图形桌面。以下以 Ubuntu / Debian 为例。
 
+### 一键安装（推荐，curl 一条命令）
+
+不想手动下载、解压、处理依赖，可以一行命令装好（脚本在仓库根目录 `install.sh`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/monikalnbo/quzhou-daoyou/main/install.sh | bash
+```
+
+- 自动识别 Ubuntu 22.04+ / Debian 12+（x86_64）、装系统依赖、取最新正式版；
+- 默认**本机拉源码编译**：装 Rust → `git clone` → `cargo build --release`（约 10~40 分钟，需约 5GB 磁盘）；加 `--prebuilt` 改为**下载官方预编译包**（不装 Rust、不编译，约 3 分钟）；
+- 装完自动跑发布包标准自检（`start.sh --check`，真起后台探活 `/healthz`），全过打印 `PKG-CHECK OK`；
+- 装完就有 `sanguai` `sanguai-server` `sanguai-visitor` `sanguai-merchant` `sanguai-support` `sanguai-check` `sanguai-uninstall` 七条命令。
+
+日常维护：
+
+```bash
+sanguai-check                    # 随时体检（只看现状，不改系统）
+sudo sanguai-uninstall           # 卸载程序，聊天数据保留
+sudo sanguai-uninstall --purge   # 连数据一起删
+# 或者不依赖已装启动器，直接：
+curl -fsSL https://raw.githubusercontent.com/monikalnbo/quzhou-daoyou/main/install.sh | bash -s -- --uninstall
+```
+
+不需要 root 时（没 sudo 的普通用户），装到自己家目录：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/monikalnbo/quzhou-daoyou/main/install.sh | bash -s -- \
+  --prefix "$HOME/.sanxiaoyao" --bin-dir "$HOME/.local/bin"
+```
+
+小白版详细说明（每步做什么、成功长什么样、失败怎么办）见 **[README-一键安装.md](README-一键安装.md)**。
+
 ### 系统要求
 
 - x86_64 架构；glibc ≥ 2.35，即 Ubuntu 22.04+ / Debian 12+（太老的系统自检会直接报 GLIBC 版本不够，升级系统即可，没有绕法）。

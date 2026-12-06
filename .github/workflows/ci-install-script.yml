@@ -1,0 +1,82 @@
+name: install-script
+
+# 专门验证一键安装脚本：在干净的 ubuntu-22.04 上真跑一遍
+#   install.sh --source（本机拉源码 + cargo build --release）
+#   → start.sh --check → sanguai-check → --uninstall --purge
+# 只在脚本/文档变动时触发，也可手动 workflow_dispatch。
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+    paths:
+      - 'install.sh'
+      - 'packaging/linux/install-build.sh'
+      - 'README-一键安装.md'
+      - '.github/workflows/ci-install-script.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-install:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 语法检查
+        run: bash -n install.sh
+
+      - name: 源码模式安装（默认路径、脚本自己装系统依赖）
+        run: |
+          set -euo pipefail
+          bash install.sh --source --version main --prefix "$HOME/opt" --bin-dir "$HOME/bin" \
+            --data-dir "$HOME/data" --work-dir "$HOME/work" --tmp-dir "$HOME/tmp" \
+            | tee /tmp/install.log
+          grep -q '安装结束' /tmp/install.log
+          grep -q 'PKG-CHECK OK' /tmp/install.log
+
+      - name: 七个启动器检查
+        run: |
+          set -euo pipefail
+          for b in sanguai sanguai-server sanguai-visitor sanguai-merchant \
+                   sanguai-support sanguai-check sanguai-uninstall; do
+            test -x "$HOME/bin/$b" && echo "OK $b"
+          done
+          test -f "$HOME/opt/.install-state"
+
+      - name: 装机版体检（sanguai-check）
+        run: |
+          set -euo pipefail
+          "$HOME/bin/sanguai-check" | tee /tmp/check.log
+          grep -q 'PKG-CHECK OK' /tmp/check.log
+
+      - name: 卸载（--purge）并确认清干净
+        run: |
+          set -euo pipefail
+          bash install.sh --uninstall --purge --prefix "$HOME/opt" --bin-dir "$HOME/bin" \
+            --data-dir "$HOME/data" | tee /tmp/uninstall.log
+          grep -q '卸载完成' /tmp/uninstall.log
+          test ! -d "$HOME/opt"
+          test ! -d "$HOME/data"
+          test ! -d "$HOME/work"
+          left=$(ls "$HOME/bin" 2>/dev/null || true)
+          test -z "$left" || { echo "启动器没删干净：$left"; exit 1; }
+          echo "卸载后无残留"
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-script-logs
+          path: |
+            /tmp/install.log
+            /tmp/check.log
+            /tmp/uninstall.log
+          if-no-files-found: warn
