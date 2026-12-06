@@ -352,7 +352,7 @@ const SHORT_QUERY_STOP: [&str; 20] = [
 /// 输入是不是一个真正有信息量的短词（2–4 字、且不在虚词表里）。
 fn is_short_query(input: &str) -> bool {
 let n = input.chars().count();
-(2..=SHORT_QUERY_MAX_LEN).contains(&n) && !SHORT_QUERY_STOP.contains(&input)
+(2..=Self::SHORT_QUERY_MAX_LEN).contains(&n) && !Self::SHORT_QUERY_STOP.contains(&input)
 }
 
 /// 一条知识对一句提问的匹配分，**归一化到 0–100**。
@@ -390,8 +390,8 @@ if best_kw_len > 0 {
 return (40 + 8 * (best_kw_len as i64 - 2)).clamp(40, 100);
 }
 // 2) 短词问法：2–4 字的实词，是某条关键词的一部分就算命中（34 分）。
-if is_short_query(&input) && entry.k.iter().any(|kw| kw.contains(&input)) {
-return SHORT_WORD_SCORE;
+if Self::is_short_query(&input) && entry.k.iter().any(|kw| kw.contains(&input)) {
+return Self::SHORT_WORD_SCORE;
 }
 // 3) 弱信号：标准问法的二字片段重叠。必须先过「至少 3 段」的硬门槛，
 //    再按占比给分，避免两三个泛用片段就凑成一条「命中」。
