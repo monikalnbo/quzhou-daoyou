@@ -910,10 +910,13 @@ impl VisitorApp {
         child.set_clip_rect(panel);
         let ui = &mut child;
         // 键盘专用方键：比密码键盘矮一点的高亮区块，行高固定，横向铺满。
+        // `h` 就是视觉键高：egui 按钮的最终高度 = max(min_size.y, 文字高 + 2×padding)，
+        // 所以把行高交给 `min_size` 当**下限**，排出来就是 `kiosk_input` 算的那一行。
         let key = |ui: &mut egui::Ui, label: &str, disabled: bool, w: f32, h: f32| {
             ui.add_enabled(
                 !disabled,
                 egui::Button::new(RichText::new(label).size(kit::T_BODY).color(kit::C_INK))
+                    .wrap_mode(egui::TextWrapMode::Extend)
                     .min_size(egui::vec2(w.max(24.0), h))
                     .fill(kit::C_BG)
                     .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
@@ -924,10 +927,20 @@ impl VisitorApp {
         egui::Frame::none()
             .fill(kit::C_CARD)
             .stroke(egui::Stroke::new(1.0_f32, kit::C_LINE))
-            .inner_margin(egui::Margin::symmetric(kit::SP3, kiosk_input::PAD))
+            .inner_margin(egui::Margin::symmetric(kiosk_input::PAD_X, kiosk_input::PAD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let layer = self.kbd_layer;
+                // 纵向间距统一成 egui 的真实 `item_spacing.y`（`V_GAP` = SP2 = 8）：
+                // 每放完一行，egui 会**自动**再走这么一段，所以这里不再用
+                // `add_space(GAP)` 额外补空（旧代码那样会变成 8+6=14 px，把总高撑大、
+                // 把最底的功能行挤出面板——就是 v0.5.8 矮屏上「发送只露一半」的根因）。
+                ui.spacing_mut().item_spacing.y = kiosk_input::V_GAP;
+                // egui 的 child ui 一出生就占着整块可用高度（`min_rect` 初值是 max_rect），
+                // 内容比它矮时 Frame 的底边就停在可用区底沿、不会贴着最后一行的底。
+                // 收窄成「内容真实高度」后，底板和功能行一起贴底，既不裁也不露空。
+                let content_h = kiosk_input::content_height_with(screen_h, layer, extra);
+                ui.set_max_height(content_h.min(ui.available_height()));
                 // 行宽必须在进 horizontal 之前取：横向布局里的 available_width
                 // 是「加完当前控件后的剩余」，拿它算每个键的宽度会越算越窄。
                 let row_w = ui.available_width();
@@ -938,19 +951,20 @@ impl VisitorApp {
                 // 这里的 `cn` 只是再一次按输入路判定（与 `builtin_input` 同一结论）。
                 let cn = self.builtin_input();
                 // 内置路径中文：候选条放在字符键上面（键盘最上一行）。
+                // 候选条这一行后面由 egui 自动补一个 `item_spacing.y`，不再手动 add_space。
                 if cn && self.cn_zh_builtin() {
                     if let Some(i) = self.draw_cn_candidates(ui, row_w) {
                         cand_click = Some(i);
                     }
-                    ui.add_space(kiosk_input::GAP);
                 }
                 for row in kiosk_input::rows_for(layer) {
+                    // 横向间距也必须和算键宽时一致：以前公式按 3 算、实际间距是 8，
+                    // 10 个键的行比可用宽度多出 45 px，最右一列被挤出面板点不到。
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = kiosk_input::H_GAP;
+                        let w = kiosk_input::key_width(row_w, row.len());
                         match layer {
                             AskLayer::Word => {
-                                let gap = kit::SP2;
-                                let w = (row_w - gap * (row.len() as f32 - 1.0))
-                                    / row.len() as f32;
                                 for k in row {
                                     if let AskKey::Phrase(i) = k {
                                         let label = kiosk_input::WORDS.get(i).copied().unwrap_or("");
@@ -961,9 +975,6 @@ impl VisitorApp {
                                 }
                             }
                             _ => {
-                                let gap = kiosk_input::GAP * 0.5;
-                                let n = row.len() as f32;
-                                let w = (row_w - gap * (n - 1.0)) / n;
                                 for k in row {
                                     if let AskKey::Char(c) = k {
                                         // 符号层不受「大写」影响。
@@ -980,15 +991,15 @@ impl VisitorApp {
                             }
                         }
                     });
-                    ui.add_space(kiosk_input::GAP);
                 }
                 // ── 功能行：层切换 / 大写 / 空格 / 退格 / 清空 / 收起 / 发送 ──
                 // 内置路径再多一个「中/英」键，功能行切成 9 个键位。
                 let can_send = !self.thinking && !self.input_offline()
                     && !self.ask_text.trim().is_empty();
                 let n_func = if cn { 9.0 } else { 8.0 };
-                let w = (row_w - kiosk_input::GAP * (n_func - 1.0)) / n_func;
+                let w = kiosk_input::key_width(row_w, n_func as usize);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = kiosk_input::H_GAP;
                     let fh = kiosk_input::FUNC_H;
                     let alpha_label = if self.kbd_layer == AskLayer::Symbol { "字母" } else { "符号" };
                     if key(ui, alpha_label, false, w, fh) {
@@ -1197,7 +1208,7 @@ impl VisitorApp {
         let mut retry_engine = false;
         let h = kiosk_input::CAND_H;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = kiosk_input::GAP * 0.5;
+            ui.spacing_mut().item_spacing.x = kiosk_input::H_GAP;
             // 左边固定放「拼音回显」，让游客看得见自己打的是哪几个音。
             let echo = if typed.is_empty() { "中".to_string() } else { typed.clone() };
             let mut tag = egui::RichText::new(echo).size(kit::T_AUX);
@@ -1275,7 +1286,7 @@ impl VisitorApp {
                 + if self.cn_has_next { 1.0 } else { 0.0 };
             let rest = (ui.available_width()
                 - nav_w * if self.cn_has_next { 1.0 } else { 0.0 }
-                - kiosk_input::GAP * 0.5 * (n + nav_total - 1.0))
+                - kiosk_input::H_GAP * (n + nav_total - 1.0))
                 .max(24.0);
             let w = (rest / n).max(24.0);
             for (i, e) in self.cn_candidates.iter().enumerate() {

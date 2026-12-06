@@ -178,16 +178,14 @@ impl Kiosk {
             egui::pos2(screen.left(), screen.bottom() - target_h),
             screen.max,
         );
-        let key_h =
-            (kiosk_input::key_row_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H)
-                - kiosk_input::GAP * 0.5)
-                .max(8.0);
+        let key_h = kiosk_input::key_row_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H);
         self.panel_rect = panel;
 
-        // 同 main.rs:927 的 `Frame::inner_margin(Margin::symmetric(SP3, PAD))`：
+        // 同 main.rs 的 `Frame::inner_margin(Margin::symmetric(PAD_X, PAD))`：
         // 整块键盘排在内边距以内，不能铺满面板 —— 10 个键 + 9 个间距正好是一行
         // 宽度，没有内边距时最后一列会被挤出面板右边缘（CI 实测 p 键右沿 1325 > 1280）。
-        let inset = egui::vec2(sanguai_ui::SP3, kiosk_input::PAD);
+        // v0.5.9 起横向间距与算键宽统一用 `H_GAP`，内边距用 `PAD_X`，与生产一字不差。
+        let inset = egui::vec2(kiosk_input::PAD_X, kiosk_input::PAD);
         let content = egui::Rect::from_min_max(panel.min + inset, panel.max - inset);
 
         let mut cand_click = None;
@@ -200,6 +198,12 @@ impl Kiosk {
                         .max_rect(content)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                // 同 main.rs：纵向行距用主题的真实 `item_spacing.y`，不再额外 add_space。
+                ui.spacing_mut().item_spacing.y = kiosk_input::V_GAP;
+                // 同 main.rs：child ui 默认占满可用高度，收窄成内容真实高度。
+                let content_h =
+                    kiosk_input::content_height_with(screen.height(), Layer::Alpha, kiosk_input::CAND_H);
+                ui.set_max_height(content_h.min(ui.available_height()));
                 let row_w = ui.available_width();
 
                 // 候选条（同 `draw_cn_candidates`：拼音回显、候选按钮）。
@@ -215,6 +219,7 @@ impl Kiosk {
                         for (i, c) in self.candidates.iter().enumerate() {
                             let b = ui.add(
                                 egui::Button::new(format!("{}.{}", i + 1, c.text))
+                                    .wrap_mode(egui::TextWrapMode::Extend)
                                     .min_size(egui::vec2(72.0, h)),
                             );
                             self.cand_rects.push(b.rect);
@@ -223,26 +228,20 @@ impl Kiosk {
                             }
                         }
                     });
-                    ui.add_space(kiosk_input::GAP);
                 }
 
                 for row in kiosk_input::rows_for(Layer::Alpha) {
                     ui.horizontal(|ui| {
-                        // egui 横向布局在每两个控件之间插 `item_spacing.x`（默认 8），
-                        // 它比 main.rs 算键宽时假设的 `gap=GAP*0.5=3` 大：10 个键 +
-                        // 9 个间距会比 row_w 宽出 (8-3)*9 = 45px，最后一列被挤出面板
-                        // （CI 47556568059：p 键右沿 1303 > 1280）。
-                        // 生产里按钮按 `min_size` 排版、超出部分被行裁掉，最后几列
-                        // 是点不中的；测试要的是「每个键的中心点都点得到」，
-                        // 所以这里把间距调成与公式一致，整行严格落在内容区里。
-                        let gap = kiosk_input::GAP * 0.5;
-                        ui.spacing_mut().item_spacing.x = gap;
-                        let n = row.len() as f32;
-                        let w = (row_w - gap * (n - 1.0)) / n;
+                        // 同 main.rs：横向间距与算键宽统一用 `H_GAP`，10 个键 + 9 个
+                        // 间距正好铺满行宽，最后一列不会再被挤出面板（CI 47556568059：
+                        // 旧公式按 3 算、实际间距是 8，p 键右沿 1303 > 1280）。
+                        ui.spacing_mut().item_spacing.x = kiosk_input::H_GAP;
+                        let w = kiosk_input::key_width(row_w, row.len());
                         for k in row {
                             if let AskKey::Char(c) = k {
                                 let b = ui.add(
                                     egui::Button::new(c.to_string())
+                                        .wrap_mode(egui::TextWrapMode::Extend)
                                         .min_size(egui::vec2(w.max(24.0), key_h)),
                                 );
                                 self.key_rects.push((c.to_string(), b.rect));
@@ -261,6 +260,7 @@ impl Kiosk {
                 ui.horizontal(|ui| {
                     let b = ui.add(
                         egui::Button::new(phase_label(self.phase))
+                            .wrap_mode(egui::TextWrapMode::Extend)
                             .min_size(egui::vec2(56.0, kiosk_input::FUNC_H)),
                     );
                     self.lang_rect = Some(b.rect);
@@ -273,7 +273,9 @@ impl Kiosk {
                         ("清空", AskKey::Clear),
                     ] {
                         let b = ui.add(
-                            egui::Button::new(label).min_size(egui::vec2(72.0, kiosk_input::FUNC_H)),
+                            egui::Button::new(label)
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(72.0, kiosk_input::FUNC_H)),
                         );
                         self.key_rects.push((label.to_string(), b.rect));
                         if b.clicked() {
@@ -281,7 +283,9 @@ impl Kiosk {
                         }
                     }
                     let b = ui.add(
-                        egui::Button::new("发送").min_size(egui::vec2(72.0, kiosk_input::FUNC_H)),
+                        egui::Button::new("发送")
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(72.0, kiosk_input::FUNC_H)),
                     );
                     self.send_rect = Some(b.rect);
                     if b.clicked() {

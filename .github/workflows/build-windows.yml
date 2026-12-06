@@ -341,6 +341,39 @@ jobs:
           }
           Write-Host "游客端输入框/上滑键盘集成测试通过：$n 个"
 
+      # v0.5.9 矮屏键盘（第 2 项）：在 Windows runner 上真排一遍 egui（离屏
+      # `Context::run`，与生产 `draw_ask_keyboard` 同一套 `kiosk_input` 公式 +
+      # 同样的 `Frame` 内边距 / `item_spacing` / 按键 `min_size`），把 1600×1000
+      # 与 1920×1080 下每个键的矩形坐标打出来，断言：
+      #   最底功能行 bottom ≤ 键盘面板 bottom ≤ 屏幕高，且字符行没被整体缩小。
+      # 输出另存为 artifact `keyboard-fit-evidence` —— 这是数值证据，不是截图；
+      # Actions 的 Windows runner 起不了可见窗口，截不了真实界面图，如实说明。
+      - name: "Integration test (keyboard bottom row fits at 1600x1000 / 1920x1080)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = cargo test -p sanguai-visitor --test keyboard_fit -- --test-threads=1 --nocapture 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "矮屏键盘适配测试失败（退出码 $LASTEXITCODE）" }
+          $txt = $out -join "`n"
+          if ($txt -notmatch "test result: ok\. (\d+) passed") { throw "没看到测试结果汇总" }
+          $n = [int]$Matches[1]
+          if ($n -lt 2) { throw "矮屏键盘适配测试只跑了 $n 个，少于预期的 2 个" }
+          foreach ($need in @("bottom_function_row_stays_inside_the_window_at_1600x1000_and_1920x1080", "tiny_window_still_keeps_the_function_row_clickable")) {
+            if ($txt -notmatch [regex]::Escape($need)) { throw "用例没出现在输出里：$need" }
+          }
+          New-Item -ItemType Directory -Force artifacts/keyboard-fit | Out-Null
+          $txt | Set-Content -Encoding utf8 artifacts/keyboard-fit/keyboard_fit.log
+          Write-Host "矮屏键盘适配（数值证据）通过：$n 个"
+
+      - name: Upload keyboard-fit numeric evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyboard-fit-evidence
+          path: artifacts/keyboard-fit/**
+          if-no-files-found: error
+
       # Linux 自绘中文输入法的纯逻辑：`visitor/data/pinyin_common.tsv` 词库加载、
       # 全拼 / 前缀 / 声母缩写三级匹配与优先级、以及「拼音串 → 光标处替换成词」。
       # 词库用 `include_str!` 编进 lib，所以这一步在 Windows runner 上也能跑

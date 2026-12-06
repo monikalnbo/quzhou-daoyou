@@ -523,6 +523,21 @@ jobs:
           grep -q '短词「停车」' /tmp/kb_short_words.log
           grep -q '无关问题「你们店几点关门」→ 未命中' /tmp/kb_short_words.log
 
+      # v0.5.9 矮屏键盘（第 2 项）：Linux 上同样跑一遍离屏 egui 排版，
+      # 1600×1000 / 1920×1080 下最底功能行 bottom ≤ 面板 bottom ≤ 屏幕高。
+      - name: "Integration test (keyboard bottom row fits at 1600x1000 / 1920x1080)"
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          set +e
+          cargo test -p sanguai-visitor --test keyboard_fit -- --test-threads=1 --nocapture 2>&1 | tee /tmp/keyboard_fit.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then echo "矮屏键盘适配失败（退出码 $code），原文见上" >&2; exit 1; fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/keyboard_fit.log
+          grep -q '1600x1000' /tmp/keyboard_fit.log
+          grep -q '1920x1080' /tmp/keyboard_fit.log
+
       - name: "Unit tests (fault segments / classify_fault)"
         timeout-minutes: 25
         run: |

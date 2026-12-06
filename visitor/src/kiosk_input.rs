@@ -34,14 +34,32 @@ pub const ANIM_SECS: f32 = 0.20;
 /// 键盘单行按键的高度（逻辑像素）。
 pub const ROW_H: f32 = 52.0;
 
-/// 行间距。
-pub const GAP: f32 = 6.0;
+/// **纵向**行间距 —— 这是 egui `item_spacing.y` 的真实值（主题里 `SP2`）。
+///
+/// v0.5.9 修的就是这里：以前算面板高度用的是随手定的 6，而 egui 纵向布局每放完
+/// 一个控件会**自动**再走一个 `item_spacing.y`（=8），代码里还额外 `add_space(6)`，
+/// 结果键盘真实内容比面板高 8–10 px，最底下的功能行（发送/收起）被面板裁掉半截。
+/// 现在处处按这个真实值算，并且不再额外加空行。
+pub const V_GAP: f32 = 8.0;
+
+/// **横向**按键之间的视觉间隙（同一行里两个键之间）。
+///
+/// 生产界面把 `ui.spacing().item_spacing.x` 也设成这个值，算键宽和实际排版才一致；
+/// 以前公式按 3 算、实际间距是 8，10 个键的行比可用宽度多出 45 px，
+/// 最右一列被挤出面板（CI run 47556568059 的实测：p 键右沿 1303 > 1280）。
+pub const H_GAP: f32 = 3.0;
 
 /// 最下面功能行（大写 / 空格 / 退格 / 收起 / 发送…）的高度。
 pub const FUNC_H: f32 = 44.0;
 
-/// 键盘面板内边距（上下各一份）。
+/// 键盘面板内边距（上下各一份；左右另用 [`PAD_X`]）。
 pub const PAD: f32 = 8.0;
+
+/// 键盘面板内容区左右内边距（生产界面 `Frame::inner_margin` 的 x 分量 = `SP3`）。
+pub const PAD_X: f32 = 12.0;
+
+/// 字符行被压到极限时也不低于这个高度，再矮就不让压面板了。
+pub const MIN_ROW_H: f32 = 8.0;
 
 /// 面板最多占屏幕高度的比例：小窗口 / 非全屏时键盘也不会把消息区吃光。
 pub const MAX_SCREEN_RATIO: f32 = 0.45;
@@ -163,9 +181,13 @@ pub fn natural_height(layer: Layer) -> f32 {
 }
 
 /// 自然高度 + 额外一行（Linux 中文候选条）。`extra` 是那一行的键高，间距另加。
+///
+/// v0.5.9 起这里用**真实**的纵向间距 [`V_GAP`]（egui `item_spacing.y`），不再用
+/// 随手定的 6；`extra` 行前面那一截间距也是 `V_GAP`。这样 `natural_height_with`
+/// 和 egui 实际排出来的高度一致，面板按它开就不会再把功能行切掉。
 pub fn natural_height_with(layer: Layer, extra: f32) -> f32 {
-    let extra = if extra > 0.0 { extra + GAP } else { 0.0 };
-    (row_count(layer) as f32 * (ROW_H + GAP)) + FUNC_H + PAD * 2.0 + extra
+    let extra = if extra > 0.0 { extra + V_GAP } else { 0.0 };
+    (row_count(layer) as f32 * (ROW_H + V_GAP)) + FUNC_H + PAD * 2.0 + extra
 }
 
 /// 键盘面板的实际高度：自然高度夹在 [`MIN_PANEL_H`] 与屏幕的
@@ -174,15 +196,49 @@ pub fn natural_height_with(layer: Layer, extra: f32) -> f32 {
 /// 全屏 / 非全屏、窗口大小变化时都按当前 `screen_h` 重新算，
 /// 所以成品不会在切换全屏后盖住输入框。
 pub fn panel_height(screen_h: f32, layer: Layer) -> f32 {
-    let cap = (screen_h * MAX_SCREEN_RATIO).max(MIN_PANEL_H);
-    natural_height(layer).clamp(MIN_PANEL_H, cap)
+    panel_height_with(screen_h, layer, 0.0)
 }
 
 /// 带候选条的面板高度（Linux 中文模式）。上限仍是屏幕的 [`MAX_SCREEN_RATIO`]，
 /// 矮屏上候选条优先保住（它只有一行），字符行由 [`key_row_height_with`] 压。
+///
+/// v0.5.9：下界不再是死值 [`MIN_PANEL_H`]，而是「字符行压到 [`MIN_ROW_H`] 时
+/// 仍然放得下的最小高度」——正常屏幕两者一样；只有屏幕矮到 45% 上限比它更低时，
+/// 才以「放得下」为准，宁可多占一点点，也不让最底下的功能行被裁。
 pub fn panel_height_with(screen_h: f32, layer: Layer, extra: f32) -> f32 {
     let cap = (screen_h * MAX_SCREEN_RATIO).max(MIN_PANEL_H);
-    natural_height_with(layer, extra).clamp(MIN_PANEL_H, cap)
+    natural_height_with(layer, extra)
+        .min(cap)
+        .max(min_panel_to_fit(layer, extra))
+}
+
+/// 字符行压到 [`MIN_ROW_H`] 时，键盘内容的最小高度（上下内边距 / 功能行 / 各行间距都算上）。
+pub fn min_panel_to_fit(layer: Layer, extra: f32) -> f32 {
+    let n = row_count(layer) as f32;
+    let extra_h = if extra > 0.0 { extra + V_GAP } else { 0.0 };
+    n * (MIN_ROW_H + V_GAP) + FUNC_H + PAD * 2.0 + extra_h
+}
+
+/// 按当前面板高度排版时，键盘内容的真实高度（egui 纵向布局的口径）。
+///
+/// 面板拿这个值开高就保证内容不会被底边裁掉；正常情形下它就等于面板高度，
+/// 只有行高被压到 [`MIN_ROW_H`] 下限时才会略小于内容（那种屏幕已经矮到极限）。
+pub fn content_height_with(screen_h: f32, layer: Layer, extra: f32) -> f32 {
+    let n = row_count(layer) as f32;
+    let extra_h = if extra > 0.0 { extra + V_GAP } else { 0.0 };
+    n * (key_row_height_with(screen_h, layer, extra) + V_GAP) + FUNC_H + PAD * 2.0 + extra_h
+}
+
+/// 一行 `n` 个键在可用宽度 `avail` 里，每个键应占的宽度（扣掉键间横向间距 [`H_GAP`]）。
+///
+/// 下限 24 px 与按键 `min_size` 一致：屏幕太窄、10 个键挤不下 24 px 时宁可让这一行
+/// 横向滚动/裁一点，也不把键压成点不中的细条。
+pub fn key_width(avail: f32, n: usize) -> f32 {
+    if n == 0 {
+        return avail;
+    }
+    let n = n as f32;
+    ((avail - H_GAP * (n - 1.0)) / n).max(24.0)
 }
 
 /// 每一行字符键实际能用的高度。
@@ -195,12 +251,16 @@ pub fn key_row_height(screen_h: f32, layer: Layer) -> f32 {
 }
 
 /// 同上，但面板里多一行（候选条）：先扣掉候选条那一行，再压字符行。
+///
+/// v0.5.9 起用真实的纵向间距 [`V_GAP`]；字符行之间共 `n` 段间距（每行后面一段，
+/// 功能行前面那一段正是最后一行的后间距），候选条前面再一段，与
+/// [`natural_height_with`] 严格互逆。
 pub fn key_row_height_with(screen_h: f32, layer: Layer, extra: f32) -> f32 {
     let n = row_count(layer) as f32;
     let panel = panel_height_with(screen_h, layer, extra);
-    let extra_h = if extra > 0.0 { extra + GAP } else { 0.0 };
-    let usable = panel - FUNC_H - PAD * 2.0 - GAP * n - extra_h;
-    (usable / n).clamp(8.0, ROW_H)
+    let extra_h = if extra > 0.0 { extra + V_GAP } else { 0.0 };
+    let usable = panel - FUNC_H - PAD * 2.0 - V_GAP * n - extra_h;
+    (usable / n).clamp(MIN_ROW_H, ROW_H)
 }
 
 /// 按一个键改输入串（追加到末尾）。返回 true 表示内容变了。
@@ -403,20 +463,67 @@ mod tests {
     #[test]
     fn key_rows_and_function_row_always_fit_inside_panel() {
         // 全屏 1080、窗口 720 / 640、很矮的 480 都要放得下（发送键不能被裁）。
-        for h in [1080.0, 720.0, 640.0, 480.0, 360.0] {
+        // 判定用 `content_height_with`：那是 egui 纵向布局的真实口径（行高 + 间距 +
+        // 功能行 + 上下内边距），不能再用「我以为是 6」的旧模型。
+        for h in [1080.0, 1000.0, 720.0, 640.0, 480.0, 360.0] {
             for layer in [Layer::Alpha, Layer::Symbol, Layer::Word] {
-                let kh = key_row_height(h, layer);
-                let need = row_count(layer) as f32 * (kh + GAP) + FUNC_H + PAD * 2.0;
-                assert!(
-                    need <= panel_height(h, layer) + 0.01,
-                    "{h} {layer:?}：键盘内容 {need} 超出面板 {}",
-                    panel_height(h, layer)
-                );
-                assert!(kh > 0.0);
+                for extra in [0.0, CAND_H] {
+                    let panel = panel_height_with(h, layer, extra);
+                    let need = content_height_with(h, layer, extra);
+                    assert!(
+                        need <= panel + 0.01,
+                        "屏幕 {h} {layer:?} extra={extra}：键盘内容 {need} 超出面板 {panel}"
+                    );
+                    assert!(key_row_height_with(h, layer, extra) >= MIN_ROW_H);
+                }
             }
         }
         // 正常全屏上不缩水：行高就是 ROW_H。
         assert_eq!(key_row_height(1080.0, Layer::Alpha), ROW_H);
+        assert_eq!(key_row_height(1000.0, Layer::Alpha), ROW_H);
+    }
+
+    /// v0.5.9 回归：1600×1000 与 1920×1080 两块屏，每层（含中文候选条）都要
+    /// 「键盘内容真实高度 ≤ 面板高度 ≤ 屏幕高度」，即最底一行 bottom 不会越界。
+    ///
+    /// 这是任务要求的那份数值证据的核心：旧公式（行间距按 6、代码里再 add_space(6)）
+    /// 算出来比面板高 8–10 px，正是「功能行只露一半」的根因。
+    #[test]
+    fn keyboard_fits_1600x1000_and_1920x1080() {
+        for (w, h) in [(1600.0_f32, 1000.0_f32), (1920.0, 1080.0)] {
+            for layer in [Layer::Alpha, Layer::Symbol, Layer::Word] {
+                for extra in [0.0, CAND_H] {
+                    let panel = panel_height_with(h, layer, extra);
+                    let content = content_height_with(h, layer, extra);
+                    assert!(
+                        content <= panel + 0.01,
+                        "{w}x{h} {layer:?} extra={extra}：内容 {content} > 面板 {panel}"
+                    );
+                    assert!(
+                        panel <= h,
+                        "{w}x{h} {layer:?} extra={extra}：面板 {panel} 比屏幕还高"
+                    );
+                    // 每一行字符键都要按 ROW_H 满高 —— 这两块屏够高，不许靠缩小糊过去。
+                    assert_eq!(
+                        key_row_height_with(h, layer, extra),
+                        ROW_H,
+                        "{w}x{h} {layer:?} extra={extra}：这块屏不该压缩行高"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 窄屏（720 宽，10 键一行）每个键都不能低于 24 px 可点宽度。
+    #[test]
+    fn narrow_screen_keys_keep_clickable_width() {
+        let avail = 720.0 - PAD_X * 2.0;
+        let w = key_width(avail, 10);
+        assert_eq!(w, 24.0, "720 宽 10 键应按下限 24 px 排");
+        // 正常宽屏按公式均分：10 键 + 9 个 H_GAP 正好铺满。
+        let w1600 = key_width(1600.0 - PAD_X * 2.0, 10);
+        let used = w1600 * 10.0 + H_GAP * 9.0;
+        assert!((used - (1600.0 - PAD_X * 2.0)).abs() < 0.01, "键宽应铺满: {used}");
     }
 
     #[test]
