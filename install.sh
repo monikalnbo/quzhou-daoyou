@@ -176,7 +176,7 @@ while [ "$i" -le "$#" ]; do
     --data-dir=*)   DATA_ARG="${arg#*=}" ;;
     --version|--prefix|--bin-dir|--tmp-dir|--work-dir|--data-dir)
       i=$((i + 1))
-      [ "$i" -le "$#" ] || die "$arg 后面要跟一个值，例如 $arg v0.5.11。" "看 --help 的用法。" 64
+      [ "$i" -le "$#" ] || die "$arg 后面要跟一个值，例如 $arg v0.5.12。" "看 --help 的用法。" 64
       case "$arg" in
         --version)  VERSION_ARG="${!i}" ;;
         --prefix)   PREFIX_ARG="${!i}" ;;
@@ -858,6 +858,22 @@ selftest_pkg() {
 # ---------- 模式：check ------------------------------------------------------
 do_check() {
   step "体检（--check）：只看现状，不改系统"
+  # 体检一般由启动器调用（不带 --prefix/--bin-dir），所以先按安装记录还原路径。
+  local saved_prefix="$PREFIX" saved_bin="$BIN_DIR" saved_data="$DATA_ROOT"
+  local record="$PREFIX/.install-state"
+  if [ ! -f "$record" ]; then
+    local search
+    for search in "$HOME/.sanxiaoyao" "/opt/sanxiaoyao" "${XDG_DATA_HOME:-$HOME/.local/share}/sanxiaoyao" "/var/lib/sanxiaoyao"; do
+      if [ -f "$search/.install-state" ]; then record="$search/.install-state"; break; fi
+    done
+  fi
+  if [ -f "$record" ]; then
+    local v
+    v="$(awk -F= '$1=="INSTALL_ROOT"{sub($1"=","");print}' "$record")"; [ -n "$v" ] && PREFIX="$v"
+    v="$(awk -F= '$1=="BIN_DIR"{sub($1"=","");print}' "$record")";      [ -n "$v" ] && BIN_DIR="$v"
+    v="$(awk -F= '$1=="DATA_ROOT"{sub($1"=","");print}' "$record")";   [ -n "$v" ] && DATA_ROOT="$v"
+    STATE_FILE="$record"
+  fi
   say "  程序目录：$PREFIX"
   say "  启动器：  $BIN_DIR"
 
@@ -885,12 +901,23 @@ do_check() {
     if [ -x "$BIN_DIR/$n" ]; then ok "$BIN_DIR/$n"; else say "  ${C_RED}[X]${C_END} 缺 $BIN_DIR/$n"; fi
   done
 
-  selftest_pkg "$PREFIX/current"
+  local rc=0
+  selftest_pkg "$PREFIX/current" || rc=$?
+  PREFIX="$saved_prefix"; BIN_DIR="$saved_bin"; DATA_ROOT="$saved_data"
+  return "$rc"
 }
 
 # ---------- 模式：uninstall ------------------------------------------------
 do_uninstall() {
   step "卸载（--uninstall）"
+  # 不带参数卸载时（sanguai-uninstall 就是这样），先在常见位置找安装记录，
+  # 否则会按默认路径找到空的程序目录、删不掉真正装的启动器。
+  if [ ! -f "$STATE_FILE" ]; then
+    local search
+    for search in "$HOME/.sanxiaoyao" "/opt/sanxiaoyao" "${XDG_DATA_HOME:-$HOME/.local/share}/sanxiaoyao" "/var/lib/sanxiaoyao"; do
+      if [ -f "$search/.install-state" ]; then STATE_FILE="$search/.install-state"; break; fi
+    done
+  fi
   if [ -f "$STATE_FILE" ]; then
     local v
     v="$(awk -F= '$1=="INSTALL_ROOT"{sub($1"=","");print}' "$STATE_FILE")"; [ -n "$v" ] && PREFIX="$v"

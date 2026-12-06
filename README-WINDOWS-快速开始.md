@@ -8,7 +8,7 @@
 ## 第 1 步：从 GitHub Release 下载安装包
 
 1. 用浏览器打开发布页：`https://github.com/monikalnbo/quzhou-daoyou/releases`。
-2. 选最上面那个版本（标题形如 `三小妖上岗 v0.5.11`，版本号比这里写的更新就用新的）。
+2. 选最上面那个版本（标题形如 `三小妖上岗 v0.5.12`，版本号比这里写的更新就用新的）。
 3. 在页面下方 **Assets** 里按需要挑**一个** Windows 包下载：
    - `SanXiaoYao-Windows-A-embedded-ime-v<版本号>.zip`（**A 版**，推荐）：
      包里自带拼音输入法引擎，**电脑什么都不用装**，游客就能打中文（整句、候选、翻页）。

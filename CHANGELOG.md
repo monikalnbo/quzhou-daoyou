@@ -1,5 +1,19 @@
 # 更新日志
 
+## v0.5.12（2026-12-06）
+
+修 `install.sh` 一个真 bug（只在**非默认路径**安装时才暴露，CI 上抓到的）：
+
+- `sanguai-check` / `sanguai-uninstall` 这两个启动器调用脚本时只带 `--check` /
+  `--uninstall`、不带 `--prefix`，之前会按默认路径 `/opt/sanxiaoyao` 去找安装，
+  于是装到 `$HOME/opt` 之类位置的人一检查就报「没找到安装记录」。
+- 现在两个模式都会先读安装记录（先看自己的 `PREFIX`，再依次找
+  `~/.sanxiaoyao`、`/opt/sanxiaoyao`、`~/.local/share/sanxiaoyao`、`/var/lib/sanxiaoyao`），
+  按记录里的 `INSTALL_ROOT` / `BIN_DIR` / `DATA_ROOT` 还原真实路径；体检完再还原回
+  默认值，不影响别的流程。
+- 程序代码未改，只有脚本和版本号。
+
+
 ## v0.5.11（2026-12-06）
 
 新增 Linux 一键安装脚本 `install.sh`（同时负责安装 / 自检 / 卸载），程序代码与
