@@ -1,5 +1,25 @@
 # 更新日志
 
+## v0.5.9（2026-12-06）
+
+把编译日志里的 warning 清到 0（一处代码行为都没改，只删死代码、补 cfg、修构建配置）：
+
+- `infrastructure`：删掉没人调用的 `call_source`、`split_lines`、`get_support`；
+  只在单测里用的 `flush_traces` 加 `#[cfg(test)]`。4 条 → 0。
+- `visitor`：`rime` 模块里只在单测/特定平台用的项改用 `#[cfg]` / `#[cfg_attr]`
+  精确收口；`data.rs` 的未用 import 与悬空文档注释修掉；`BACK_SPACE`/`RETURN`/`SPACE`/`ESCAPE` 四个键码补进
+  X11 keysym 单测当防回归锚点。9 条 → 0。
+- `merchant` / `server`：自动问答链路和「直连本地」路由开关确实没接界面入口，
+  按原意保留并标 `#[allow(dead_code)]` + 「待接线：…」注释（见更新说明清单）。
+- `visitor` 集成测试：删掉未用的 `Kiosk::new`、没读过的 `shift` 字段，`ctx.run`
+  返回值显式丢弃。
+- Windows 构建：`.cargo/config.toml` 的 rpath 参数只在 unix 生效，MSVC 不再刷
+  `LNK4044`（Windows A 版 94 条、B 版 22 条 → 0），同时保留 `prefer-dynamic`，
+  分发包里 `std-*.dll` 的约定不变。
+- 实测：Linux `47616603883`、Windows A `47616603915`、Windows B `47616603934`
+  三个 run 全绿，`warning:` 行数 0、`LNK4044` 0。逐条清单见
+  `evidence/warning-cleanup-2026-12-06.md`。
+
 ## v0.5.8（2026-12-06）
 
 把 v0.5.6 起一直红的「屏幕键盘端到端」测试修绿（程序本身没改），A 版重新出包：
