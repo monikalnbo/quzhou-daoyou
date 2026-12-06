@@ -119,6 +119,9 @@ struct MerchantApp {
     // 聊天
     chat: kit::ChatState,
     thinking: bool,
+    /// 机器人问答通道。待接线：目前界面只提供「人工回复」（compose_* 各分支都走
+    /// do_merchant_reply），这条自动问答链路保留着，等商家端恢复「直接问小妖」入口再启。
+    #[allow(dead_code)]
     tx: Sender<ChatResponse>,
     rx: Receiver<ChatResponse>,
     /// 发问成功后置位：下一次界面刷新时自动重取今日统计，不用重启进程
@@ -492,6 +495,9 @@ impl MerchantApp {
         }
     }
 
+    /// 商家端直接向小妖提问。待接线：现在只有人工回复入口（见 compose_human），
+    /// 这个自动问答流程暂时没有调用点，保留以免删除整条链路；界面恢复入口时接上。
+    #[allow(dead_code)]
     fn do_send(&mut self, text: String) {
         let text = text.trim().to_string();
         let Some(id) = self.bound.clone() else {
