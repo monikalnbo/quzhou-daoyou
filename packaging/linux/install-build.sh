@@ -213,7 +213,11 @@ build_and_stage() {
   cargo build --release --workspace
 
   say "==== 摆目录：$PKG_DIR ===="
-  rm -rf "$OUT_ROOT"
+  # 只清自己摆出来的子目录，绝不 rm 整个 OUT_ROOT：CI 把 OUT_ROOT 指到
+  # 仓库外的共享临时目录时，少删一层比多删一层安全（Linux 版 CI 的教训）。
+  [ -n "$PKG_DIR" ] && [ "$PKG_DIR" != "/" ] || die "PKG_DIR 异常：$PKG_DIR"
+  rm -rf "$PKG_DIR"
+  mkdir -p "$PKG_DIR"
   local d
   for d in visitor merchant server support; do mkdir -p "$PKG_DIR/$d"; done
 
