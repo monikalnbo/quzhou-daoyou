@@ -27,7 +27,6 @@ struct Kiosk {
     /// 旧判定（修复前）的结果，只为对照组保留，不参与退出分支。
     old_logic_saw_esc: bool,
     pwd: String,
-    shift: bool,
     gate: Gate,
     clicks: u32,
 }

@@ -125,7 +125,8 @@ fn run_frames(ctx: &egui::Context, ui: &mut TwoPathUi, n: usize) {
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(screen);
         raw.time = Some(ctx.input(|i| i.time) + 0.1);
-        ctx.run(raw, |ctx| ui.frame(ctx, screen));
+        // egui 0.29 的 run 返回需要处理的结果，测试里只驱动帧、不看返回值。
+        let _ = ctx.run(raw, |ctx| ui.frame(ctx, screen));
     }
 }
 

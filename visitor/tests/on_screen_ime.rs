@@ -57,10 +57,6 @@ struct Kiosk {
 }
 
 impl Kiosk {
-    fn new() -> Self {
-        Self::with_cn(CnBackend::open())
-    }
-
     fn with_cn(cn: CnBackend) -> Self {
         Self {
             cn,
