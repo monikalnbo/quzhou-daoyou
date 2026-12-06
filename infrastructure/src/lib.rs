@@ -25,7 +25,7 @@ pub mod telemetry;
 pub mod trace;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ---------------- 内嵌种子知识库 ----------------
 pub static KB_BYTES: &[u8] = include_bytes!("../../assets/kb.json");
@@ -104,7 +104,7 @@ pub fn user_db_dir() -> PathBuf {
 }
 
 /// 目录能不能真的写：建目录 + 写一个探针文件（和 applog::writable 同一判定思路）。
-fn dir_writable(dir: &std::path::Path) -> bool {
+fn dir_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
@@ -118,7 +118,7 @@ fn dir_writable(dir: &std::path::Path) -> bool {
 /// 不可写（系统包安装到 /usr/lib 下）才回退到 [`user_db_dir`]。
 pub fn client_db_path(dir_name: &str) -> PathBuf {
     let beside_exe = db_path(dir_name);
-    if dir_writable(beside_exe.parent().unwrap_or_else(|| std::path::Path::new("."))) {
+    if dir_writable(beside_exe.parent().unwrap_or_else(|| Path::new("."))) {
         return beside_exe;
     }
     let fallback = user_db_dir().join(dir_name);
