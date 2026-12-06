@@ -93,7 +93,7 @@ lib="$(ldconfig -p 2>/dev/null | awk '$1 == "librime.so.1" {print $NF; exit}')"
 [ -n "$lib" ] || lib="$(dpkg -L librime1 2>/dev/null | awk '/\/librime\.so\.1$/ {print; exit}')"
 [ -n "$lib" ] && [ -f "$lib" ] || { echo "找不到 librime.so.1（librime1 没装？）" >&2; exit 1; }
 cp -L "$lib" "$STAGE/$APPDIR/lib/librime.so.1"
-ldd "$lib" | awk '/=> \//{print $3}' | while IFS= read -r so; do
+env -u LD_LIBRARY_PATH ldd "$lib" | awk '/=> \//{print $3}' | while IFS= read -r so; do
   [ -f "$so" ] || continue
   case "$(basename "$so")" in
     libc.so*|libm.so*|libstdc++.so*|libgcc_s.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) continue ;;
@@ -266,15 +266,24 @@ mk_desktop sanguai          "三小妖上岗 · 后台"   "起 Rust 后台与控
 # ── 2. Depends：对装进去的每个 ELF 跑 ldd，反查 Debian 包名 ──────────────
 say "==== 由 ldd + dpkg -S 反查 Depends ===="
 mapfile -t ELVES < <(find "$STAGE/$APPDIR" -type f -perm -u+x | sort)
+say "  待查 ELF：${#ELVES[@]} 个"
 ALL_PKGS="$(
   for elf in "${ELVES[@]}"; do
-    ldd "$elf" 2>/dev/null | awk '/=> \//{print $3}' | while IFS= read -r so; do
+    # 跑 ldd 前先剥掉 LD_LIBRARY_PATH：CI runner 上它可能指着别处的库，
+    # 那会把「运行时其实找不到、要装系统包才有」的依赖解析成包内已有，
+    # 反查出来的 Depends 就漏了。要的是目标机器上的真实解析结果。
+    # 别用 `while read`：管道最后一段在子 shell 里，命令替换里 set -e 的语义
+    # 一绕就可能整段静默失联；这里用数组接住再逐行处理。
+    mapfile -t libs < <(env -u LD_LIBRARY_PATH ldd "$elf" 2>/dev/null | awk '/=> \//{print $3}')
+    for so in "${libs[@]}"; do
       # 同 install-build.sh：dpkg -S 查不到会返回 1，`set -e -o pipefail` 下会把
       # 整个「反查 Depends」的子 shell 提前打断，必须吞掉这个退出码。
       dpkg -S "$(readlink -f "$so")" 2>/dev/null | awk -F: '{print $1}' || true
     done
   done
 )" || true
+say "  解析到的库出现次数（前 10）："
+printf '%s\n' "$ALL_PKGS" | sed '/^$/d' | sort | uniq -c | sort -rn | head -10 | sed 's/^/    /'
 # dpkg 对「多包提供同一路径」会输出 "liba, libb"：拆开，逐个去重；
 # 再排掉包内自带的 .so（librime 闭包）与 base 里必然存在的 libc6。
 DEPS="$(
@@ -289,6 +298,12 @@ DEPS="$(
 )"
 if [ "$CTRL_NEEDS_PY" -eq 1 ]; then DEPS="python3,${DEPS}"; fi
 DEPS="${DEPS#,}"
+# 空 Depends 不是「不需要」，而是「没查到」——dpkg 会照单全收打出一个装不上的包，
+# 所以这里必须红，不给静默放行。
+[ -n "$DEPS" ] || {
+  echo "[X] Depends 反查结果为空：ldd/dpkg -S 没解析到任何系统库" >&2
+  exit 1
+}
 say "  Depends = $DEPS"
 
 # ── 3. DEBIAN 控制文件 ────────────────────────────────────────────────────
